@@ -514,8 +514,13 @@ std::string discProblem(const std::string& path, std::string* what) {
         return hdr[7] == g.revision ? std::string()
                                     : "This is revision " + std::to_string(hdr[7]) + " of the disc; " + g.app + " was made from revision " +
                                           std::to_string(g.revision) + ".";
-    if (id.compare(0, 3, g.prefix) == 0)
-        return std::string("This is ") + g.title + " for another region (" + id + "); " + g.app + " needs the USA release (" + g.id + ").";
+    if (id.compare(0, 3, g.prefix) == 0) {
+        const char r = id[3];
+        const char* region = r == 'P' ? "the European" : r == 'F' ? "the French" : r == 'D' ? "the German" : r == 'J' ? "the Japanese"
+                           : r == 'U' ? "the Australian" : "another region's";
+        return std::string("This is ") + region + " release of " + g.title + " (" + id + "). " + g.app +
+               " only supports the USA release (" + g.id + ") so far.";
+    }
     return "This is " + (name.empty() ? std::string("another game") : name) + " (" + id + "), not " + g.title + " (USA, " + g.id + ").";
 }
 
