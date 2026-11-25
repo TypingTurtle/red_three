@@ -1303,16 +1303,16 @@ void peWrite(u32 off, u16 v) {
         const u16 ack = v & 0x0C;
         c = u16((c & 0x0C) | (v & 0x03));
         c &= u16(~ack);
-        // The next queued draw done or token, as its own interrupt (see peFinish)
-        const bool nextFinish = (ack & 0x08) && s_finishQueued;  // (raised after this write, below)
-        if ((ack & 0x04) && !s_tokenQueue.empty()) {
+        // The next queued token or draw done, as its own interrupt, once neither is up (see
+        // peToken: only one of the two at a time)
+        if (!(c & 0x0C) && !s_tokenQueue.empty()) {
             pe[0x0E / 2] = s_tokenQueue.front();
             s_tokenQueue.pop_front();
             c |= 0x04;
         }
         piSetIrq(PI_PE_TOKEN, (c & 0x04) && (c & 0x01));
         piSetIrq(PI_PE_FINISH, (c & 0x08) && (c & 0x02));
-        if (nextFinish) scheduleFinish(kFinishDelayTb / 10);  // the next draw done, as its own interrupt
+        if (ack && !(c & 0x0C)) scheduleFinish(kFinishDelayTb / 10);  // (nothing if none queued)
         return;
     }
     pe[(off & 0x1F) / 2] = v;
@@ -1383,7 +1383,16 @@ void peToken(u16 token, bool irq) {
         if (s_tokenQueue.empty()) pe[0x0E / 2] = token;
         return;
     }
-    if (pe[0x0A / 2] & 0x04) {  // one already waiting for the game
+    // One interrupt up at a time, a token or a draw done: the SDK's handlers acknowledge theirs
+    // with a read-modify-write of PE_CTRL that acknowledges the other too when it is up, and
+    // that one is lost. A token that came while a draw done was up dropped the draw done for
+    // Rebel Strike's frame: its GP queue entry was never released and the game waited for that
+    // frame forever. That is the Hoth soft freeze and a Rampage one: in all three player logs
+    // the freeze is right after the session's first token interrupt (its first read of the
+    // token register), and the Rampage dump has queue entry 121 unreleased, the GP at its
+    // breakpoint past the draw done, nothing queued and no interrupt up.
+    if (pe[0x0A / 2] & 0x0C) {  // one already waiting for the game
+        if (static int n = 0; (pe[0x0A / 2] & 0x08) && n++ < 5) logf("gx", "token %04X held until the draw done's interrupt is taken", token);
         if (s_tokenQueue.size() < 64) s_tokenQueue.push_back(token);
         return;
     }
@@ -1399,7 +1408,7 @@ void peToken(u16 token, bool irq) {
 // at its breakpoint for good - the Hoth soft freeze (two dumps: queue entry 107 registered and
 // unreleased, its draw done 0x5A bytes before the breakpoint, already read).
 void raiseFinish() {
-    if (!s_finishQueued || (pe[0x0A / 2] & 0x08)) return;
+    if (!s_finishQueued || (pe[0x0A / 2] & 0x0C)) return;  // (peWrite raises it after the ack)
     s_finishQueued--;
     pe[0x0A / 2] |= 0x08;
     piSetIrq(PI_PE_FINISH, pe[0x0A / 2] & 0x02);
@@ -1415,7 +1424,7 @@ void peFinish() {
         raiseFinish();
         return;
     }
-    if (!(pe[0x0A / 2] & 0x08)) scheduleFinish(kFinishDelayTb);
+    if (!(pe[0x0A / 2] & 0x0C)) scheduleFinish(kFinishDelayTb);
 }
 
 // --- PI helpers (runtime.h) --------------------------------------------------------------
