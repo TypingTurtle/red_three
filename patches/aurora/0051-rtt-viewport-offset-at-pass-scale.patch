@@ -1,0 +1,68 @@
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index b3289ef..8af4c75 100644
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -306,10 +306,16 @@ bool target_scales(float& scaleX, float& scaleY) noexcept {
+ 
+-bool uniform_rtt_viewport(const gfx::Viewport& vp) noexcept {
++namespace {
++// the render-to-texture area (a clearing copy's source) this viewport draws, or null
++const gfx::ClipRect* rtt_rect(const gfx::Viewport& vp) noexcept {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE || gfx::is_offscreen() ||
+       vp.width >= static_cast<float>(logical_fb_size().x) * 0.9f) {
+-    return false;
++    return nullptr;
+   }
+-  return std::any_of(g_gxState.scratchRects.begin(), g_gxState.scratchRects.end(),
+-                     [&](const gfx::ClipRect& r) { return near_rect(vp.left, vp.top, vp.width, vp.height, r); });
++  const auto it = std::find_if(g_gxState.scratchRects.begin(), g_gxState.scratchRects.end(),
++                               [&](const gfx::ClipRect& r) { return near_rect(vp.left, vp.top, vp.width, vp.height, r); });
++  return it != g_gxState.scratchRects.end() ? &*it : nullptr;
+ }
++} // namespace
++
++bool uniform_rtt_viewport(const gfx::Viewport& vp) noexcept { return rtt_rect(vp) != nullptr; }
+ 
+@@ -338,8 +344,19 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
+   const float originX = scaleX, originY = scaleY;
+-  if (uniform_rtt_viewport(logicalViewport)) {
++  float left = logicalViewport.left * originX, top = logicalViewport.top * originY;
++  if (const auto* r = rtt_rect(logicalViewport)) {
+     scaleX = scaleY = std::min(scaleX, scaleY);
++    // It is the area's corner that keeps its place. The viewport's offset from that corner is
++    // part of the pass and takes the pass's scale: a caller that draws for a different viewport
++    // bias (Red Three: the SDK's 342 against 340 here, 2 pixels) moves the viewport by it and
++    // the projection back, at the pass's scale. On the axis's own scale the two no longer
++    // cancelled: at 16:9 every pass landed 3.3 pixels right of the area its copy reads. Rebel
++    // Strike's glow goes through three such passes: 2 texels of its 128x112 map, glows drawn
++    // 53 pixels to the right of their lights at 2160p.
++    const auto rx = static_cast<float>(r->x), ry = static_cast<float>(r->y);
++    left = rx * originX + (logicalViewport.left - rx) * scaleX;
++    top = ry * originY + (logicalViewport.top - ry) * scaleY;
+   }
+   return {
+-      .left = logicalViewport.left * originX,
+-      .top = logicalViewport.top * originY,
++      .left = left,
++      .top = top,
+       .width = logicalViewport.width * scaleX,
+@@ -366,3 +383,13 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int unifo
+   const float originX = scaleX, originY = scaleY;
+-  if (uniform < 0 ? uniform_rtt_viewport(g_gxState.logicalViewport) : uniform > 0) {
++  float left = static_cast<float>(logicalScissor.x) * originX;
++  float top = static_cast<float>(logicalScissor.y) * originY;
++  if (uniform < 0) {
++    if (const auto* r = rtt_rect(g_gxState.logicalViewport)) {
++      scaleX = scaleY = std::min(scaleX, scaleY);
++      // inside a render-to-texture area: from the area's corner, at the pass's scale (map_logical_viewport)
++      const auto rx = static_cast<float>(r->x), ry = static_cast<float>(r->y);
++      left = rx * originX + (static_cast<float>(logicalScissor.x) - rx) * scaleX;
++      top = ry * originY + (static_cast<float>(logicalScissor.y) - ry) * scaleY;
++    }
++  } else if (uniform > 0) {
+     scaleX = scaleY = std::min(scaleX, scaleY);
+@@ -370,4 +397,2 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int unifo
+ 
+-  const float left = static_cast<float>(logicalScissor.x) * originX;
+-  const float top = static_cast<float>(logicalScissor.y) * originY;
+   const float right = left + static_cast<float>(logicalScissor.width) * scaleX;
