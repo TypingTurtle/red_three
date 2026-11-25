@@ -97,3 +97,5 @@ Requests from the same session:
 
 - **Turrets and the AT-AT: aim that stays put.** The game reads the stick as a position that springs back, so the aim returns when the stick does. An option (launcher) to hold the aim needs the stick integrated into a held position while in those sections, and so a way to tell those sections from flight, where the stick must stay as it is. Not started: the section has to be found in the game's state first (or a button toggles it as a first version).
 - **AT-ST cockpit: vertical aim a little less sensitive.** A per-section scale on the stick's y; needs the same knowledge of the section.
+
+**Save states and textures (seen November 25, headless):** after loading a state saved in Guns of Dubrillion's gameplay, one building on the walkway (the round tower beside it) draws with a garbage texture (rainbow noise) for at least 10 s; the rest of the scene is right. Most likely a texture the renderer replay ("renderer state replayed") doesn't restore, so the game's draw samples stale memory. Not looked into yet; it doesn't happen without a load.
