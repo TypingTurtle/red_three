@@ -77,6 +77,7 @@ u64 s_dumpFrame = ~0ull;
 u64 s_dumpCount = 1;  // R2_GX_DUMP=<first>[,<count>]
 u64 s_vblanks = 0;    // retraces seen (R2_GX_SKIP windows)
 u32 s_frameDraws = 0;  // draws so far in this presented frame (R2_GX_SKIP i<from>-<to>)
+std::atomic<u32> s_lastFrameDraws{0};  // the last presented frame's (lastFrameDraws)
 bool s_topCopied = false;  // this frame already has a display copy at the XFB's first line
 // The last XFB shown, which also holds a texture copy of its picture (see the display copies):
 // a CPU-made snapshot of an XFB is drawn from it instead (see prepareTextures).
@@ -554,6 +555,7 @@ void endFrame() {
         setMenuTiling(settings::get().tileMenus && (lines == 0 || lines >= 440));
     }
 #endif
+    s_lastFrameDraws.store(s_frameDraws, std::memory_order_relaxed);
     s_frameDraws = 0;
     s_topCopied = false;
     s_lastFrameTb = tbNow();
@@ -1965,6 +1967,7 @@ void onCommand(const u8* p, u32 len) {
         // skipping a cinematic (hle_game.cpp): the game runs flat out and nothing is drawn
         if (cinematicSkip()) {
             s_skipFrame = s_frames;
+            s_frameDraws++;  // (counted all the same: the skip ends when frames are no longer a movie's)
             return;
         }
         if (skipDraw(op)) [[unlikely]]
@@ -2572,6 +2575,7 @@ bool replayedBp(u32 reg) {
 }  // namespace
 
 void gpuDrain() { gpSync(); }
+u32 lastFrameDraws() { return s_lastFrameDraws.load(std::memory_order_relaxed); }
 
 // Before a save state: what the game's texture copies hold, read back into guest memory. They
 // live only on the GPU here (the hardware writes them to memory), and some are made once - in

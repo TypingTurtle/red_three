@@ -18,7 +18,8 @@ namespace rt {
 
 // Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch
 // scenes before Destrillion and Dubrillion play to the end), so holding B for a second in a
-// letterboxed cinematic (the VI scans out fewer than 400 lines there, 448 in play) runs the game
+// letterboxed cinematic (the VI scans out fewer than 400 lines there, 448 in play) or a movie
+// (frames of one textured quad: the opening movie) runs the game
 // flat out to the scene's own end, as Rogue Leader's skip does (hle_game_gswe64.cpp): retraces at
 // kSkipHz, nothing drawn (gx_bridge.cpp), the audio clock as fast and muted, disc reads faster so
 // streamed audio keeps up. The game's logic is untouched, so the scene ends the way it would
@@ -42,10 +43,16 @@ void hleFrame() {
     const double real = lastTb ? std::min(std::max(double(tb - lastTb) / double(kTbClock), 0.0), 0.25) : 1.0 / 60.0;
     lastTb = tb;
     const u32 lines = viXfbLines();
-    const bool cinematic = lines > 0 && lines < 400;
+    // A movie (the opening one plays full frame, 450 lines): the game draws each picture as one
+    // textured quad, so a run of frames with at most two draws is one; no screen of play or of
+    // the menus is that bare.
+    static int bareFrames = 0;
+    bareFrames = gfx::lastFrameDraws() <= 2 ? bareFrames + 1 : 0;
+    const bool movie = bareFrames >= 30;
+    const bool cinematic = (lines > 0 && lines < 400) || movie;
     static u32 lastLines = 0;
     if (lines != lastLines) {
-        logf("skip", "VI scans out %u lines (%s)", lines, cinematic ? "letterboxed cinematic" : "full frame");
+        logf("skip", "VI scans out %u lines (%s)", lines, lines > 0 && lines < 400 ? "letterboxed cinematic" : "full frame");
         lastLines = lines;
     }
     const bool b = (padState(0).buttons & 0x0200) != 0 && !gfx::menuOpen();  // PAD_BUTTON_B
