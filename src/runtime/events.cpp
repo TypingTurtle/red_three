@@ -69,9 +69,18 @@ void cpuRelax() { YieldProcessor(); }
 void sleepUs(u64 us, bool wakeable) {
     LARGE_INTEGER due;
     due.QuadPart = -LONGLONG(us * 10);  // relative, 100 ns units
-    SetWaitableTimer(s_timer, &due, 0, nullptr, nullptr, FALSE);
+    const bool armed = SetWaitableTimer(s_timer, &due, 0, nullptr, nullptr, FALSE) != 0;
     HANDLE hs[2] = {s_timer, s_wakeEv};
-    WaitForMultipleObjects(wakeable ? 2 : 1, hs, FALSE, INFINITE);
+    // Never without a limit: a high-resolution timer that did not fire left this thread asleep
+    // for good (a 1.9 ms timer, a dump taken minutes later): no event ran again, the game waited
+    // for a retrace forever (Hoth, 2026-11-24). The limit only matters when the timer fails.
+    const DWORD limitMs = DWORD(us / 1000) + 5;
+    if (WaitForMultipleObjects(wakeable ? 2 : 1, hs, FALSE, limitMs) == WAIT_TIMEOUT) [[unlikely]] {
+        static u32 misses = 0;
+        if (misses++ < 5)
+            logf("events", "the event timer did not fire (%llu us, armed %d, error %lu); woke after %lu ms instead",
+                 (unsigned long long)us, armed, armed ? 0ul : GetLastError(), limitMs);
+    }
 }
 #else
 // Linux: auto-reset events from a mutex and a condition variable; the timer thread asks for a
