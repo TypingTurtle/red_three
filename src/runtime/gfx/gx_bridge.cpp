@@ -82,6 +82,15 @@ bool s_topCopied = false;  // this frame already has a display copy at the XFB's
 // a CPU-made snapshot of an XFB is drawn from it instead (see prepareTextures).
 u32 s_shownXfb = 0, s_shownXfbW = 0, s_shownXfbLines = 0;
 std::unordered_map<u32, u32> s_xfbTex;  // XFB address -> its texture copy's image0 (w, h, RGB565)
+// The CPU-made snapshot's stand-in (prepareTextures): the XFB whose copy is drawn for it, kept for
+// as long as the snapshot is drawn, and a second, soft copy of each XFB for a cinematic skip's fade
+u32 s_snapSrc = 0;
+u64 s_snapFrame = 0;        // the last frame that drew the snapshot
+bool s_snapSoft = false;    // this snapshot fades a skipped cinematic: the soft copy
+u64 s_skipFrame = ~0ull;    // the last frame a cinematic skip dropped draws in
+u64 s_startFrame = ~0ull;   // the last frame player 1 held Start in (a pause menu: an abort's fade stays sharp)
+std::unordered_map<u32, std::vector<u8>> s_softKeys;  // XFB address -> the soft copy's key memory
+bool snapLocked(u32 xfb) { return s_snapSrc == xfb && s_frames <= s_snapFrame + 2; }
 
 // --- raw state shadowed from the stream ---
 u32 s_bpMask = 0xFFFFFF;
@@ -533,6 +542,7 @@ void endFrame() {
     tileFrameEnd();
     s_inFrame = false;
     s_frames++;
+    if (padState(0).buttons & 0x1000) s_startFrame = s_frames;  // (PAD_BUTTON_START)
     if (!s_pictures.empty()) [[unlikely]] picturePoll();
 #if defined(R2_GAME_GLRE64)
     // Rebel Strike's menu screens (results, Mission Failed...) lay the same kind of panel mosaic
@@ -854,11 +864,33 @@ void prepareTextures() {
                 u32 odd = 0;
                 for (u32 i = 2; i < bytes && odd <= bytes / 200; i += 2) odd += p[i] != p[0] || p[i + 1] != p[1];
                 if (odd <= bytes / 200) {
-                    if (u8* x = physPtr(s_shownXfb, 32)) {
+                    // The snapshot is one picture, taken once: its stand-in stays the XFB that was
+                    // shown when it was first drawn, and that XFB's copy is left as it is while
+                    // the snapshot is in use (the display-copy code below). Following the last
+                    // shown XFB instead fed every faded frame back into the next one: the fade
+                    // ran too fast, whatever was drawn over it (a menu) was baked in, and the
+                    // soft copy was softened again every frame.
+                    if (!s_snapSrc || s_frames > s_snapFrame + 2) {
+                        s_snapSrc = s_shownXfb;
+                        // soft only for the fade of a skipped cinematic (not a pause or an abort)
+                        static const bool sharp = envFlag("R2_SHARP_SNAPSHOT");
+                        // Rebel Strike skips by itself (no skip state here), and an abort from the
+                        // pause menu fades the same kind of snapshot: Start within the last 30 s
+                        // (the pause menu was opened) keeps it sharp.
+                        const bool skipSeen = s_skipFrame != ~0ull && s_frames <= s_skipFrame + 3;
+                        const bool paused = s_startFrame != ~0ull && s_frames <= s_startFrame + 1800;
+                        s_snapSoft = !sharp && (skipSeen || !paused);
                         static u32 logs = 0;
-                        if (logs < 5 && ++logs)
-                            logf("gfx", "texture at %08X (%ux%u RGB565) is one colour (%02X%02X): a snapshot of an XFB; drawn from %08X's copy",
-                                 addr, w, h, p[0], p[1], s_shownXfb);
+                        if (logs < 20 && ++logs)
+                            logf("gfx", "texture at %08X (%ux%u RGB565) is one colour (%02X%02X): a snapshot of an XFB; drawn from %08X's %scopy",
+                                 addr, w, h, p[0], p[1], s_snapSrc, s_snapSoft ? "soft " : "");
+                    }
+                    s_snapFrame = s_frames;
+                    u8* x = nullptr;
+                    if (s_snapSoft)
+                        if (const auto it = s_softKeys.find(s_snapSrc); it != s_softKeys.end()) x = it->second.data();
+                    if (!x) x = physPtr(s_snapSrc, 32);
+                    if (x) {
                         host = x;
                         grab = true;
                     }
@@ -1929,7 +1961,10 @@ void onCommand(const u8* p, u32 len) {
     const u8 op = p[0];
     if (op >= 0x80 && op < 0xC0) {
         // skipping a cinematic (hle_game.cpp): the game runs flat out and nothing is drawn
-        if (cinematicSkip()) return;
+        if (cinematicSkip()) {
+            s_skipFrame = s_frames;
+            return;
+        }
         if (skipDraw(op)) [[unlikely]]
             return;
         if (s_seamPending && !isTileDraw()) seamBlend();  // the background is complete
@@ -2128,8 +2163,7 @@ void onCommand(const u8* p, u32 len) {
             const u32 copyW = (s_bp[0x4A] & 0x3FF) + 1;
             if (shown && !noXfbTexture && stride == copyW * 2 && line * stride <= dest) {
                 const u32 left = s_bp[0x49] & 0x3FF, top = (s_bp[0x49] >> 10) & 0x3FF;
-                auto texCopy = [&](u32 to, u32 srcTop, u32 srcH, u32 dstH, u32 rowOffset = 0) {
-                    u8* host = physPtr(to, 32);
+                auto texCopy = [&](u8* host, u32 srcTop, u32 srcH, u32 dstH, u32 rowOffset, bool soft) {
                     if (!host) return;
                     aur(GX_AURORA_LOAD_COPY_SRC);
                     fifo::write_u32(left);
@@ -2140,10 +2174,9 @@ void onCommand(const u8* p, u32 len) {
                     fifo::write_u32(copyW);
                     fifo::write_u32(dstH);
                     fifo::write_u32(4);  // GX_TF_RGB565
-                    // at the XFB's own 512x450, as the game's snapshot is on hardware: drawn
-                    // stretched, it is the soft picture a skip or a pause fades (Aurora patch 0049)
-                    static const bool sharp = envFlag("R2_SHARP_SNAPSHOT");
-                    fifo::write_u8(u8((sharp ? 0 : 2) | rowOffset << 2));
+                    // the soft copy: at twice the XFB's own size at most (Aurora patches 0049,
+                    // 0050), drawn stretched; the hardware's snapshot is the XFB itself
+                    fifo::write_u8(u8((soft ? 2 | 1 << 4 : 0) | rowOffset << 2));
                     aur(GX_AURORA_LOAD_COPY_DEST);
                     fifo::write_u64(reinterpret_cast<u64>(host));
                     fifo::write_u8(0x61);
@@ -2157,8 +2190,26 @@ void onCommand(const u8* p, u32 len) {
                 // had them, which the game clears (a black line across the snapshot after a skip);
                 // joining at 224 took 2 rows above the bottom half that are not picture.
                 const u32 base = dest - line * stride;
-                if (line == 0 && lines > h && top + lines <= 528) texCopy(dest, top, lines, lines);
-                texCopy(base + line / 4 * (copyW * 8), top, h, h, line % 4);
+                // Not into the XFB a snapshot in use is drawn from (prepareTextures): its copies stay
+                // the picture the snapshot was taken of.
+                if (!snapLocked(base)) {
+                    const bool whole = line == 0 && lines > h && top + lines <= 528;
+                    const u32 partOffset = line / 4 * (copyW * 8);
+                    u8* keys[2] = {physPtr(base, 32), nullptr};
+                    static const bool sharpOnly = envFlag("R2_SHARP_SNAPSHOT");
+                    if (!sharpOnly && copyW <= 1024) {
+                        auto& soft = s_softKeys[base];
+                        if (soft.size() < size_t(copyW) * 2 * 580) soft.resize(size_t(copyW) * 2 * 580);
+                        keys[1] = soft.data();
+                    }
+                    for (int k = 0; k < 2; k++) {
+                        if (!keys[k]) continue;
+                        // the whole XFB with the top half (the rows below it: the scene as that pass
+                        // has it), then each later part into it
+                        if (whole) texCopy(keys[k], top, lines, lines, 0, k == 1);
+                        else texCopy(keys[k] + partOffset, top, h, h, line % 4, k == 1);
+                    }
+                }
                 if (line == 0 && (lines == h || top + lines <= 528))
                     s_xfbTex[dest] = (4u << 20) | ((lines - 1) << 10) | (copyW - 1);
                 // the snapshot's stand-in is the last XFB whose picture is complete: switching at its
