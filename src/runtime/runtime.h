@@ -88,6 +88,7 @@ enum Event : int {
     EV_SI,
     EV_EXI0,
     EV_EXI1,
+    EV_PE = EV_EXI1,  // (slot reused: a draw done's interrupt, a little after the GP reads it - hw.cpp)
     EV_EXI2,
     EV_COUNT
 };

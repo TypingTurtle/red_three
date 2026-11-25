@@ -1281,7 +1281,14 @@ void aiWrite(u32 off, u32 v) {
 // CP / PE / MI
 // =======================================================================================
 u16 pe[0x10] = {};
-u32 s_finishQueued = 0;          // draw dones waiting behind an unacknowledged one (peFinish)
+u32 s_finishQueued = 0;          // draw dones waiting to be raised (peFinish)
+bool s_finishScheduled = false;  // EV_PE armed for the next one
+constexpr u64 kFinishDelayTb = kTbClock / 4000;  // 250 us (peFinish)
+void scheduleFinish(u64 delay) {
+    if (s_finishScheduled || !s_finishQueued) return;
+    s_finishScheduled = true;
+    schedule(EV_PE, tbNow() + delay);
+}
 std::deque<u16> s_tokenQueue;   // interrupting tokens waiting the same way
 u16 mi[0x80] = {};
 
@@ -1297,10 +1304,7 @@ void peWrite(u32 off, u16 v) {
         c = u16((c & 0x0C) | (v & 0x03));
         c &= u16(~ack);
         // The next queued draw done or token, as its own interrupt (see peFinish)
-        if ((ack & 0x08) && s_finishQueued) {
-            s_finishQueued--;
-            c |= 0x08;
-        }
+        const bool nextFinish = (ack & 0x08) && s_finishQueued;  // (raised after this write, below)
         if ((ack & 0x04) && !s_tokenQueue.empty()) {
             pe[0x0E / 2] = s_tokenQueue.front();
             s_tokenQueue.pop_front();
@@ -1308,6 +1312,7 @@ void peWrite(u32 off, u16 v) {
         }
         piSetIrq(PI_PE_TOKEN, (c & 0x04) && (c & 0x01));
         piSetIrq(PI_PE_FINISH, (c & 0x08) && (c & 0x02));
+        if (nextFinish) scheduleFinish(kFinishDelayTb / 10);  // the next draw done, as its own interrupt
         return;
     }
     pe[(off & 0x1F) / 2] = v;
@@ -1386,13 +1391,31 @@ void peToken(u16 token, bool irq) {
     pe[0x0A / 2] |= 0x04;
     piSetIrq(PI_PE_TOKEN, pe[0x0A / 2] & 0x01);
 }
-void peFinish() {
-    if (pe[0x0A / 2] & 0x08) {  // the last draw done is not acknowledged yet
-        if (s_finishQueued < 64) s_finishQueued++;
-        return;
-    }
+// A draw done's interrupt comes a little after the GP reads it, as the console's GPU takes time
+// to draw before it finishes. Rebel Strike counts on that too: after GXSetDrawDone it registers
+// the frame with its GP queue (the fence its draw-done callback releases, which moves the GP
+// breakpoint). Raised at once, the interrupt sometimes came between the two: the callback took a
+// stale queue slot, the frame was registered after its draw done had passed, and the GP stopped
+// at its breakpoint for good - the Hoth soft freeze (two dumps: queue entry 107 registered and
+// unreleased, its draw done 0x5A bytes before the breakpoint, already read).
+void raiseFinish() {
+    if (!s_finishQueued || (pe[0x0A / 2] & 0x08)) return;
+    s_finishQueued--;
     pe[0x0A / 2] |= 0x08;
     piSetIrq(PI_PE_FINISH, pe[0x0A / 2] & 0x02);
+}
+void onPe() {
+    s_finishScheduled = false;
+    raiseFinish();
+}
+void peFinish() {
+    if (s_finishQueued < 64) s_finishQueued++;
+    static const bool now = envFlag("R2_FINISH_NOW");  // (the old behaviour, for comparison)
+    if (now) {
+        raiseFinish();
+        return;
+    }
+    if (!(pe[0x0A / 2] & 0x08)) scheduleFinish(kFinishDelayTb);
 }
 
 // --- PI helpers (runtime.h) --------------------------------------------------------------
@@ -1427,6 +1450,7 @@ void hwInit() {
     g_eventHandlers[EV_ARAM] = onAram;
     g_eventHandlers[EV_SI] = siPollAll;
     g_eventHandlers[EV_EXI2] = onAiCount;  // (slot reused for the AI sample counter interrupt)
+    g_eventHandlers[EV_PE] = onPe;
     s_viFrameStartTb = tbNow();
     s_viDueTb = s_viFrameStartTb + kViPeriod;
     schedule(EV_VI, s_viDueTb);
@@ -1624,6 +1648,7 @@ void hwLoadState(state::Reader& r) {
     r.pod(s_aiDue);
     r.pod(pe);
     s_finishQueued = 0;  // (not saved: nothing is queued between frames)
+    s_finishScheduled = false;
     s_tokenQueue.clear();
     r.pod(mi);
     if (r.get<u64>() == s_aram.size()) r.bytes(s_aram.data(), s_aram.size());  // (aramBase() stays put)
