@@ -3273,6 +3273,16 @@ void menuDraw() {
             ++it;
         }
     }
+    if (const float hold = cinematicHoldProgress(); hold > 0.f) {  // B held in a cutscene (hle_game.cpp)
+        const char* text = "HOLD B TO SKIP";
+        const float px = 22.f * ui;
+        const float tw = textWidth(s_font, px, text, 6.f * ui);
+        const ImVec2 at(io.DisplaySize.x - tw - 40.f * ui, io.DisplaySize.y - px - 46.f * ui);
+        drawText(fg, s_font, px, at, alpha(kGold, 230), text, 6.f * ui, alpha(kAmber, 40));
+        const float y = at.y + px + 8.f * ui;
+        fg->AddRectFilled(ImVec2(at.x, y), ImVec2(at.x + tw, y + 3.f * ui), alpha(kGold, 60));
+        fg->AddRectFilled(ImVec2(at.x, y), ImVec2(at.x + tw * hold, y + 3.f * ui), kAmber);
+    }
     if (cinematicSkip()) {
         const char* text = "SKIPPING";
         const float px = 34.f * ui;

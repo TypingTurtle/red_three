@@ -6,7 +6,9 @@
 #include "runtime.h"
 #include "savestate.h"
 #include "settings.h"
+#include "hw/gx_fifo.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -14,7 +16,68 @@
 
 namespace rt {
 
-bool cinematicSkip() { return false; }
+// Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch
+// scenes before Destrillion and Dubrillion play to the end), so holding B for a second in a
+// letterboxed cinematic (the VI scans out fewer than 400 lines there, 448 in play) runs the game
+// flat out to the scene's own end, as Rogue Leader's skip does (hle_game_gswe64.cpp): retraces at
+// kSkipHz, nothing drawn (gx_bridge.cpp), the audio clock as fast and muted, disc reads faster so
+// streamed audio keeps up. The game's logic is untouched, so the scene ends the way it would
+// have: the skip stops after kFullFrames frames that are not letterboxed, or after kMaxSkip
+// seconds whatever happens. A held press can't start it by accident, so it is always on.
+// While B is held the screen shows how long is left (gfx::cinematicHoldProgress, menu.cpp).
+constexpr int kSkipHz = 600;
+constexpr double kHoldSeconds = 1.0;
+constexpr int kFullFrames = 30;
+constexpr double kMaxSkip = 180.0;
+static bool s_skip = false;
+static float s_holdProgress = 0.f;
+bool cinematicSkip() { return s_skip; }
+float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
+
+void hleFrame() {
+    static const bool off = envFlag("R2_NO_HOLD_SKIP");
+    if (off) return;
+    static u64 lastTb = 0;
+    const u64 tb = tbNow();
+    const double real = lastTb ? std::min(std::max(double(tb - lastTb) / double(kTbClock), 0.0), 0.25) : 1.0 / 60.0;
+    lastTb = tb;
+    const u32 lines = viXfbLines();
+    const bool cinematic = lines > 0 && lines < 400;
+    static u32 lastLines = 0;
+    if (lines != lastLines) {
+        logf("skip", "VI scans out %u lines (%s)", lines, cinematic ? "letterboxed cinematic" : "full frame");
+        lastLines = lines;
+    }
+    const bool b = (padState(0).buttons & 0x0200) != 0 && !gfx::menuOpen();  // PAD_BUTTON_B
+    static double held = 0;
+    if (!s_skip) {
+        held = cinematic && b ? held + real : 0;
+        s_holdProgress = float(std::min(held / kHoldSeconds, 1.0));
+        if (held >= kHoldSeconds) {
+            s_skip = true;
+            held = 0;
+            s_holdProgress = 0.f;
+            logf("skip", "B held: skipping to the end of the cutscene");
+            viSetRate(kSkipHz);
+            setDvdBoost(50.0);
+            setAudioSpeed(8.0, true);
+        }
+        return;
+    }
+    static int fullFrames = 0;
+    static double skipping = 0;
+    fullFrames = cinematic ? 0 : fullFrames + 1;
+    skipping += real;
+    if (fullFrames >= kFullFrames || skipping > kMaxSkip) {
+        logf("skip", "back to play after %.1f s%s", skipping, skipping > kMaxSkip ? " (time limit)" : "");
+        s_skip = false;
+        fullFrames = 0;
+        skipping = 0;
+        viSetRate(settings::get().fps);
+        setDvdBoost(1.0);
+        setAudioSpeed(1.0, false);
+    }
+}
 
 // Widescreen at the source. Aurora widens perspective projections on a wider target, but the
 // game culled with its own 4:3 view volume: at 21:9 the ground and objects at the screen's sides

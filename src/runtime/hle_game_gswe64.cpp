@@ -99,6 +99,8 @@ constexpr double kSkipStep = 8.0 / 60.0;
 constexpr int kSkipHz = 600;
 static bool s_skip = false;
 bool cinematicSkip() { return s_skip; }
+float cinematicHoldProgress() { return 0.f; }  // (B skips at once here)
+void hleFrame() {}  // (the skip runs in hle_GameFrameDelta)
 
 // The game has a skip of its own for scenes seen before (this session): SceneSkipAllowed
 // (0x7FD56FD8; scene id r3) returns A pressed if SceneSeen (0x7FD56E5C) says so, scenes 13 and 23

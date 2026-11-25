@@ -607,6 +607,7 @@ void viFrameHook() {
     if (noGfx) input::poll();  // otherwise the renderer polls (Aurora pads)
     else gfx::vblank();
     state::scriptTick();  // R2_STATE_SCRIPT (tests)
+    hleFrame();
     // R2_TEST_STALL=<seconds>: once, that far in, the game thread stops for 15 s (tests the
     // freeze capture: profiler.cpp writes logs/freeze_*.txt after 10 s without a frame)
     if (static const double stallAt = [] { const char* e = getenv("R2_TEST_STALL"); return e ? atof(e) : 0.0; }(); stallAt > 0) {

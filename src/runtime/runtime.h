@@ -144,6 +144,8 @@ u32 viXfbLines();          // lines the VI scans out (304 for letterboxed cinema
 void setAudioSpeed(double speed, bool mute);  // hw.cpp: AI (audio) clock speed-up, output muted
 void setDvdBoost(double boost);               // hw.cpp: disc reads that much faster
 bool cinematicSkip();                         // hle_game.cpp: a cinematic is being skipped
+float cinematicHoldProgress();                // hle_game.cpp: 0-1 while B is held to skip one (0: not held)
+void hleFrame();                              // hle_game.cpp: once per guest frame (viFrameHook)
 void setGameAspect(double aspect);  // hle_game.cpp: the game's camera aspect (widescreen)
 // hw.cpp: a display copy to dest lands at this line of the VI's (front or back) frame buffer
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines);
