@@ -2045,6 +2045,16 @@ void onCommand(const u8* p, u32 len) {
             s_fillWindow = raw & 1;  // hle_CutsceneVideoDraw's bracket
             return;
         }
+        // R2_CLEAR_TEST=1: EFB copies clear to magenta (shows where nothing was drawn)
+        if ((reg == 0x4F || reg == 0x50) && [] { static const bool on = getenv("R2_CLEAR_TEST"); return on; }()) {
+            const u32 val = reg == 0x4F ? 0xFFFFu : 0x00FFu;  // A,R = FF; G = 00, B = FF
+            const u8 buf[5] = {0x61, reg, u8(val >> 16), u8(val >> 8), u8(val)};
+            s_bp[reg] = val;
+            s_bpValid.set(reg);
+            s_bpMask = 0xFFFFFF;
+            fifo::write_data(buf, 5);
+            return;
+        }
         if (reg == 0xFE) {
             s_bpMask = raw & 0xFFFFFF;
             fifo::write_data(p, len);
