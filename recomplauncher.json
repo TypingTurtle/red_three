@@ -46,6 +46,45 @@
       "defaults": { "resolution": "0" }
     },
     {
+      "id": "aspect", "label": "Aspect ratio", "group": "Display",
+      "help": "4:3 is the GameCube's own. Wider fills a widescreen; Match window follows the window (up to 21:9).",
+      "choices": [
+        { "label": "4:3 (original)", "set": { "aspect": "0" } },
+        { "label": "16:9", "set": { "aspect": "1" } },
+        { "label": "16:10", "set": { "aspect": "2" } },
+        { "label": "21:9", "set": { "aspect": "3" } },
+        { "label": "Match window", "set": { "aspect": "5" } }
+      ],
+      "defaults": { "aspect": "0" }
+    },
+    {
+      "id": "hud_edges", "label": "HUD at the screen edges", "group": "Display",
+      "help": "Widescreen: the flight HUD moves out to the corners. Off keeps it where it is at 4:3.",
+      "choices": [
+        { "label": "On", "set": { "hud_edges": "1" } },
+        { "label": "Off", "set": { "hud_edges": "0" } }
+      ],
+      "defaults": { "hud_edges": "1" }
+    },
+    {
+      "id": "tile_menus", "label": "Menu backgrounds fill the screen", "group": "Display",
+      "help": "Widescreen: menu backgrounds continue into the sides instead of black bars.",
+      "choices": [
+        { "label": "On", "set": { "tile_menus": "1" } },
+        { "label": "Off", "set": { "tile_menus": "0" } }
+      ],
+      "defaults": { "tile_menus": "1" }
+    },
+    {
+      "id": "wide_culling", "label": "Wide view culling", "group": "Display", "advanced": true,
+      "help": "Widescreen: the game draws what is at the sides of the wide view. Off: the game's own 4:3 culling.",
+      "choices": [
+        { "label": "On", "set": { "wide_culling": "1" } },
+        { "label": "Off", "set": { "wide_culling": "0" } }
+      ],
+      "defaults": { "wide_culling": "1" }
+    },
+    {
       "id": "msaa", "label": "Anti-aliasing", "group": "Display",
       "help": "Smooths the edges of 3D objects.",
       "choices": [
@@ -74,17 +113,6 @@
         { "label": "On", "set": { "game_dither": "1" } }
       ],
       "defaults": { "game_dither": "0" }
-    },
-    {
-      "id": "fps", "label": "Frame rate", "group": "Performance",
-      "help": "60 is the GameCube's own. Higher runs more frames per second at the game's normal speed.",
-      "choices": [
-        { "label": "60 FPS", "set": { "fps": "60" } },
-        { "label": "90 FPS", "set": { "fps": "90" } },
-        { "label": "120 FPS", "set": { "fps": "120" } },
-        { "label": "144 FPS", "set": { "fps": "144" } }
-      ],
-      "defaults": { "fps": "60" }
     },
     {
       "id": "show_fps", "label": "Show frame rate", "group": "Performance",
@@ -121,6 +149,17 @@
         { "label": "Off", "set": { "fast_disc": "0" } }
       ],
       "defaults": { "fast_disc": "1" }
+    },
+    {
+      "id": "button_prompts", "label": "Button prompts", "group": "Controls",
+      "help": "The game's on-screen buttons. Automatic shows PlayStation symbols for a PlayStation controller, else Xbox.",
+      "choices": [
+        { "label": "Automatic", "set": { "button_prompts": "auto" } },
+        { "label": "Xbox", "set": { "button_prompts": "xbox" } },
+        { "label": "PlayStation", "set": { "button_prompts": "playstation" } },
+        { "label": "GameCube", "set": { "button_prompts": "gamecube" } }
+      ],
+      "defaults": { "button_prompts": "auto" }
     },
     {
       "id": "player2", "label": "Player 2", "group": "Multiplayer",
