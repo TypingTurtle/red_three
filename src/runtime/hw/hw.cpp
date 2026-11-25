@@ -2,6 +2,7 @@
 //
 // The whole SDK runs recompiled; devices are modelled at the register level, written from
 // the public descriptions of the hardware (YAGCD and the SDK's own register usage).
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -120,6 +121,16 @@ void viSetRate(int fps) {
 }
 double viRate() { return s_viHz; }
 u32 viRetraceCount() { return s_viFrames; }
+// For a freeze capture (profiler.cpp): interrupts and the retrace, read from another thread
+std::string hwState() {
+    char b[256];
+    const u64 now = tbNow();
+    snprintf(b, sizeof b,
+             "hw: PI INTSR %08X INTMR %08X; retraces %u, last %.1f ms ago, next due in %.3f ms; VI interrupts %04X %04X %04X %04X\n",
+             pi_intsr, pi_intmr, s_viFrames, (double(now) - double(s_viFrameStartTb)) * 1000.0 / double(kTbClock),
+             (double(s_viDueTb) - double(now)) * 1000.0 / double(kTbClock), vi[0x30 / 2], vi[0x34 / 2], vi[0x38 / 2], vi[0x3C / 2]);
+    return b;
+}
 
 // R2_AI_LOG=1: audio events (B boundary + block latched, A AI interrupt acknowledged,
 // M MusyX mixed a block into an AI buffer, D DSP interrupt acknowledged); a block that plays
@@ -1270,6 +1281,8 @@ void aiWrite(u32 off, u32 v) {
 // CP / PE / MI
 // =======================================================================================
 u16 pe[0x10] = {};
+u32 s_finishQueued = 0;          // draw dones waiting behind an unacknowledged one (peFinish)
+std::deque<u16> s_tokenQueue;   // interrupting tokens waiting the same way
 u16 mi[0x80] = {};
 
 u16 cpRead(u32 off) { return gxCpRead(off); }
@@ -1283,6 +1296,16 @@ void peWrite(u32 off, u16 v) {
         const u16 ack = v & 0x0C;
         c = u16((c & 0x0C) | (v & 0x03));
         c &= u16(~ack);
+        // The next queued draw done or token, as its own interrupt (see peFinish)
+        if ((ack & 0x08) && s_finishQueued) {
+            s_finishQueued--;
+            c |= 0x08;
+        }
+        if ((ack & 0x04) && !s_tokenQueue.empty()) {
+            pe[0x0E / 2] = s_tokenQueue.front();
+            s_tokenQueue.pop_front();
+            c |= 0x04;
+        }
         piSetIrq(PI_PE_TOKEN, (c & 0x04) && (c & 0x01));
         piSetIrq(PI_PE_FINISH, (c & 0x08) && (c & 0x02));
         return;
@@ -1336,14 +1359,31 @@ bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines) {
 }
 
 // --- events raised by the GX FIFO parser -----------------------------------------------
+// The GP here runs a burst of commands at once, so two draw dones (or interrupting tokens) can
+// pass before the game has taken the first one's interrupt. On the console the GPU's drawing
+// time keeps them apart, and Rebel Strike counts on that: its draw-done callback releases one
+// queued frame per call (it moves the GP breakpoint to the next frame's end). Two draw dones
+// merged into one interrupt left a frame unreleased, the GP stopped at a breakpoint it could
+// never pass, and the game waited forever for FIFO space (the Hoth soft freeze). Each one is
+// raised on its own: a second waits until the game acknowledges the first.
 void peToken(u16 token, bool irq) {
-    pe[0x0E / 2] = token;
-    if (irq) {
-        pe[0x0A / 2] |= 0x04;
-        piSetIrq(PI_PE_TOKEN, pe[0x0A / 2] & 0x01);
+    if (!irq) {
+        if (s_tokenQueue.empty()) pe[0x0E / 2] = token;
+        return;
     }
+    if (pe[0x0A / 2] & 0x04) {  // one already waiting for the game
+        if (s_tokenQueue.size() < 64) s_tokenQueue.push_back(token);
+        return;
+    }
+    pe[0x0E / 2] = token;
+    pe[0x0A / 2] |= 0x04;
+    piSetIrq(PI_PE_TOKEN, pe[0x0A / 2] & 0x01);
 }
 void peFinish() {
+    if (pe[0x0A / 2] & 0x08) {  // the last draw done is not acknowledged yet
+        if (s_finishQueued < 64) s_finishQueued++;
+        return;
+    }
     pe[0x0A / 2] |= 0x08;
     piSetIrq(PI_PE_FINISH, pe[0x0A / 2] & 0x02);
 }
@@ -1576,6 +1616,8 @@ void hwLoadState(state::Reader& r) {
     r.pod(s_aiCountBase);
     r.pod(s_aiDue);
     r.pod(pe);
+    s_finishQueued = 0;  // (not saved: nothing is queued between frames)
+    s_tokenQueue.clear();
     r.pod(mi);
     if (r.get<u64>() == s_aram.size()) r.bytes(s_aram.data(), s_aram.size());  // (aramBase() stays put)
     else r.ok = false;
