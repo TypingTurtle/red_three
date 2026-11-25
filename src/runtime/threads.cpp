@@ -419,6 +419,24 @@ void deliverException(Ctx& c, u32 exc, u32 pc) {
 
 u64 g_safepoints = 0, g_exceptions = 0;  // R2_GX_LOG statistics
 
+// OSCurrentContext (0x800000D4) is where an exception saves what it interrupted. The OS keeps
+// it set whenever interrupts are on, together with its physical address at 0x800000C0 (which
+// the hardware's exception prologue uses). Seen once in Rescue on Ralltiir: zero with
+// interrupts on, which was fatal here. Take the context from 0xC0 then (and put it back), or
+// hold the interrupt until the OS sets one; logged, with the guest call chain, either way.
+bool currentContextReady() {
+    if (rd32(0x800000D4)) [[likely]] return true;
+    static int n = 0;
+    const u32 phys = rd32(0x800000C0);
+    if (phys && phys < 0x01800000) {
+        if (n++ < 5) logf("irq", "OSCurrentContext was 0 with interrupts on; restored %08X from 0xC0 %s", phys | 0x80000000, guestBacktrace().c_str());
+        wr32(0x800000D4, phys | 0x80000000);
+        return true;
+    }
+    if (n++ < 5) logf("irq", "no current context (0xD4 0, 0xC0 %08X) with interrupts on: interrupt held %s", phys, guestBacktrace().c_str());
+    return false;
+}
+
 void safepoint(Ctx& c, u32 pc) {
     g_safepoints++;
     // a save state request: the snapshot is taken here, with only recompiled frames (and the
@@ -427,6 +445,10 @@ void safepoint(Ctx& c, u32 pc) {
     g_irqPending = 0;
     runDueEvents();
     if (!(c.msr & kMsrEE)) return;
+    if ((piPending() || decPending()) && !currentContextReady()) [[unlikely]] {
+        g_irqPending = 1;  // (again at the next safepoint)
+        return;
+    }
     if (piPending()) {
         deliverException(c, 4, pc);
     } else if (decPending()) {
