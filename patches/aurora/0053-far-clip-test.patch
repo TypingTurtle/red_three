@@ -1,0 +1,29 @@
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -8,6 +8,7 @@
+ #include "shader_info.hpp"
+ #include "wgsl_helpers.hpp"
+ 
++#include <cstdlib>
+ #include <dolphin/gx/GXEnum.h>
+ 
+ #include <absl/container/flat_hash_set.h>
+@@ -1055,6 +1056,17 @@
+       "\n    if (out.pos.z >= 0.0 && out.pos.z <= out.pos.w) {"
+       "\n        out.pos.z = clamp(out.pos.w * ubuf.depth_range.x + out.pos.z * ubuf.depth_range.y, 0.0, out.pos.w);"
+       "\n    }";
++  // Red Three (R2_FAR_CLIP=0, a test): vertices beyond the far plane are kept at the far depth
++  // instead of being clipped. Rebel Strike's cloud ceilings end in a straight line on screen at
++  // the projection's far distance (flight: far 5000, the line near the middle; the AT-ST: far
++  // 1800, higher up), where Dolphin shows the overcast up to the horizon.
++  static const bool keepFar = [] {
++    const char* e = std::getenv("R2_FAR_CLIP");
++    return e && *e == '0';
++  }();
++  if (keepFar) {
++    vtxXfrAttrsPre += UseReversedZ ? "\n    out.pos.z = max(out.pos.z, 0.0);" : "\n    out.pos.z = min(out.pos.z, out.pos.w);";
++  }
+   vtxXfrAttrsPre += fmt::format(
+       "\n    let nrm_tmp = vec4f({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
+       "\n    let mv_nrm = select(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);",
