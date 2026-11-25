@@ -723,6 +723,7 @@ u32 texelBits(u32 fmt) {
 struct CopyDest {
     u32 bytes = 0;         // the largest copy made there, in memory
     u32 w = 0, h = 0, bits = 0;  // the last copy: texels and bits a texel
+    u32 fmt = 0;           // its copy format (copyFormat)
     u64 hash = 0;          // of those bytes in guest memory, at the last copy
     u64 checked = ~0ull;   // frame of the last comparison
 };
@@ -992,6 +993,7 @@ void prepareCopy(u32 cp) {
         d.w = dw;
         d.h = dh;
         d.bits = texelBits(fmt);
+        d.fmt = fmt;
         d.bytes = std::max(d.bytes, copyBytes(fmt, dw, dh));
         const u8* mem = physPtr(dest, d.bytes);
         if (!mem) mem = physPtr(dest, d.bytes = copyBytes(fmt, dw, dh));
@@ -2571,6 +2573,67 @@ bool replayedBp(u32 reg) {
 
 void gpuDrain() { gpSync(); }
 
+// Before a save state: what the game's texture copies hold, read back into guest memory. They
+// live only on the GPU here (the hardware writes them to memory), and some are made once - in
+// Guns of Dubrillion's play a 96x96 RGBA8 copy the walkway's walls sample is made long before -
+// so after a load in a new session they were whatever memory held (the walls drew as rainbow
+// noise). Read back, they are in the state, as on the console. The save waits for the readback
+// (a frame or two; at most 30 tries, then it saves without what didn't come). R2_NO_SAVE_COPIES=1: off.
+bool saveCopiesReady() {
+    static const bool off = envFlag("R2_NO_SAVE_COPIES");
+    if (off || !s_enabled) return true;
+    static AuroraReadbackStream stream = 0;
+    static int tries = 0;
+    static std::vector<u32> addrs;
+    if (!stream) stream = AuroraReadbackCreateStream();
+    if (tries == 0) {
+        addrs.clear();
+        std::vector<AuroraReadbackCopySrc> srcs;
+        for (const auto& [addr, d] : s_copyDests) {
+            if (s_dispDests.count(addr)) continue;  // (display copies: the XFB, not a texture)
+            const u8* host = physPtr(addr, copyBytes(d.fmt, d.w, d.h));
+            if (!host) continue;
+            // Only where memory is as it was at the copy: memory the game has since filled with
+            // something else is the game's now (writing the copy over it crashed the game).
+            const u8* all = physPtr(addr, d.bytes);
+            if (!all || XXH3_64bits(all, d.bytes) != d.hash) continue;
+            addrs.push_back(addr);
+            srcs.push_back({u64(addr), host});
+        }
+        if (srcs.empty()) return true;
+        if (!AuroraReadbackCaptureCopies(stream, srcs.data(), u32(srcs.size()))) {
+            logf("state", "save: the texture copies can't be read back (saved without them)");
+            return true;
+        }
+        tries = 1;
+        return false;
+    }
+    std::vector<std::vector<u8>> bufs(addrs.size());
+    std::vector<AuroraReadbackDest> dests(addrs.size());
+    for (size_t i = 0; i < addrs.size(); i++) {
+        const CopyDest& d = s_copyDests[addrs[i]];
+        bufs[i].resize(copyBytes(d.fmt, d.w, d.h));
+        dests[i] = {u64(addrs[i]), bufs[i].data(), u32(bufs[i].size()), GX_FALSE};
+    }
+    AuroraReadbackGet(stream, dests.data(), u32(dests.size()));
+    u32 found = 0;
+    for (const auto& d : dests) found += d.found ? 1 : 0;
+    if (found < dests.size() && ++tries <= 30) return false;
+    for (size_t i = 0; i < addrs.size(); i++) {
+        if (!dests[i].found) continue;
+        CopyDest& d = s_copyDests[addrs[i]];
+        const u8* all = physPtr(addrs[i], d.bytes);
+        if (!all || XXH3_64bits(all, d.bytes) != d.hash) continue;  // (changed while waiting)
+        if (u8* mem = physPtr(addrs[i], u32(bufs[i].size()))) {
+            memcpy(mem, bufs[i].data(), bufs[i].size());
+            if (const u8* all = physPtr(addrs[i], d.bytes)) d.hash = XXH3_64bits(all, d.bytes);  // (still the copy)
+        }
+    }
+    logf("state", "save: %u of %zu texture copies read back into memory (%d tries)", found, dests.size(), tries);
+    tries = 0;
+    return true;
+}
+
 void bridgeSaveState(state::Writer& w) {
     w.section("GFX ");
     w.pod(s_bp);
@@ -2638,6 +2701,19 @@ void bridgeAfterLoad() {
         fifo::write_u8(0x61);
         fifo::write_u32(0xFE000000u | mask);
     }
+    // EFB copy destinations belong to the session before the load (they are not saved): the
+    // loaded game has its own textures there. Kept, Aurora went on sampling the old copies for
+    // them - after a load in Guns of Dubrillion's play, the walls beside the walkway (CMPR
+    // 512x512 at 011CA5E0 and its neighbours) drew as rainbow noise. The game remakes its copies
+    // each frame.
+    for (const auto& [addr, dest] : s_copyDests) {
+        if (u8* host = physPtr(addr, 32)) {
+            aur(GX_AURORA_DESTROY_COPY_TEX);
+            fifo::write_u64(reinterpret_cast<u64>(host));
+        }
+    }
+    s_copyDests.clear();
+    s_dispDests.clear();
     for (Array& a : s_arrays) a.sentSize = 0;
     for (TexMap& t : s_tex) t.dirty = true;
     for (TlutSlot& t : s_tlutSlots) t = TlutSlot{};

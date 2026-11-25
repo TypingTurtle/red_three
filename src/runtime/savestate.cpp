@@ -29,6 +29,7 @@
 namespace rt::state {
 
 volatile bool g_pending = false;
+bool s_retrySave = false;  // a save waiting for the texture copies (service)
 
 namespace {
 
@@ -289,6 +290,10 @@ void service(Ctx&) {
             gfx::toast("NO SAVE STATE WHILE SKIPPING");
             return;
         }
+        if (!gfx::saveCopiesReady()) {  // the texture copies' contents first (gx_bridge.cpp)
+            s_retrySave = true;
+            return;
+        }
         finishWrite();
         threadsYieldToRoot(rootSave);
     } else if (op == Op::Load) {
@@ -323,6 +328,10 @@ void service(Ctx&) {
 
 // R2_STATE_SCRIPT="<seconds>:save|load:<slot>,...": saves and loads at those times (tests)
 void scriptTick() {
+    if (s_retrySave) {  // (once a frame)
+        s_retrySave = false;
+        request(Op::Save, s_doneSlot);
+    }
     struct Step {
         double at;
         Op op;
