@@ -6,6 +6,9 @@
 #include <limits>
 #include <vector>
 
+#include <unordered_map>
+#include <cstdio>
+#include "mods.h"
 #include "runtime.h"
 #include "table.h"
 #include "hw/gx_fifo.h"
@@ -164,8 +167,61 @@ void watchHost(u32 phys, u32 len, const char* who) {
          p ? u32(p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]) : 0, describeAddr(curCtx().curFn).c_str());
 }
 
+// R2_TRACE_COUNT=<from>-<to>[,<from>-<to>...] (seconds since start; needs R2_TRACE=1): how often
+// each function ran in each window, written to logs/calls_<from>-<to>.txt when the window ends.
+// Comparing two windows (a cutscene and play) shows what only one of them runs.
+namespace {
+struct CountWindow {
+    double from, to;
+    bool written = false;
+};
+std::vector<CountWindow> s_countWindows;
+std::unordered_map<u32, u64> s_counts;
+int s_countWin = -1;
+u64 s_countCheck = 0;
+void countCalls(u32 addr) {
+    static const bool parsed = [] {
+        if (const char* e = getenv("R2_TRACE_COUNT"))
+            for (const char* p = e; *p;) {
+                char* end;
+                const double a = strtod(p, &end);
+                if (*end != '-') break;
+                const double b = strtod(end + 1, &end);
+                s_countWindows.push_back({a, b});
+                p = *end == ',' ? end + 1 : end;
+            }
+        return true;
+    }();
+    (void)parsed;
+    if (s_countWindows.empty()) return;
+    if ((++s_countCheck & 0xFFF) == 0) {  // (the clock now and then)
+        const double t = double(tbHostNow()) / double(kTbClock);
+        if (s_countWin >= 0 && t >= s_countWindows[size_t(s_countWin)].to) {
+            CountWindow& w = s_countWindows[size_t(s_countWin)];
+            std::vector<std::pair<u32, u64>> v(s_counts.begin(), s_counts.end());
+            std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.second > y.second; });
+            char name[64];
+            snprintf(name, sizeof name, "/logs/calls_%g-%g.txt", w.from, w.to);
+            if (FILE* f = fopen((mods::userDir() + name).c_str(), "w")) {
+                for (auto& [a, n] : v) fprintf(f, "%08X %llu\n", a, (unsigned long long)n);
+                fclose(f);
+            }
+            logf("trace", "calls %g-%g s: %zu functions written to logs%s", w.from, w.to, v.size(), name + 5);
+            w.written = true;
+            s_counts.clear();
+            s_countWin = -1;
+        }
+        if (s_countWin < 0)
+            for (size_t i = 0; i < s_countWindows.size(); i++)
+                if (!s_countWindows[i].written && t >= s_countWindows[i].from && t < s_countWindows[i].to) s_countWin = int(i);
+    }
+    if (s_countWin >= 0) s_counts[addr]++;
+}
+}  // namespace
+
 void traceEnter(Ctx& c, u32 addr) {
     c.curFn = addr;
+    countCalls(addr);
     s_ring[s_ringPos & 63] = addr;
     s_ringPos = s_ringPos + 1;
     if (!s_logFns.empty()) [[unlikely]] {

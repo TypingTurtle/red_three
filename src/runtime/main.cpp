@@ -607,6 +607,16 @@ void viFrameHook() {
     if (noGfx) input::poll();  // otherwise the renderer polls (Aurora pads)
     else gfx::vblank();
     state::scriptTick();  // R2_STATE_SCRIPT (tests)
+    // R2_TEST_STALL=<seconds>: once, that far in, the game thread stops for 15 s (tests the
+    // freeze capture: profiler.cpp writes logs/freeze_*.txt after 10 s without a frame)
+    if (static const double stallAt = [] { const char* e = getenv("R2_TEST_STALL"); return e ? atof(e) : 0.0; }(); stallAt > 0) {
+        static bool done = false;
+        if (!done && double(tbNow() - s_t0Tb) / double(kTbClock) >= stallAt) {
+            done = true;
+            logf("test", "R2_TEST_STALL: the game thread stops for 15 s");
+            std::this_thread::sleep_for(std::chrono::seconds(15));
+        }
+    }
     if (s_frames % 120 == 0) vmAramReport();
     // R2_WATCH_PTR=<addr>[,<offset>,<len>[,<from seconds>]] (hex): R2_WATCH on what the pointer at addr points to,
     // offset -0x20 len 0x20 by default (the game's heap block header: who corrupts it?)

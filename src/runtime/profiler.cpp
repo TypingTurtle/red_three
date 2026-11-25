@@ -14,7 +14,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include "hw/musyx_dsp.h"
+#include "mods.h"
 #include "runtime.h"
 #include "game.h"
 
@@ -254,6 +257,36 @@ void stallReport(const std::vector<StallSample>& samples, double ms, bool ongoin
 std::atomic<u64> s_lastPresent{0};
 #endif
 
+// A freeze capture: what the game is waiting for, written from the watchdog's own thread while no
+// frame comes (F10 cannot reach the frozen game thread, and a frame dump needs frames).
+// logs/freeze_<seconds since start>.txt: the event table, interrupts, the retrace.
+void writeFreezeCapture(const char* why, double stalledMs) {
+    const std::string dir = mods::userDir() + "/logs";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);  // (a fresh user folder has none yet)
+    char name[96];
+    snprintf(name, sizeof name, "/freeze_%.0f.txt", double(tbHostNow()) / double(kTbClock));
+    const std::string path = dir + name;
+    FILE* f = fopen(path.c_str(), "w");
+    if (!f) {
+        logf("stall", "freeze capture: cannot write %s", path.c_str());
+        return;
+    }
+    fprintf(f, "Red Three freeze capture (%s): %.0f ms without a new frame, level %u\n", why, stalledMs, stallLevel());
+    fprintf(f, "%s%s%s%s", eventsState().c_str(), hwState().c_str(), gxFifoState().c_str(), peState().c_str());
+    // The game's threads (the OS's active-thread list at 0x800000DC, linked at +0x2FC): what each
+    // waits on. State 1 ready, 2 running, 4 waiting (queue: the thread queue it sleeps on).
+    fprintf(f, "guest threads (current %08X):\n", peekGuest32(0x800000E4));
+    u32 t = peekGuest32(0x800000DC);
+    for (int i = 0; t && i < 64; i++, t = peekGuest32(t + 0x2FC)) {
+        fprintf(f, "  %08X state %u prio %u suspend %u queue %08X\n", t, peekGuest32(t + 0x2C8) >> 16,
+                peekGuest32(t + 0x2D0), peekGuest32(t + 0x2CC), peekGuest32(t + 0x2DC));
+    }
+    fprintf(f, "The game thread's stacks are in the session log (the stall lines).\n");
+    fclose(f);
+    logf("stall", "freeze capture (%s) written to %s", why, path.c_str());
+}
+
 #ifdef _WIN32
 void stallWatchdog(HANDLE thread) {
     // 250 ms without a frame (R2_STALL_MS=<ms>: another threshold, e.g. 100 for shorter hitches)
@@ -269,12 +302,26 @@ void stallWatchdog(HANDLE thread) {
         if (!last || tbHostNow() - last < kStall) continue;
         std::vector<StallSample> samples;
         u64 reported = last;
+        bool captured = false;
         while (s_lastPresent.load(std::memory_order_relaxed) == last) {
             StallSample s{};
             if (sampleStack(thread, s.f, kStallDepth)) samples.push_back(s);
             static const bool detail = envFlag("R2_STALL_DETAIL");  // (every millisecond)
             Sleep(detail ? 1 : 5);
             const u64 now = tbHostNow();
+            // F10 in a freeze (2 s without a frame), read from the keyboard directly while this
+            // process's window is in front; and once by itself 10 s in (twice a session at most)
+            if (!captured && now - last >= 2 * kTbClock) {
+                static u32 autoCaptures = 0;
+                DWORD pid = 0;
+                if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &pid);
+                const bool f10 = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F10) & 0x8000);
+                if (f10 || (now - last >= kInterim && autoCaptures < 2)) {
+                    if (!f10) autoCaptures++;
+                    writeFreezeCapture(f10 ? "F10" : "10 s", double(now - last) * 1000.0 / double(kTbClock));
+                    captured = true;
+                }
+            }
             if (now - reported >= kInterim && s_lastPresent.load(std::memory_order_relaxed) == last) {
                 stallReport(samples, double(now - last) * 1000.0 / double(kTbClock), true);
                 samples.clear();
@@ -293,9 +340,16 @@ void stallWatchdog() {
         const u64 last = s_lastPresent.load(std::memory_order_relaxed);
         if (!last || tbHostNow() - last < kStall) continue;
         u64 reported = last;
+        bool captured = false;
         while (s_lastPresent.load(std::memory_order_relaxed) == last) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             const u64 now = tbHostNow();
+            static u32 autoCaptures = 0;
+            if (!captured && now - last >= kInterim && autoCaptures < 2) {
+                autoCaptures++;
+                writeFreezeCapture("10 s", double(now - last) * 1000.0 / double(kTbClock));
+                captured = true;
+            }
             if (now - reported >= kInterim && s_lastPresent.load(std::memory_order_relaxed) == last) {
                 logf("stall", "still waiting: %.0f ms without a new frame (level %u)", double(now - last) * 1000.0 / double(kTbClock),
                      stallLevel());

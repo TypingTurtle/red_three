@@ -323,6 +323,16 @@ u32 regPair(u32 lo, u32 hi) { return (u32(s_cpReg[hi / 2] & 0x3FF) << 16) | s_cp
 }  // namespace
 
 GxStats& gxStats() { return s_stats; }
+std::string gxFifoState() {
+    char b[320];
+    snprintf(b, sizeof b,
+             "GP FIFO: base %08X end %08X read %08X write %08X (%u bytes unread), breakpoint %08X%s%s, CP_CR %04X "
+             "(read %d, bp %d, bp irq %d, link %d), %zu bytes of a partial command\n",
+             s_cpBase, s_cpEnd, s_cpRp, s_cpWp, cpDistance(), s_cpBp, (s_cpCr & CR_BP) ? " enabled" : " off",
+             s_bpHit ? ", GP stopped there" : "", s_cpCr, s_cpCr & 1, (s_cpCr >> 1) & 1, (s_cpCr >> 5) & 1, (s_cpCr >> 4) & 1,
+             s_cmd.size());
+    return b;
+}
 void gxSetSink(GxSink sink) { s_sink = sink; }
 void gxSetSyncHook(void (*hook)()) { s_syncHook = hook; }
 void gxInit() {

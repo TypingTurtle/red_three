@@ -1359,6 +1359,13 @@ bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines) {
 }
 
 // --- events raised by the GX FIFO parser -----------------------------------------------
+std::string peState() {  // (freeze captures)
+    char b[160];
+    snprintf(b, sizeof b, "PE: CTRL %04X (token irq %s, draw done irq %s), token %04X, %u draw dones and %zu tokens queued\n",
+             pe[0x0A / 2], (pe[0x0A / 2] & 4) ? "raised" : "clear", (pe[0x0A / 2] & 8) ? "raised" : "clear", pe[0x0E / 2],
+             s_finishQueued, s_tokenQueue.size());
+    return b;
+}
 // The GP here runs a burst of commands at once, so two draw dones (or interrupting tokens) can
 // pass before the game has taken the first one's interrupt. On the console the GPU's drawing
 // time keeps them apart, and Rebel Strike counts on that: its draw-done callback releases one

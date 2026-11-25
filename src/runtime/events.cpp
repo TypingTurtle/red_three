@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <string>
 #include <thread>
 
 #include "runtime.h"
@@ -271,6 +272,26 @@ void runDueEvents() {
         }
         if (fire && g_eventHandlers[id]) g_eventHandlers[id]();
     }
+}
+
+// For a freeze capture (profiler.cpp): the event table as the timer sees it, from any thread
+std::string eventsState() {
+    static const char* names[EV_COUNT] = {"VI", "DEC", "DI", "AI", "ARAM", "DSP", "SI", "EXI0", "EXI1", "EXI2"};
+    const u64 now = tbNow(), e = s_earliest.load();
+    char line[160];
+    std::string out;
+    snprintf(line, sizeof line, "events: now %llu, earliest %s%.3f ms, irq pending %u, line %u, timer raised %llu, idle skip %.0f ms\n",
+             (unsigned long long)now, e == ~0ull ? "none " : "", e == ~0ull ? 0.0 : (double(e) - double(now)) * 1000.0 / double(kTbClock),
+             unsigned(g_irqPending), unsigned(g_irqLine), (unsigned long long)g_timerFlags, double(g_warpTb) * 1000.0 / double(kTbClock));
+    out += line;
+    for (int id = 0; id < EV_COUNT; id++) {
+        const u64 d = s_due[id];
+        if (!d) continue;
+        snprintf(line, sizeof line, "  %-5s due in %.3f ms%s\n", names[id], (double(d) - double(now)) * 1000.0 / double(kTbClock),
+                 d <= now ? " (overdue)" : "");
+        out += line;
+    }
+    return out;
 }
 
 // --- decrementer ----------------------------------------------------------------------
