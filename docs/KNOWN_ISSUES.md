@@ -81,3 +81,19 @@ Check the water and the map-edge turn-around with wide culling on, then consider
 ### Stutter comes first
 
 Sam's call after the Geonosis run: the cutscene and hangar stutter above matters more than the culling. Widescreen isn't worth much if the game doesn't feel smooth.
+
+## Guns of Dubrillion, reported 2026-11-24 (16:9, 2160p, build of 17:56)
+
+Captures (text and picture) are in `Playtesting\user\logs`; the numbers are the `gx_frame_<n>` files.
+
+| Issue | Captures | What they show | Next step |
+| --- | --- | --- | --- |
+| Sky: a hard horizontal line, a flat band below the clouds | 80376 (flight), 104881, 110006 (intro cutscene), 129638 (AT-ST cockpit) | The cloud layer ends at a straight edge about halfway up. Ruled out: clipping switched off for the sky (XF 1005 is 0 for every draw in 80376 and 104881). Same look as the Destrillion sky line (41837). | Find the sky's draws by switching draws off (`R2_GX_SKIP` with the capture's `DRAW #` numbers) and compare their projection with the scene's. |
+| Cutscene: scenery missing at the picture's edge | 104245 (black wedge, bottom left), 104521 | Letterboxed frames keep the game's own 4:3 culling volume while the picture is opened to 16:9. | The wide-culling hook (`hle_game_glre64.cpp`) for letterboxed frames. |
+| Missile lock indicator away from its target; AT-ST crosshair moves between cockpit and chase view | 112901, 129638 | 2D sprites that follow a 3D point are placed by the HUD rules (kept 4:3, anchored) instead of over the widened picture. Same family as the on-foot target indicator and the targeting computer highlights. | Identify these draws and give them the screen-space rule (`screenSpace2D`). |
+| Shadows too dark (hangar floor black) | 156639 | The frame opens with two orthographic passes into the 256x256 area at the EFB's corner (shadow maps), each copied twice: as I8 without clearing, then at half size as I4 with clearing. These passes sit exactly on their area (no 2-pixel bias), so Aurora patch 0051 does not move them. Cause not found. | Look at the two copies themselves in a headless run (F10 saves each EFB), then at how the I4/I8 copies are converted. See also the hangar shadow entry above: the same passes. |
+
+Requests from the same session:
+
+- **Turrets and the AT-AT: aim that stays put.** The game reads the stick as a position that springs back, so the aim returns when the stick does. An option (launcher) to hold the aim needs the stick integrated into a held position while in those sections, and so a way to tell those sections from flight, where the stick must stay as it is. Not started: the section has to be found in the game's state first (or a button toggles it as a first version).
+- **AT-ST cockpit: vertical aim a little less sensitive.** A per-section scale on the stick's y; needs the same knowledge of the section.
