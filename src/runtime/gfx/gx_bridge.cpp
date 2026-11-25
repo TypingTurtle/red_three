@@ -2198,8 +2198,11 @@ void onCommand(const u8* p, u32 len) {
                     u8* keys[2] = {physPtr(base, 32), nullptr};
                     static const bool sharpOnly = envFlag("R2_SHARP_SNAPSHOT");
                     if (!sharpOnly && copyW <= 1024) {
+                        // Allocated once at the largest size and never resized: the renderer keeps
+                        // the copy under this address, and a buffer that moved left it reading freed
+                        // memory (a crash launching Hoth, when the XFB's width changed)
                         auto& soft = s_softKeys[base];
-                        if (soft.size() < size_t(copyW) * 2 * 580) soft.resize(size_t(copyW) * 2 * 580);
+                        if (soft.empty()) soft.resize(size_t(1024) * 2 * 580);
                         keys[1] = soft.data();
                     }
                     for (int k = 0; k < 2; k++) {
