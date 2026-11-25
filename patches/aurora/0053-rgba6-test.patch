@@ -1,0 +1,44 @@
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -593,7 +593,8 @@
+   u8 lineMode : 2 = 0; // 1 = GX_LINES, 2 = GX_LINESTRIP, 3 = GX_POINTS
+   u8 fogRangeEnabled : 1 = false;
+   u8 zFreeze : 1 = false; // depth from the zfreeze reference plane (GenMode bit 19)
+-  u8 pad1 : 4 = 0;
++  u8 rgba6 : 1 = false;   // the EFB is RGBA6_Z24: the output is cut to 6 bits a channel (R2_RGBA6)
++  u8 pad1 : 3 = 0;
+   u8 pad2 = 0;
+   std::array<AttrConfig, MaxVtxAttr> attrs;
+   std::array<TevSwap, MaxTevSwap> tevSwapTable;
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "gx.hpp"
+ 
+ #include "pipeline.hpp"
+@@ -584,6 +585,12 @@
+   } else {
+     config.shaderConfig.lineMode = 0;
+     config.shaderConfig.zFreeze = g_gxState.zFreeze;
++    // Test (R2_RGBA6=1): an RGBA6_Z24 EFB keeps 6 bits a channel, as Dolphin emulates. Games that
++    // count in the EFB's alpha (Rebel Strike's on-foot targeting computer builds its lens mask
++    // with alpha-only adds and subtracts, copies the alpha and reads it through a palette) see
++    // other values at 8 bits.
++    static const bool rgba6 = [] { const char* e = std::getenv("R2_RGBA6"); return e && *e == '1'; }();
++    config.shaderConfig.rgba6 = rgba6 && g_gxState.pixelFmt == GX_PF_RGBA6_Z24;
+   }
+   config.shaderConfig.tevSwapTable = g_gxState.tevSwapTable;
+   for (u8 i = 0; i < g_gxState.numTevStages; ++i) {
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -1646,6 +1646,9 @@
+     // GX destination alpha is set via the blend constant
+     fragmentFn += "\n    prev.a = 1.0;";
+   }
++  if (config.rgba6) {  // RGBA6_Z24 EFB: 6 bits a channel (R2_RGBA6, gx.cpp)
++    fragmentFn += "\n    prev = round(clamp(prev, vec4f(0.0), vec4f(1.0)) * 63.0) / 63.0;";
++  }
+ 
+   std::string fragmentOutput;
+   std::string_view fragmentOutputType = "@location(0) vec4f"sv;
