@@ -112,6 +112,8 @@ void setAudioSpeed(double speed, bool mute) {
     s_audioSpeed = speed < 1.0 ? 1.0 : speed;
     s_audioMute = mute;
 }
+static u64 s_movieReadTb = 0;  // the last disc read from a movie file (discIsMovie)
+double secondsSinceMovieRead() { return s_movieReadTb ? double(tbNow() - s_movieReadTb) / double(kTbClock) : 1e9; }
 void setDvdBoost(double boost) { s_dvdBoost = boost < 1.0 ? 1.0 : boost; }
 
 void viSetRate(int fps) {
@@ -326,6 +328,7 @@ void diStart() {
             latencyTb += u64(double(s_diOp.len) * double(kTbClock) / (mbps * 1024.0 * 1024.0));
             latencyTb = u64(double(latencyTb) / s_dvdBoost);
         }
+        if (discIsMovie(u64(s_diOp.off) << 2)) s_movieReadTb = tbNow();
         if (static const bool dvdLog = envFlag("R2_DVD_LOG"); dvdLog) {
             const u64 o = u64(s_diOp.off) << 2;
             logf("dvd", "read %08llX len %X -> %08X  %s", (unsigned long long)o, s_diOp.len, s_diOp.mar, discFileAt(o).c_str());

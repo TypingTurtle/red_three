@@ -561,6 +561,22 @@ std::string discFileAt(u64 off) {
     return "";
 }
 
+// A movie file (Rebel Strike's .vid, the SDK's .thp): the cinematic skip tells a movie from a
+// bare loading or results screen by these being read (hle_game_glre64.cpp)
+bool discIsMovie(u64 off) {
+    static size_t last = ~size_t(0);
+    if (last < s_files.size() && off >= s_files[last].off && off < u64(s_files[last].off) + s_files[last].size) return true;
+    for (size_t i = 0; i < s_files.size(); i++) {
+        const auto& f = s_files[i];
+        if (off < f.off || off >= u64(f.off) + f.size) continue;
+        const auto& p = f.path;
+        const bool movie = p.size() > 4 && (p.compare(p.size() - 4, 4, ".vid") == 0 || p.compare(p.size() - 4, 4, ".thp") == 0);
+        if (movie) last = i;
+        return movie;
+    }
+    return false;
+}
+
 // --- guest thread dump (debugging; races with the guest, reads memory without faulting) ---
 u32 peekGuest32(u32 a) {
     u8* p;

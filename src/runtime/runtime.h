@@ -131,6 +131,8 @@ bool discRead(u64 off, void* dst, u32 len);
 // RVZ image, 1.4 GiB") when it could be read
 std::string discProblem(const std::string& path, std::string* what = nullptr);
 std::string discFileAt(u64 off);  // "path+0xoffset" of the disc file containing off (debugging)
+bool discIsMovie(u64 off);        // main.cpp: off is in a movie file (.vid / .thp)
+double secondsSinceMovieRead();   // hw.cpp: guest seconds since the disc last read a movie file
 void hwInit();
 void viFrameHook();  // called once per guest frame (XFB handoff)
 bool viIsFramebuffer(u32 addr);  // hw.cpp: has the VI been told to scan out this XFB?

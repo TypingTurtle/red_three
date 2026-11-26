@@ -44,11 +44,18 @@ void hleFrame() {
     lastTb = tb;
     const u32 lines = viXfbLines();
     // A movie (the opening one plays full frame, 450 lines): the game draws each picture as one
-    // textured quad, so a run of frames with at most two draws is one; no screen of play or of
-    // the menus is that bare.
+    // textured quad, so a run of frames with at most two draws is one - while the disc is
+    // streaming a movie file. Loading and results screens are as bare: counted as movies, a skip
+    // ran on past the end of Hoth's last movie for over a minute (most likely into a screen that
+    // waits for a press, not drawn while skipping) until a press ended it.
     static int bareFrames = 0;
     bareFrames = gfx::lastFrameDraws() <= 2 ? bareFrames + 1 : 0;
-    const bool movie = bareFrames >= 30;
+    const bool movie = bareFrames >= 30 && secondsSinceMovieRead() < 2.0;
+    static bool wasMovie = false;
+    if (movie != wasMovie) {
+        logf("skip", "movie %s", movie ? "playing" : "over");
+        wasMovie = movie;
+    }
     const bool cinematic = (lines > 0 && lines < 400) || movie;
     static u32 lastLines = 0;
     if (lines != lastLines) {
