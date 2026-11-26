@@ -32,7 +32,12 @@ sound, saves to a memory card, and runs missions at 60 fps, including two-player
 Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
 - Some shadows on foot are darker than on a GameCube (a darkened box around characters).
-- A few culling gaps at the screen's edges, mostly on screens wider than 16:9.
+- Culling gaps at the screen's edges in a few places, mostly on screens wider than 16:9: the
+  mission select room (black corners, pilots popping in), the opening behind Vader, a wall in
+  Extraction from Ralltiir's opening.
+- The AT-ST's aiming reticle doesn't line up with its line of fire in widescreen.
+- The cockpit targeting computer's view is slightly off (seen on a screen wider than 16:9).
+- Frame rates above 60 are turned off for now.
 - With anti-aliasing on, F10 bug captures save no picture.
 - The cheats in the launcher's Cheats tab were made for Rogue Leader and are unreliable here.
   The game's own passcodes work.
