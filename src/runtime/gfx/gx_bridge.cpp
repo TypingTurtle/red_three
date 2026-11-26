@@ -1984,8 +1984,14 @@ void onCommand(const u8* p, u32 len) {
     }
     const u8 op = p[0];
     if (op >= 0x80 && op < 0xC0) {
-        // skipping a cinematic (hle_game.cpp): the game runs flat out and nothing is drawn
-        if (cinematicSkip()) {
+        // skipping a cinematic (hle_game.cpp): the game runs flat out and nothing is drawn -
+        // but render-to-texture passes (a viewport narrower than the frame; the frame is 512 or
+        // 640 wide, the passes 256 at most) still are: their texture copies are made either way,
+        // and a texture the game renders once and keeps came out of an EFB nothing was drawn in.
+        // Rebel Strike's Death Star renders its lights' textures as play starts, within the
+        // skip's last 30 frames: after a held-B skip the level stayed black but for a few lights.
+        const bool pass = s_vpKnown && 2.f * std::abs(asFloat(s_xfVp[0])) < 400.f;
+        if (cinematicSkip() && !pass) {
             s_skipFrame = s_frames;
             s_frameDraws++;  // (counted all the same: the skip ends when frames are no longer a movie's)
             return;
