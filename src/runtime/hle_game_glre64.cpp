@@ -68,9 +68,12 @@ void hleFrame() {
     // lit floor) is neither letterboxed nor a movie: its scene object is playing (seen by the
     // camera update within the last few frames)
     s_hleFrames++;
-    // (off unless R2_SCENE_SKIP=1 until it is known the menus don't play such scenes: holding B to
-    // go back would start a skip there)
-    static const bool sceneSkip = envFlag("R2_SCENE_SKIP");
+    // (on by default: the menus play no such scene, so holding B to go back starts no skip there
+    // (tested headless: main menu, Select Game, and B held in flight); R2_SCENE_SKIP=0 turns it off)
+    static const bool sceneSkip = [] {
+        const char* v = getenv("R2_SCENE_SKIP");
+        return !v || !*v || strcmp(v, "0") != 0;
+    }();
     const bool scene = sceneSkip && s_sceneFrames >= 30 && s_hleFrames - s_sceneLast < 10;
     const bool cinematic = (lines > 0 && lines < 400) || movie || scene;
     s_skipMovie = s_skip && movie;
