@@ -43,9 +43,11 @@ float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
 static void endSkippedMovie(u32 r13);  // (below)
 
 static void unlocksFrame();  // (below)
+static void hangarFrame();
 
 void hleFrame() {
     unlocksFrame();
+    hangarFrame();
     static const bool off = envFlag("R2_NO_HOLD_SKIP");
     if (off) return;
     static u64 lastTb = 0;
@@ -503,6 +505,61 @@ static void unlocksFrame() {
     }
     s_bitsSeen.store(bits, std::memory_order_relaxed);
     s_bitsKnown.store(true, std::memory_order_relaxed);
+}
+
+// The Jedi starfighter and co-op Raid on Bespin. BuildHangar (0x7F334490, at a mission's load)
+// fills three craft lists (bytes, 50 ends each): shown 0x7F66CE44, flyable 0x7F66CE88 and offered
+// 0x7F66CECC, and keeps the two players' craft from its mission table at r13 - 0x5C98 / - 0x5C94
+// (50: one player). The mission's own craft go in all three (0x7F335330). A co-op hangar
+// (0x7F3340F0) puts the passcode craft (CraftAvail 0x7F3181DC) only in shown and offered
+// (0x7F335484) until the mission has been completed once (0x7F318C14), when its extra-craft table
+// (0x7F746F6A) adds them as flyable too. In the hangar a craft object can share its bay with
+// another (its +0x54 link): the object stays hidden while the linked craft is on the shown list
+// (0x7F28E3C4). The Jedi starfighter (craft 28, cheat 23) shares the bay of the second A-wing,
+// and Raid on Bespin (mission 0x20) has both players in A-wings, so with the passcode entered
+// before that mission was completed player 2's A-wing was hidden behind a Jedi starfighter that
+// could not be flown, and the mission could not be started. In a co-op hangar a Jedi starfighter
+// that cannot be flown yet now comes off the shown list: the A-wing keeps its bay, and once the
+// mission has been completed the Jedi starfighter is flyable and shown as the game has it. The
+// save and the single-player hangars are not touched.
+static void hangarFrame() {
+    constexpr u32 kShown = 0x7F66CE44u, kFlyable = 0x7F66CE88u, kOffered = 0x7F66CECCu;
+    constexpr u32 kPlayer2Craft = 0x800A88A0u - 0x5C94u;  // (r13 is 0x800A88A0)
+    constexpr u8 kJedi = 28, kEnd = 50;
+    constexpr u32 kMax = 64;
+    if (!vmMapped(kShown)) return;  // (the three lists share a page)
+    struct List {
+        u8 v[kMax];
+        u32 n;
+        bool has(u8 craft) const { return std::find(v, v + n, craft) != v + n; }
+    };
+    auto read = [](u32 at) {
+        List l{};
+        while (l.n < kMax && (l.v[l.n] = rd8(at + l.n)) != kEnd) l.n++;
+        return l;
+    };
+    const List shown = read(kShown), flyable = read(kFlyable), offered = read(kOffered);
+    const u32 player2 = rd32(kPlayer2Craft);
+    // (each new set of lists in the log: a mission's hangar, for checking a report)
+    std::string lists;
+    for (const List* l : {&shown, &flyable, &offered}) {
+        lists += l == &shown ? "shown" : l == &flyable ? ", flyable" : ", offered";
+        for (u32 i = 0; i < l->n; i++) lists += " " + std::to_string(l->v[i]);
+    }
+    lists += ", player 2 craft " + std::to_string(player2);
+    static std::string lastLists;
+    const bool settled = lists == lastLists;  // (unchanged since the last retrace: BuildHangar is done)
+    if (!settled) {
+        lastLists = lists;
+        logf("craft", "hangar craft: %s", lists.c_str());
+        return;
+    }
+    if (player2 == kEnd || !shown.has(kJedi) || flyable.has(kJedi)) return;
+    u32 to = 0;
+    for (u32 i = 0; i < shown.n; i++)
+        if (shown.v[i] != kJedi) wr8(kShown + to++, shown.v[i]);
+    wr8(kShown + to, kEnd);
+    logf("craft", "co-op hangar: the Jedi starfighter cannot be flown here yet, so it leaves its bay to the A-wing");
 }
 
 void hleSaveState(state::Writer& w) { w.section("HLE "); }
