@@ -31,6 +31,7 @@ constexpr double kHoldSeconds = 1.0;
 constexpr int kFullFrames = 30;
 constexpr double kMaxSkip = 180.0;
 static bool s_skip = false;
+static bool s_skipMovie = false;  // skipping while a movie plays (hle_GXSetTexCoordGen2 stops it)
 static float s_holdProgress = 0.f;
 bool cinematicSkip() { return s_skip; }
 float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
@@ -57,6 +58,7 @@ void hleFrame() {
         wasMovie = movie;
     }
     const bool cinematic = (lines > 0 && lines < 400) || movie;
+    s_skipMovie = s_skip && movie;
     static u32 lastLines = 0;
     if (lines != lastLines) {
         logf("skip", "VI scans out %u lines (%s)", lines, lines > 0 && lines < 400 ? "letterboxed cinematic" : "full frame");
@@ -91,6 +93,7 @@ void hleFrame() {
     if (fullFrames >= kFullFrames || skipping > kMaxSkip) {
         logf("skip", "back to play after %.1f s%s", skipping, skipping > kMaxSkip ? " (time limit)" : "");
         s_skip = false;
+        s_skipMovie = false;
         g_injectButtons = 0;
         fullFrames = 0;
         skipping = 0;
@@ -211,7 +214,27 @@ void hle_CullingVolume(Ctx& c) {
 // SDK then indexed its 8-entry matrix-index jump table with 8 and jumped into whatever followed
 // it: memory corruption and a crash a few seconds later (a loading screen reading a garbage
 // pointer). The extra texgen is dropped (Aurora clamps the count to 8: patch 0037).
+// The skip through a movie stops it the way the game does when it ends one early: its stream
+// manager's Stop (0x7F3C3C08; the manager is the object at r13-0x7AA0: +0x94 the playing stream,
+// -1 when none, +0x89 set while stopping), which closes the stream; the manager's next update
+// (0x7F3C3CC0) then reports the movie over and the game goes on. Movies play by the clock, so
+// running the game faster had left one as long as ever (51 s on the Death Star; Hoth's intro
+// 13 s, now 2 s). Called from here - the movie's own draw sets up its texture coordinates every
+// frame - so no hook of the manager is needed (a new hook regenerates all the game's code).
+static void stopSkippedMovie(Ctx& c) {
+    const u32 mgr = rd32(c.r[13] - 0x7AA0);
+    if (mgr < 0x7E000000u || mgr >= 0x81800000u || rd32(mgr + 0x94) == 0xFFFFFFFFu || rd8(mgr + 0x89)) return;
+    u32 r[32];
+    for (int i = 0; i < 32; i++) r[i] = c.r[i];
+    const u32 lr = c.lr;
+    logf("skip", "movie stopped (stream %d)", int(rd32(mgr + 0x94)));
+    f_7F3C3C08(c);
+    for (int i = 0; i < 32; i++) c.r[i] = r[i];
+    c.lr = lr;
+}
+
 void hle_GXSetTexCoordGen2(Ctx& c) {
+    if (s_skipMovie) [[unlikely]] stopSkippedMovie(c);
     if (c.r[3] >= 8) {
         static int logged = 0;
         if (logged < 4) {

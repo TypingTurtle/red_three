@@ -47,7 +47,7 @@ V | VSID | H | API; the page index is API << 10 | (PTEG index ^ VSID), and word 
 
 ## Game structures
 
-- GP fence queue at 0x7E0001E8 (r13 - 0x7FF0; r13 = 0x7E0081D8): read index byte +0, write
+- GP fence queue at 0x7E0001E8 (a small-data global; r13 itself is 0x800A88A0 in play): read index byte +0, write
   index +1, 128 entries of 24 bytes from +4 (FIFO position, callback, sequence, flag, arg2, arg),
   breakpoint-active byte +0xC04, sequence +0xC08. Registration 0x80008E7C writes a draw done,
   flushes and records the FIFO position; the draw-done callback 0x80008D1C runs the oldest entry
