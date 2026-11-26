@@ -1193,7 +1193,21 @@ AxisMap axisMap(int axis) {
             const float size = axis ? 528.f : 640.f, moved = o - float(readOff), c = moved - kAuroraVpBias, half = std::abs(s);
             if (c - half >= -0.5f && c + half <= size + 0.5f) return {moved, s, 1.f, 0.f};
         }
-        return {o, s, 1.f, readOff && s != 0.f ? -float(readOff) / s : 0.f};
+        if (!readOff || s == 0.f) return {o, s, 1.f, 0.f};
+        // The usual 2 in the projection alone moves the picture 2 pixels up and left inside a
+        // viewport that stays where it was, so its first two rows and columns were clipped away.
+        // Rebel Strike's on-foot lightmaps (a 128x32 texture built once per area in EFB scratch
+        // space from 8-pixel strips and blurs, then projected over the level) kept a black first
+        // row and column; the lightmap clamps, so everything past its top or left edge was lit
+        // by nothing and drawn RGB 0 (a third of the picture in the Yavin temple). The viewport
+        // is widened over those rows and columns (never narrowed: the hangar's shadows
+        // flickered with the exact placement), the projection scaled to match.
+        const float size = axis ? 528.f : 640.f, half = std::abs(s);
+        const float shown = o - kAuroraVpBias, content = shown - float(readOff);  // centres, EFB
+        const float lo = std::min(shown - half, std::max(content - half, 0.f));
+        const float hi = std::max(shown + half, std::min(content + half, size));
+        const float c2 = 0.5f * (lo + hi), s2 = std::copysign(0.5f * (hi - lo), s);
+        return {c2 + kAuroraVpBias, s2, s / s2, (content - c2) / s2};
     }
     const s32 off = readOff + (legacyBoxBias() ? 340 - 342 : 0);  // the true offset (the SDK's 342)
     const float efbCenter = o - kGameVpBias;
