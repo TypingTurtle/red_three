@@ -161,6 +161,41 @@ void hle_ViewportAspect(Ctx& c) {
     gfx::noteWidenedAspect(float(projection), true);  // (mid-frame: Aurora gets it at the frame boundary)
 }
 
+// Letterboxed cinematics wider than the display (the 304-line ones: 2.1:1 on a 16:9 screen) are
+// filled the other way: Aurora keeps their width and opens the picture up and down. The game
+// still culled with its own, shorter volume, so the top and bottom of the opened picture had
+// nothing in them: the ground's tiles ended in a black sawtooth there (Imperial Academy Heist's
+// flyover, Defenders of Ralltiir's opening and the AT-AT lasso). For that camera the volume is
+// built with its vertical tangent (+0x70) opened by as much, and put back after; the projection
+// keeps the game's (Aurora opens it).
+void hle_CullingVolume(Ctx& c) {
+    const u32 camera = c.r[3];
+    double open = 1.0;
+    const u32 lines = viXfbLines();
+    const double display = s_displayAspect.load(std::memory_order_relaxed);
+    static const bool noFill = getenv("R2_NO_LETTERBOX_FILL") && atoi(getenv("R2_NO_LETTERBOX_FILL"));
+    if (settings::get().wideCulling && !noFill && lines >= 200 && lines < 408 && display > 4.0 / 3.0 + 0.01) {
+        const double picture = 4.0 / 3.0 * 480.0 / double(lines);
+        float aspect;
+        const u32 bits = rd32(camera + 0x90);
+        memcpy(&aspect, &bits, 4);
+        // (the scene's camera: its aspect is the picture's; not the small render-to-texture ones)
+        if (display < picture && aspect > picture * 0.9 && aspect < picture * 1.1) open = picture / display * 1.02;
+    }
+    if (open == 1.0) return f_7F3AA824_orig(c);
+    const u32 saved = rd32(camera + 0x70);
+    float tanY;
+    memcpy(&tanY, &saved, 4);
+    const float wider = float(tanY * open);
+    u32 w;
+    memcpy(&w, &wider, 4);
+    wr32(camera + 0x70, w);
+    f_7F3AA824_orig(c);
+    wr32(camera + 0x70, saved);
+    static int n = 0;
+    if (n++ < 3) logf("wide", "cinematic culling opened %.3fx vertically (%u lines, picture %.3f, display %.3f)", open, lines, 4.0 / 3.0 * 480.0 / lines, display);
+}
+
 // GXSetTexCoordGen2 (the SDK's, 0x7F6374AC) for a texture coordinate past GX_TEXCOORD7: the GameCube
 // has 8. With the wider camera (R2_WIDE_CULLING) the game's material setup gave some draws a 9th
 // (more projected shadows / light maps on them: the texgen allocator 0x7F3B55FC has no limit). The
