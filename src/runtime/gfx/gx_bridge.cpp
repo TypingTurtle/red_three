@@ -1368,9 +1368,36 @@ constexpr u32 kScreenSpaceMagic = 0x5C5200;
 constexpr u32 kScreenSpaceAllMagic = 0x5C5220;
 bool s_screenSpaceWindow = false, s_screenSpaceAllWindow = false, s_screenSpaceSent = false;
 
+#if defined(R2_GAME_GLRE64)
+// Rebel Strike's on-foot binoculars and targeting computer: the scene's silhouettes go into the
+// EFB's alpha, the whole frame is copied (A8, 512 wide) and read back as C8 through palettes by
+// a 2D quad (identity projection) whose texture coordinates are its own screen positions: the
+// orange screen over the eyepieces, at corners the game projected with its widened camera.
+// Aurora's 4:3 layout for 2D squeezed it toward the middle (a narrower orange rectangle than
+// the eyepieces, the scene untinted at their outer sides, gx_frame_16256 draw #1867). A 2D draw
+// that reads a frame-sized copy through a palette is part of the picture: screen space.
+bool paletteFrameCopyDraw() {
+    if ((s_bp[0x00] & 0xF) == 0) return false;  // no texture coordinates: nothing sampled
+    const u32 stages = ((s_bp[0x00] >> 10) & 0xF) + 1;
+    for (u32 s = 0; s < stages; s++) {
+        const u32 order = s_bp[0x28 + s / 2] >> (12 * (s & 1));
+        if (!((order >> 6) & 1)) continue;  // stage samples no texture
+        const u32 base = texRegBase(order & 7);
+        if (!isPalette((s_bp[base + 0x08] >> 20) & 0xF)) continue;
+        const auto it = s_copyDests.find((s_bp[base + 0x14] & 0x1FFFFF) << 5);
+        if (it != s_copyDests.end() && it->second.w >= 400) return true;  // the frame (512/640), not a pass
+    }
+    return false;
+}
+#endif
+
 void screenSpace2D() {
     const bool ortho = s_projKnown && s_xfProj[6] != 0;
-    const bool want = ortho && ((s_screenSpaceWindow && asFloat(s_xfProj[0]) != 1.f) || s_screenSpaceAllWindow);
+    bool want = ortho && ((s_screenSpaceWindow && asFloat(s_xfProj[0]) != 1.f) || s_screenSpaceAllWindow);
+#if defined(R2_GAME_GLRE64)
+    static const bool noOverlayFix = envFlag("R2_NO_PALETTE_OVERLAY_SS");  // A/B: the old 4:3 layout
+    if (ortho && !want && !noOverlayFix) want = paletteFrameCopyDraw();
+#endif
     if (want == s_screenSpaceSent) return;
     s_screenSpaceSent = want;
     static int logs = 0;
