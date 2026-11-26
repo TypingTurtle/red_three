@@ -530,12 +530,17 @@ void picturePoll() {
             u32 targetW = 0, targetH = 0;
             for (const PicturePart& part : pic.parts)
                 if (part.done) targetW = part.w, targetH = part.h;
+            // (the copy's width too: Rebel Strike's missions copy 512 of the 640 columns, which the
+            // VI widens to the full screen)
+            const u32 shownW = pic.copyW && pic.copyW < 640 ? std::max(1u, u32(double(outW) * pic.copyW / 640.0 + 0.5)) : outW;
             const u32 screenH = targetW ? u32(double(outW) * targetH / targetW + 0.5) : 0;
-            if (screenH && screenH != outH) {
+            if (screenH && (screenH != outH || shownW != outW)) {
                 std::vector<u8> screen(size_t(outW) * screenH * 4);
-                for (u32 y = 0; y < screenH; y++)
-                    std::memcpy(&screen[size_t(y) * outW * 4], &out[size_t(std::min(outH - 1, u32(u64(y) * outH / screenH))) * outW * 4],
-                                size_t(outW) * 4);
+                for (u32 y = 0; y < screenH; y++) {
+                    const u8* row = &out[size_t(std::min(outH - 1, u32(u64(y) * outH / screenH))) * outW * 4];
+                    for (u32 x = 0; x < outW; x++)
+                        std::memcpy(&screen[(size_t(y) * outW + x) * 4], row + size_t(u64(x) * shownW / outW) * 4, 4);
+                }
                 texdump::writePng(base + "_screen.png", outW, screenH, screen.data());
             }
             logf("gfx", "picture of frame %llu saved (%zu parts)", (unsigned long long)pic.frame, pic.parts.size());
