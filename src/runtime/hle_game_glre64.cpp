@@ -31,7 +31,7 @@ constexpr double kHoldSeconds = 1.0;
 constexpr int kFullFrames = 30;
 constexpr double kMaxSkip = 180.0;
 static bool s_skip = false;
-static bool s_skipMovie = false;  // skipping while a movie plays (hle_GXSetTexCoordGen2 stops it)
+static bool s_skipMovie = false;  // skipping while a movie plays (hle_GXSetTexCoordGen2 ends it)
 static float s_holdProgress = 0.f;
 bool cinematicSkip() { return s_skip; }
 float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
@@ -130,10 +130,13 @@ void setGameAspect(double aspect) {
 constexpr u32 kCameraUpdateRet = 0x7F3AA480u;  // 0x7F3AA47C in the camera update (camera r31)
 constexpr u32 kSceneCameraRet = 0x7F5BC940u;   // 0x7F5BC93C: its aspect goes straight to MTXPerspective
 
+static void endSkippedCutscene(Ctx& c);  // (below)
+
 void hle_ViewportAspect(Ctx& c) {
     const u32 lr = c.lr;
     const u32 camera = c.r[31];  // (the camera update keeps its camera there; preserved by the call)
     f_7F3AF42C_orig(c);
+    if (s_skip && !s_skipMovie) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
     if (lr != kCameraUpdateRet && lr != kSceneCameraRet) return;
     // R2_WIDE_CULLING=1: the camera update only; 2: 0x7F5BC93C too (it builds small render-to-
     // texture views - the crash came right after a 96x96 one)
@@ -214,30 +217,52 @@ void hle_CullingVolume(Ctx& c) {
 // SDK then indexed its 8-entry matrix-index jump table with 8 and jumped into whatever followed
 // it: memory corruption and a crash a few seconds later (a loading screen reading a garbage
 // pointer). The extra texgen is dropped (Aurora clamps the count to 8: patch 0037).
-// The skip through a movie stops it the way the game does when it ends one early: its stream
-// manager's Stop (0x7F3C3C08; the manager is the object at r13-0x7AA0: +0x94 the playing stream,
-// -1 when none, +0x89 set while stopping), which closes the stream; the manager's next update
-// (0x7F3C3CC0) then reports the movie over and the game goes on. Movies play by the clock, so
-// running the game faster had left one as long as ever (51 s on the Death Star; Hoth's intro
-// 13 s, now 2 s). Called from here - the movie's own draw sets up its texture coordinates every
-// frame - so no hook of the manager is needed (a new hook regenerates all the game's code).
-static void stopSkippedMovie(Ctx& c) {
+// The skip through a movie ends it the way it ends by itself: the movie manager (the object at
+// r13-0x7AA0; +0x94 the playing stream, -1 when none, +0x89 set while stopping) marks a stream
+// that played out with its "ended" byte (+1), and whoever plays the movie - the mission's sequence
+// controller (0x7F5BBAA0) for Escape from Hoth's intro - waits on that, then stops the stream and
+// goes on. Movies play by the clock, so running the game faster left one as long as ever (51 s on
+// the Death Star). Calling the manager's Stop instead (0x7F3C3C08) closed the stream without
+// setting the byte: the mission waited on a black screen for good. Done from here - the movie's
+// own draw sets up its texture coordinates every frame - so the game's code needs no new hook (a
+// new hook regenerates all of it). Found by the code-search agents.
+static void endSkippedMovie(Ctx& c) {
     const u32 mgr = rd32(c.r[13] - 0x7AA0);
-    if (mgr < 0x7E000000u || mgr >= 0x81800000u || rd32(mgr + 0x94) == 0xFFFFFFFFu || rd8(mgr + 0x89)) return;
-    u32 r[32];
-    for (int i = 0; i < 32; i++) r[i] = c.r[i];
-    const u32 lr = c.lr;
-    logf("skip", "movie stopped (stream %d)", int(rd32(mgr + 0x94)));
-    f_7F3C3C08(c);
-    for (int i = 0; i < 32; i++) c.r[i] = r[i];
-    c.lr = lr;
+    if (mgr < 0x7E000000u || mgr >= 0x81800000u || rd32(mgr + 0x94) == 0xFFFFFFFFu || rd8(mgr + 0x89) || rd8(mgr + 1)) return;
+    logf("skip", "movie marked ended (stream %d)", int(rd32(mgr + 0x94)));
+    wr8(mgr + 1, 1);
+}
+
+// A real-time cutscene (a scene object of class CSObjServices: the game object at r13-0x7F98, its
+// scene manager +4, the playing scene there; times in 24 fps frames, +0x1040 now, +0x103C its end)
+// ends by itself once its time reaches the end: the scene's update then runs every event up to
+// the end once more, fades and hands back to play, the same path as a scene that played out. The
+// skip moves the time there, so a long cutscene ends at once instead of running out (35 s for one
+// of Sam's); the game's own skip (A / Start) only works for scenes the save has seen, and drops the
+// events still to come. Scenes with their time frozen (+0x1154 bit 0x20000000) are left alone.
+static void endSkippedCutscene(Ctx& c) {
+    const u32 game = rd32(c.r[13] - 0x7F98);
+    if (game < 0x7E000000u || game >= 0x81800000u) return;
+    const u32 scene = rd32(game + 4);
+    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != 0x7F756630u) return;
+    if (rd32(scene + 0x1154) & 0x20000000u) return;
+    const u32 now = rd32(scene + 0x1040), end = rd32(scene + 0x103C);
+    float fn, fe;
+    memcpy(&fn, &now, 4);
+    memcpy(&fe, &end, 4);
+    if (!(fe > fn)) return;
+    char name[32] = {};
+    for (int i = 0; i < 31; i++) {
+        const char ch = char(rd8(scene + 0x1070 + i));
+        if (!ch) break;
+        name[i] = ch >= 32 && ch < 127 ? ch : '?';
+    }
+    logf("skip", "cutscene %s (id %u) moved from frame %.0f to its end, %.0f", name, rd32(scene + 0x1068), fn, fe);
+    wr32(scene + 0x1040, end);
 }
 
 void hle_GXSetTexCoordGen2(Ctx& c) {
-    // (off unless R2_MOVIE_STOP=1: after Escape from Hoth's intro was stopped this way the game sat
-    // on a black screen for good - the mission waits on something the stop doesn't give it)
-    static const bool movieStop = envFlag("R2_MOVIE_STOP");
-    if (movieStop && s_skipMovie) [[unlikely]] stopSkippedMovie(c);
+    if (s_skipMovie) [[unlikely]] endSkippedMovie(c);
     if (c.r[3] >= 8) {
         static int logged = 0;
         if (logged < 4) {
