@@ -523,6 +523,21 @@ void picturePoll() {
             }
             for (size_t k = 3; k < out.size(); k += 4) out[k] = 255;
             texdump::writePng(base + ".png", outW, outH, out.data());
+            // and as the screen shows it (gx_frame_<n>_screen.png): stretched to the render
+            // target's shape, as the presentation does - a letterboxed cinematic's lines fill the
+            // height (letterbox fill), so what the opened-up picture shows at its top and bottom
+            // can be checked from a headless run (whose aspect is 4:3 unless R2_SET="aspect=1")
+            u32 targetW = 0, targetH = 0;
+            for (const PicturePart& part : pic.parts)
+                if (part.done) targetW = part.w, targetH = part.h;
+            const u32 screenH = targetW ? u32(double(outW) * targetH / targetW + 0.5) : 0;
+            if (screenH && screenH != outH) {
+                std::vector<u8> screen(size_t(outW) * screenH * 4);
+                for (u32 y = 0; y < screenH; y++)
+                    std::memcpy(&screen[size_t(y) * outW * 4], &out[size_t(std::min(outH - 1, u32(u64(y) * outH / screenH))) * outW * 4],
+                                size_t(outW) * 4);
+                texdump::writePng(base + "_screen.png", outW, screenH, screen.data());
+            }
             logf("gfx", "picture of frame %llu saved (%zu parts)", (unsigned long long)pic.frame, pic.parts.size());
         }
         s_pictures.erase(s_pictures.begin() + i);
