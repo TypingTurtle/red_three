@@ -190,6 +190,8 @@ void touchDraw();
 bool touchApply(void* padStatus);
 void setHudAnchoring(bool on);  // gfx/menu.cpp: widescreen HUD pieces at the screen edges (in flight)
 u32 lastFrameDraws();  // gfx/gx_bridge.cpp: draws in the last presented frame (a movie: one or two)
+u32 widenedAspects(float* out, u32& count);  // gfx/menu.cpp: the list (at most 8) and its generation
+u32 widenedAspectsGen();
 void noteWidenedAspect(float aspect, bool deferred = false);  // gfx/menu.cpp: a projection aspect a camera was widened to (deferred: Aurora gets it at the next frame boundary; for game-thread hooks mid-frame)
 void buttonIconsUpdate();  // gfx/button_icons.cpp: Xbox / PlayStation button prompts per the setting, controller and bindings
 void buttonIconsNoteTexture(u32 fmt, u32 w, u32 h, const u8* data, u32 bytes);  // a bound texture (baked prompts)

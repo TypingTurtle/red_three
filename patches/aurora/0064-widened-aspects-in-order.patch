@@ -1,0 +1,56 @@
+From ec6d743aca847b1abf0fb685baf883246b87d78d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 26 Nov 2026 16:46:41 -0600
+Subject: [PATCH] Widened camera aspects in order with the draws
+
+---
+ include/dolphin/gx/GXAurora.h | 10 ++++++++++
+ lib/gx/command_processor.cpp  | 11 +++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 57e853a..47ece84 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -138,6 +138,16 @@ extern "C" {
+  */
+ #define GX_AURORA_SET_PROJECTED_2D 0x0046
+ 
++/**
++ * Replace the list of camera aspects the game widened itself (as AuroraSetWidenedAspects), in
++ * order with the draws: a game thread that widens a new camera in the middle of its frame can't
++ * call AuroraSetWidenedAspects (it drains the FIFO) and gave Aurora the new aspect one frame late,
++ * so that camera's first frame was widened twice (a jump at the start of a cutscene). Followed by:
++ *   u8  count (at most 8)
++ *   f32 aspects[count]
++ */
++#define GX_AURORA_SET_WIDENED_ASPECTS 0x0047
++
+ /**
+  * Draw primitives with the vertex count derived from a byte length, as written by
+  * GXBegin(prim, fmt, GX_AUTO). Must be followed by a u8 draw opcode (vtxfmt|prim),
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 12f864b..6be3fbc 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1554,6 +1554,17 @@ void handle_aurora(ByteReader& reader) noexcept {
+       sProjected2D = {on, std::isfinite(x) ? x : 0.f, std::isfinite(y) ? y : 0.f};
+       g_gxState.dirty |= DirtyUniform; // (the next draw decides its scales again)
+     }
++  } else if (subCmd == GX_AURORA_SET_WIDENED_ASPECTS) {
++    const u32 count = reader.read<u8>();
++    u32 kept = 0;
++    for (u32 i = 0; i < count; ++i) {
++      const f32 aspect = reader.read<f32>();
++      if (kept < g_gxState.widenedAspects.size() && std::isfinite(aspect) && aspect > 0.f) {
++        g_gxState.widenedAspects[kept++] = aspect;
++      }
++    }
++    g_gxState.widenedAspectCount = kept;
++    g_gxState.dirty |= DirtyUniform; // (the next draw decides its scales again)
+   } else if (subCmd == GX_AURORA_SET_FILL_SCREEN) {
+     const bool on = reader.read<u8>() != 0;
+     const f32 shiftX = reader.read<f32>();
+-- 
+2.43.0
+

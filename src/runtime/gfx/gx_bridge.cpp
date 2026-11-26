@@ -1448,6 +1448,21 @@ void screenSpace2D() {
     fifo::write_u8(want ? 1 : 0);
 }
 
+// A camera widened in the middle of the game's frame (hle_ViewportAspect: a cutscene's camera with
+// a new aspect) reaches Aurora in order with the draws: given at the frame boundary instead, the
+// first frame of that camera was widened twice (Sam: the Emperor's hologram and co-op cutscenes
+// jumped at their start)
+u32 s_widenedSentGen = 0;
+void widenedAspectsInOrder() {
+    if (widenedAspectsGen() == s_widenedSentGen) return;
+    float list[8];
+    u32 count = 0;
+    s_widenedSentGen = widenedAspects(list, count);
+    aur(GX_AURORA_SET_WIDENED_ASPECTS);
+    fifo::write_u8(u8(count));
+    for (u32 i = 0; i < count; i++) fifo::write_f32(list[i]);
+}
+
 void projected2D() {
     const bool want = s_projected2DWindow && s_projected2DPending == 0 && s_projKnown && s_xfProj[6] != 0;
     if (want == s_projected2DSent &&
@@ -2091,6 +2106,7 @@ void onCommand(const u8* p, u32 len) {
         if (s_seamPending && !isTileDraw()) seamBlend();  // the background is complete
         screenSpace2D();
         projected2D();
+        widenedAspectsInOrder();
         fillScreen();
         prepareArrays(p);
         prepareTextures();

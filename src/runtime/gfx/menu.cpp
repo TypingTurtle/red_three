@@ -2920,6 +2920,16 @@ static std::mutex s_widenedMutex;
 static float s_widenedList[8] = {};
 static u32 s_widenedCount = 0, s_widenedNext = 0;
 static bool s_widenedPending = false;
+static std::atomic<u32> s_widenedGen{0};  // bumped by each change (the GX bridge sends the list in order with the draws)
+
+u32 widenedAspects(float* out, u32& count) {
+    std::lock_guard lock(s_widenedMutex);
+    count = s_widenedCount;
+    for (u32 i = 0; i < s_widenedCount; i++) out[i] = s_widenedList[i];
+    return s_widenedGen.load(std::memory_order_relaxed);
+}
+
+u32 widenedAspectsGen() { return s_widenedGen.load(std::memory_order_relaxed); }
 
 void noteWidenedAspect(float aspect, bool deferred) {
     {
@@ -2930,6 +2940,7 @@ void noteWidenedAspect(float aspect, bool deferred) {
         s_widenedNext = (s_widenedNext + 1) % 8;
         s_widenedCount = std::min<u32>(s_widenedCount + 1, 8);
         s_widenedPending = deferred;
+        s_widenedGen.fetch_add(1, std::memory_order_relaxed);
         if (!deferred) AuroraSetWidenedAspects(s_widenedList, s_widenedCount);
     }
     logf("wide", "widened camera aspect %.4f%s", aspect, deferred ? " (from the next frame)" : "");
