@@ -41,3 +41,7 @@ hle     CullingVolume
 # Wide culling: more objects in view give some draws more than 8 texgens; the SDK's
 # GXSetTexCoordGen2 then jumped through a table entry past its 8 (src/runtime/hle_game_glre64.cpp)
 hle     GXSetTexCoordGen2
+
+# Widescreen: the aim reticles stay where the game projected them with its widened camera, with
+# their 4:3 shape (hle_game_glre64.cpp, gfx/gx_bridge.cpp: projected2D)
+hle     HudElementDraw

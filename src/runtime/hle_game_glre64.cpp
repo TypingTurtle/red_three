@@ -331,6 +331,48 @@ void hle_GXSetTexCoordGen2(Ctx& c) {
     f_7F6374AC_orig(c);
 }
 
+// The aim reticles (the AT-ST's on Ralltiir and Dubrillion, item 13). TargetingHud (0x7F5B4298)
+// places each of its pieces with the HUD's 2D transform (set by 0x7F59E200 at 0x8009EEAC: the
+// NDC point, then the pixel scales) at a point it projected with the scene's camera, which
+// hle_ViewportAspect widened - so the point is right for the wide screen - and draws them with
+// HudElementDraw (0x7F59E2D4). As 4:3 2D Aurora pulled them toward the middle by 1 / k: the
+// AT-ST's reticle sat between the middle and where its shots went (at 1.9:1, 0.144 NDC from
+// the middle drawn at 0.10: gx_frame_125885 draw #8005). Its pieces are bracketed for the
+// bridge with the point (gfx/gx_bridge.cpp, projected2D): they keep their 4:3 shape around it
+// and it stays where the game put it. The rest of the HUD (drawn elsewhere) keeps its layout.
+// R2_NO_PROJECTED_SPRITES=1 turns this off too (A/B).
+constexpr u32 kTargetingHud = 0x7F5B4298u, kTargetingHudEnd = 0x7F5B59B0u;
+constexpr u32 kHudTransform = 0x8009EEACu;  // f32 x, y (NDC), x scale, y scale
+
+static void gatherBp(u32 v) {
+    wr8(0xCC008000, 0x61);
+    wr32(0xCC008000, v);
+}
+
+// a coordinate of the point as the bridge reads it: 24-bit fixed point, 20 fraction bits
+static u32 hudFixed(u32 bits) {
+    float f;
+    memcpy(&f, &bits, 4);
+    if (!std::isfinite(f)) f = 0.f;
+    const long v = std::lround(double(std::clamp(f, -7.9f, 7.9f)) * double(1 << 20));
+    return u32(v) & 0xFFFFFFu;
+}
+
+void hle_HudElementDraw(Ctx& c) {
+    static const bool off = envFlag("R2_NO_PROJECTED_SPRITES");
+    if (off || c.lr < kTargetingHud || c.lr >= kTargetingHudEnd) return f_7F59E2D4_orig(c);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        logf("wide", "aim reticle kept at its projected point (from %08X)", c.lr);
+    }
+    gatherBp(0x7E5C5231);
+    gatherBp(0x7E000000u | hudFixed(rd32(kHudTransform)));
+    gatherBp(0x7E000000u | hudFixed(rd32(kHudTransform + 4)));
+    f_7F59E2D4_orig(c);
+    gatherBp(0x7E5C5230);
+}
+
 namespace unlocks {
 const char* name(int) { return ""; }
 const char* help(int) { return ""; }

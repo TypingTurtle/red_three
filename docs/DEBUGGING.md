@@ -58,6 +58,10 @@ V | VSID | H | API; the page index is API << 10 | (PTEG index ^ VSID), and word 
   one up at a time).
 - Camera: CameraUpdate 0x7F3AA460 (aspect +0x90, horizontal / vertical tangents +0x6C / +0x70),
   culling volume 0x7F3AA824, ViewportAspect 0x7F3AF42C.
+- HUD: pieces are drawn by HudElementDraw 0x7F59E2D4 with the 2D transform 0x7F59E200 sets at
+  0x8009EEAC (x, y NDC, pixel scales 1/320 and 1/225 in play); vertices are mostly transformed on
+  the CPU (identity matrices in the dump). TargetingHud 0x7F5B4298 draws the aim reticles at
+  points projected with the scene's camera (the AT-ST's: 32x48 I8, from 0x7F5B52A8).
 - Movies: `.vid` files (header "VID1"; VIDH at +0x2C: width, height, frame count at +0x3E),
   streamed by the async loader thread (0x7F205520). A movie is drawn as one textured quad.
 

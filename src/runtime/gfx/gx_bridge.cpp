@@ -1397,6 +1397,15 @@ constexpr u32 kScreenSpaceMagic = 0x5C5200;
 // projection included - the reticle's own (issue #10)
 constexpr u32 kScreenSpaceAllMagic = 0x5C5220;
 bool s_screenSpaceWindow = false, s_screenSpaceAllWindow = false, s_screenSpaceSent = false;
+// hle_HudElementDraw's bracket (Rebel Strike's aim reticles): 2D placed at a point the game
+// projected with its widened camera. The two writes to the marker after the opening one carry
+// the point (x, y before projection: 24-bit fixed point, 20 fraction bits); orthographic draws
+// inside go to Aurora with it (GX_AURORA_SET_PROJECTED_2D): their 4:3 shape around the point,
+// the point where the game put it.
+constexpr u32 kProjected2DMagic = 0x5C5230;
+bool s_projected2DWindow = false, s_projected2DSent = false;
+int s_projected2DPending = 0;  // point coordinates still to come
+float s_projected2DXY[2] = {}, s_projected2DSentXY[2] = {};
 
 #if defined(R2_GAME_GLRE64)
 // Rebel Strike's on-foot binoculars and targeting computer: the scene's silhouettes go into the
@@ -1437,6 +1446,20 @@ void screenSpace2D() {
     }
     aur(GX_AURORA_SET_SCREEN_SPACE_2D);
     fifo::write_u8(want ? 1 : 0);
+}
+
+void projected2D() {
+    const bool want = s_projected2DWindow && s_projected2DPending == 0 && s_projKnown && s_xfProj[6] != 0;
+    if (want == s_projected2DSent &&
+        (!want || (s_projected2DXY[0] == s_projected2DSentXY[0] && s_projected2DXY[1] == s_projected2DSentXY[1])))
+        return;
+    s_projected2DSent = want;
+    s_projected2DSentXY[0] = s_projected2DXY[0];
+    s_projected2DSentXY[1] = s_projected2DXY[1];
+    aur(GX_AURORA_SET_PROJECTED_2D);
+    fifo::write_u8(want ? 1 : 0);
+    fifo::write_f32(s_projected2DXY[0]);
+    fifo::write_f32(s_projected2DXY[1]);
 }
 
 // --- movies filling the screen -------------------------------------------------------------
@@ -2067,6 +2090,7 @@ void onCommand(const u8* p, u32 len) {
             return;
         if (s_seamPending && !isTileDraw()) seamBlend();  // the background is complete
         screenSpace2D();
+        projected2D();
         fillScreen();
         prepareArrays(p);
         prepareTextures();
@@ -2131,6 +2155,16 @@ void onCommand(const u8* p, u32 len) {
     case 0x61: {  // BP register
         const u32 raw = be32(p + 1);
         const u8 reg = u8(raw >> 24);
+        if (reg == kScreenSpaceMarker && s_projected2DPending > 0) {  // hle_HudElementDraw's point
+            const s32 fixed = s32(raw << 8) >> 8;
+            s_projected2DXY[2 - s_projected2DPending--] = float(fixed) / float(1 << 20);
+            return;
+        }
+        if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kProjected2DMagic) {
+            s_projected2DWindow = raw & 1;  // hle_HudElementDraw's bracket
+            s_projected2DPending = (raw & 1) ? 2 : 0;
+            return;
+        }
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kScreenSpaceMagic) {
             s_screenSpaceWindow = raw & 1;  // hle_TargetingPass's bracket: not for the GPU (and
             return;                         // a pending BP mask stays for the game's next write)
