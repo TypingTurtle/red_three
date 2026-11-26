@@ -148,6 +148,7 @@ void setAudioSpeed(double speed, bool mute);  // hw.cpp: AI (audio) clock speed-
 void setDvdBoost(double boost);               // hw.cpp: disc reads that much faster
 bool cinematicSkip();                         // hle_game.cpp: a cinematic is being skipped
 float cinematicHoldProgress();                // hle_game.cpp: 0-1 while B is held to skip one (0: not held)
+extern u16 g_injectButtons;                   // input.cpp: pressed on port 1 for the game (the cinematic skip)
 void hleFrame();                              // hle_game.cpp: once per guest frame (viFrameHook)
 void setGameAspect(double aspect);  // hle_game.cpp: the game's camera aspect (widescreen)
 // hw.cpp: a display copy to dest lands at this line of the VI's (front or back) frame buffer

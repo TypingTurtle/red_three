@@ -78,6 +78,12 @@ void hleFrame() {
         }
         return;
     }
+    // The game's own skip where it has one: A tapped through the skip (pressed 4 frames of every 12)
+    // ends a cutscene that A skips at once, faster than running it out; one that A doesn't skip
+    // just keeps running out. Only while the cinematic or movie is on screen, so the presses
+    // stop with it.
+    static u32 pulse = 0;
+    g_injectButtons = cinematic && (pulse++ % 12) < 4 ? 0x0100 : 0;  // PAD_BUTTON_A
     static int fullFrames = 0;
     static double skipping = 0;
     fullFrames = cinematic ? 0 : fullFrames + 1;
@@ -85,6 +91,7 @@ void hleFrame() {
     if (fullFrames >= kFullFrames || skipping > kMaxSkip) {
         logf("skip", "back to play after %.1f s%s", skipping, skipping > kMaxSkip ? " (time limit)" : "");
         s_skip = false;
+        g_injectButtons = 0;
         fullFrames = 0;
         skipping = 0;
         viSetRate(settings::get().fps);
@@ -181,6 +188,8 @@ void hle_CullingVolume(Ctx& c) {
         memcpy(&aspect, &bits, 4);
         // (the scene's camera: its aspect is the picture's; not the small render-to-texture ones)
         if (display < picture && aspect > picture * 0.9 && aspect < picture * 1.1) open = picture / display * 1.02;
+        else if (static int m = 0; display < picture && m++ < 3)
+            logf("wide", "cinematic culling left as it is for a camera of aspect %.3f (picture %.3f)", aspect, picture);
     }
     if (open == 1.0) return f_7F3AA824_orig(c);
     const u32 saved = rd32(camera + 0x70);

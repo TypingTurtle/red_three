@@ -27,6 +27,10 @@
 #include "runtime.h"
 #include "settings.h"
 
+namespace rt {
+u16 g_injectButtons = 0;  // (runtime.h)
+}
+
 namespace rt::input {
 
 namespace {
@@ -764,6 +768,10 @@ void poll() {
             e.triggerLeft = e.triggerRight = 0;
         }
     gfx::touchApply(&st[0]);  // on-screen touch controls (Android), with or without a controller
+    if (g_injectButtons) {  // (the cinematic skip's taps, hle_game_glre64.cpp)
+        st[0].err = PAD_ERR_NONE;
+        st[0].button |= g_injectButtons;
+    }
     u32 scripted = 0;
     // script times count 59.94 Hz retraces, whatever the retrace rate (settings fps; it also
     // changes while a cinematic is skipped)
