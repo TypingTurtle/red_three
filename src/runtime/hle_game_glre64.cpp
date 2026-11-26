@@ -36,6 +36,7 @@ static u32 s_r13 = 0;              // the game's small-data base (from its camer
 static u32 s_sceneFrames = 0;      // frames a real-time cutscene's time has been moving (hle_ViewportAspect)
 static u32 s_sceneLast = 0;        // hleFrame's frame count when hle_ViewportAspect last saw one
 static u32 s_hleFrames = 0;
+static u32 s_sceneSeen = 0, s_sceneSeenFlags = 0, s_sceneSeenTime = 0;  // the scene noteScene last saw (the skip's progress lines)
 static float s_holdProgress = 0.f;
 bool cinematicSkip() { return s_skip; }
 float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
@@ -104,9 +105,20 @@ void hleFrame() {
     // menus that came after it)
     g_injectButtons = cinematic && !movie && (pulse++ % 12) < 4 ? 0x0100 : 0;  // PAD_BUTTON_A
     static int fullFrames = 0;
-    static double skipping = 0;
+    static double skipping = 0, lastReport = 0;
     fullFrames = cinematic ? 0 : fullFrames + 1;
     skipping += real;
+    // Every 2 s of a skip: what it is waiting for (Sam's first co-op mission sat 22 s letterboxed
+    // before its cutscene's clock started; the scene's state and the disc show why next time)
+    if (skipping - lastReport >= 2.0) {
+        lastReport = skipping;
+        float t = 0.f;
+        memcpy(&t, &s_sceneSeenTime, 4);
+        logf("skip", "%.0f s in: %s, scene %08X%s at frame %.0f, %u draws last frame, last movie read %.1f s ago",
+             skipping, movie ? "movie" : cinematic ? "letterboxed" : "full frame", s_sceneSeen,
+             s_sceneSeen && (s_sceneSeenFlags & 0x20000000u) ? " (time frozen)" : "", s_sceneSeen ? t : 0.f,
+             gfx::lastFrameDraws(), std::min(secondsSinceMovieRead(), 999.0));
+    }
     if (fullFrames >= kFullFrames || skipping > kMaxSkip) {
         logf("skip", "back to play after %.1f s%s", skipping, skipping > kMaxSkip ? " (time limit)" : "");
         s_skip = false;
@@ -114,6 +126,7 @@ void hleFrame() {
         g_injectButtons = 0;
         fullFrames = 0;
         skipping = 0;
+        lastReport = 0;
         viSetRate(settings::get().fps);
         setDvdBoost(1.0);
         setAudioSpeed(1.0, false);
@@ -266,6 +279,12 @@ static void noteScene(Ctx& c) {
     const u32 game = rd32(c.r[13] - 0x7F98);
     u32 scene = 0;
     if (game >= 0x7E000000u && game < 0x81800000u) scene = rd32(game + 4);
+    s_sceneSeen = 0;
+    if (scene >= 0x7E000000u && scene < 0x81800000u && rd32(scene + 0x1014) == 0x7F756630u) {
+        s_sceneSeen = scene;
+        s_sceneSeenFlags = rd32(scene + 0x1154);
+        s_sceneSeenTime = rd32(scene + 0x1040);
+    }
     if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != 0x7F756630u ||
         (rd32(scene + 0x1154) & 0x20000000u)) {
         s_sceneFrames = 0;
