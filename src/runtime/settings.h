@@ -137,12 +137,15 @@ struct Settings {
     // combination held together: controller buttons by SDL name, keys by SDL key name, " + "
     // between them; empty = none
     int stateSlot = 1;
-    std::string hotkeyPad[5] = {"back + rightshoulder", "back + leftshoulder", "back + dpright", "back + dpleft", "back + dpup"};
-    std::string hotkeyKeys[5] = {"F5", "F8", "F7", "F6", "F9"};
+    // (frame dump: Back + a click of the right stick, a pair play never presses together; F10 on
+    // the keyboard is built in)
+    std::string hotkeyPad[6] = {"back + rightshoulder", "back + leftshoulder", "back + dpright", "back + dpleft", "back + dpup",
+                                "back + rightstick"};
+    std::string hotkeyKeys[6] = {"F5", "F8", "F7", "F6", "F9", ""};
 };
 // hotkey actions (the index into hotkeyPad / hotkeyKeys)
 // (HkToggleTextures: texture packs hidden / shown at once, mods.cpp toggleTexturesShown)
-enum HotkeyAction : int { HkSaveState = 0, HkLoadState, HkNextSlot, HkPrevSlot, HkToggleTextures, HkCount };
+enum HotkeyAction : int { HkSaveState = 0, HkLoadState, HkNextSlot, HkPrevSlot, HkToggleTextures, HkFrameDump, HkCount };
 const char* hotkeyDefault(int action, bool pad);
 
 Settings& get();

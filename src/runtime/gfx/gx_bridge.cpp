@@ -161,11 +161,8 @@ void pollEvents() {
         // F10: dump the next two frames' GX commands to the user folder's logs (gx_frame_<n>.txt),
         // for a picture that comes out wrong, where the dump shows every draw and its state
         if (e->type == AURORA_SDL_EVENT && e->sdl.type == SDL_EVENT_KEY_DOWN && !e->sdl.key.repeat &&
-            e->sdl.key.key == SDLK_F10 && !s_dump && s_dumpFrame == ~0ull) {
-            s_dumpFrame = s_frames + 1;
-            s_dumpCount = 2;
-            logf("gfx", "F10: dumping frames %llu-%llu", (unsigned long long)s_dumpFrame, (unsigned long long)(s_dumpFrame + 1));
-        }
+            e->sdl.key.key == SDLK_F10)
+            requestFrameDump();
         // F11 or Alt+Enter: toggle fullscreen
         if (e->type == AURORA_SDL_EVENT && e->sdl.type == SDL_EVENT_KEY_DOWN && !e->sdl.key.repeat &&
             (e->sdl.key.key == SDLK_F11 || (e->sdl.key.key == SDLK_RETURN && (e->sdl.key.mod & SDL_KMOD_ALT)))) {
@@ -1950,6 +1947,16 @@ void tileFrameEnd() {
             it = s_frames - it->second.lastFrame > 120 ? s_tileTex.erase(it) : std::next(it);
 }
 }  // namespace
+
+// F10 or its controller hotkey (hotkeys.cpp): dump the next two frames' GX commands to the user
+// folder's logs (gx_frame_<n>.txt) with their pictures, for a picture that comes out wrong
+void requestFrameDump() {
+    if (s_dump || s_dumpFrame != ~0ull) return;  // (one at a time)
+    s_dumpFrame = s_frames + 1;
+    s_dumpCount = 2;
+    logf("gfx", "F10: dumping frames %llu-%llu", (unsigned long long)s_dumpFrame, (unsigned long long)(s_dumpFrame + 1));
+}
+
 
 void markSessionClean() { sessionClean(); }
 

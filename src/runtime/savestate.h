@@ -122,6 +122,7 @@ void bridgeAfterLoad();  // on the guest's fiber: the register state goes to Aur
 bool saveCopiesReady();  // gx_bridge.cpp: the texture copies read back into memory before a save (false: not yet)
 void gpuDrain();         // Aurora has read everything sent (before guest memory changes under it)
 void toast(const std::string& text);  // a short message on screen (menu.cpp)
+void requestFrameDump();               // F10's frame dump, from a hotkey too (gx_bridge.cpp)
 }  // namespace gfx
 namespace audio {
 void flush();  // drop queued output (a state was loaded)

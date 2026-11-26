@@ -198,6 +198,7 @@ void fire(int action) {
         break;
     }
     case settings::HkToggleTextures: gfx::toast(mods::toggleTexturesShown()); break;
+    case settings::HkFrameDump: gfx::requestFrameDump(); break;  // (no toast: it would be in the picture)
     default: break;
     }
 }
@@ -324,6 +325,7 @@ void tick() {
                  a == settings::HkSaveState         ? "save state"
                  : a == settings::HkLoadState      ? "load state"
                  : a == settings::HkToggleTextures ? "texture packs"
+                 : a == settings::HkFrameDump      ? "frame dump"
                                                    : "slot");
             fire(a);
             if (d == 0) s_mutedUntilUp = combo(a, d);

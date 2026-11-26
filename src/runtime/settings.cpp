@@ -18,7 +18,7 @@ namespace {
 
 Settings s_settings;
 std::string s_path;  // empty: do not persist (automated runs)
-const char* const kHotkeyNames[HkCount] = {"save_state", "load_state", "next_slot", "previous_slot", "toggle_textures"};
+const char* const kHotkeyNames[HkCount] = {"save_state", "load_state", "next_slot", "previous_slot", "toggle_textures", "frame_dump"};
 
 bool parseBool(const std::string& v) { return v == "1" || v == "true" || v == "on" || v == "yes"; }
 

@@ -2407,7 +2407,7 @@ void pageControls() {
     }
     heading("HOTKEYS");
     static const char* const kHotkeyNames[settings::HkCount] = {"Save state", "Load state", "Next slot", "Previous slot",
-                                                                "Texture packs on / off"};
+                                                                "Texture packs on / off", "Frame dump (as F10)"};
     for (int a = 0; a < settings::HkCount; a++) {
         ImGui::PushID(100 + a);
         const bool capturing = hotkeys::captureAction() == a || s_pendingHotkey == a;
