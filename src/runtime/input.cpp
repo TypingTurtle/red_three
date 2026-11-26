@@ -47,9 +47,10 @@ struct Press {
 constexpr u32 kStickUp = 1u << 16, kStickDown = 1u << 17, kStickLeft = 1u << 18, kStickRight = 1u << 19;
 constexpr u32 kTrigL = 1u << 20, kTrigR = 1u << 21;
 std::vector<Press> s_script;
+std::vector<Press> s_script2;  // R2_INPUT2: the same for port 2 (a second controller, co-op)
 u64 s_vblank = 0;
 
-void parseScript(const char* s) {
+void parseScript(const char* s, std::vector<Press>& s_script) {
     static const struct {
         const char* name;
         u32 bit;
@@ -72,7 +73,7 @@ void parseScript(const char* s) {
             s_script.push_back({start, frames, name[0] == 'L' ? kTrigL : kTrigR, u8(std::min(255, atoi(name.c_str() + 2)))});
         while (*s == ',') s++;
     }
-    logf("input", "%zu scripted presses", s_script.size());
+    logf("input", "%zu scripted presses%s", s_script.size(), &s_script == &s_script2 ? " (port 2)" : "");
 }
 
 std::vector<aurora::binding::Binding> s_keyboardKeys;  // the default keyboard bindings (defaultKeyboard)
@@ -673,7 +674,8 @@ void init(bool pads) {
         std::thread(joystickThread).detach();
         scanTest();
     }
-    if (const char* s = getenv("R2_INPUT")) parseScript(s);
+    if (const char* s = getenv("R2_INPUT")) parseScript(s, s_script);
+    if (const char* s = getenv("R2_INPUT2")) parseScript(s, s_script2);
     s_ready = true;
 }
 
@@ -794,6 +796,18 @@ void poll() {
         if (scripted & kStickDown) st[0].stickY = -127;
         if (scripted & kStickLeft) st[0].stickX = -127;
         if (scripted & kStickRight) st[0].stickX = 127;
+    }
+    // R2_INPUT2: a second controller for automated runs (co-op), connected from the start
+    if (getenv("R2_INPUT2")) {
+        u32 b2 = 0;
+        for (auto& p : s_script2)
+            if (t >= p.start && t < p.start + p.frames) b2 |= p.button;
+        st[1].err = PAD_ERR_NONE;
+        st[1].button = u16(b2);
+        st[1].stickX = (b2 & kStickLeft) ? -127 : (b2 & kStickRight) ? 127 : 0;
+        st[1].stickY = (b2 & kStickDown) ? -127 : (b2 & kStickUp) ? 127 : 0;
+        st[1].substickX = st[1].substickY = 0;
+        st[1].triggerLeft = st[1].triggerRight = 0;
     }
     static const bool padLog = envFlag("R2_PAD_LOG");
     if (padLog && s_vblank % 30 == 0) {
