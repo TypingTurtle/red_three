@@ -1,0 +1,89 @@
+From 0f2a456948a65ad91a471c21a9e3350d33fec97e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 26 Nov 2026 16:09:40 -0600
+Subject: [PATCH] MSAA: screen reads and EFB peeks work with anti-aliasing on
+
+---
+ lib/gfx/readback/efb_gather.cpp | 12 +++++++++++-
+ lib/gfx/readback/gpu.cpp        |  4 ----
+ lib/gfx/readback/readback.hpp   |  2 ++
+ lib/gfx/recording.cpp           |  2 ++
+ 4 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/lib/gfx/readback/efb_gather.cpp b/lib/gfx/readback/efb_gather.cpp
+index e7e3249..c057b8c 100644
+--- a/lib/gfx/readback/efb_gather.cpp
++++ b/lib/gfx/readback/efb_gather.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "../efb_wgsl.hpp"
+ #include "../resources.hpp"
++#include "../tex_copy_conv.hpp"
+ #include "../../webgpu/gpu.hpp"
+ #include "../../webgpu/gpu_prof.hpp"
+ 
+@@ -174,10 +175,19 @@ void shutdown_efb_gather() {
+ 
+ void encode_efb_gather(const wgpu::CommandEncoder& cmd, const Job& job, const wgpu::Buffer& out) {
+   const auto& res = detail::resources();
++  // With MSAA the EFB's depth is multisampled: peek sample 0 of each pixel (as Dolphin's depth
++  // copies with MSAA); its color source is already the resolved one
++  wgpu::TextureView depthView = job.depthView;
++  if (webgpu::g_graphicsConfig.msaaSamples > 1) {
++    depthView = tex_copy_conv::resolve_depth_ms(cmd, job.depthView, job.efbWidth, job.efbHeight);
++    if (!depthView) {
++      return;
++    }
++  }
+   const std::array entries{
+       wgpu::BindGroupEntry{
+           .binding = 0,
+-          .textureView = job.depthView,
++          .textureView = depthView,
+       },
+       wgpu::BindGroupEntry{
+           .binding = 1,
+diff --git a/lib/gfx/readback/gpu.cpp b/lib/gfx/readback/gpu.cpp
+index 22a8f59..976f782 100644
+--- a/lib/gfx/readback/gpu.cpp
++++ b/lib/gfx/readback/gpu.cpp
+@@ -91,10 +91,6 @@ void initialize() {
+     Log.info("Asynchronous readback is unavailable without core WebGPU features");
+     return;
+   }
+-  if (webgpu::g_graphicsConfig.msaaSamples > 1) {
+-    Log.info("Asynchronous readback is unavailable with MSAA");
+-    return;
+-  }
+   initialize_efb_gather();
+   initialize_copy_pack();
+   set_supported(true);
+diff --git a/lib/gfx/readback/readback.hpp b/lib/gfx/readback/readback.hpp
+index ed95257..bd495d3 100644
+--- a/lib/gfx/readback/readback.hpp
++++ b/lib/gfx/readback/readback.hpp
+@@ -115,6 +115,8 @@ struct Job {
+   // EFB gather inputs
+   wgpu::TextureView depthView;
+   wgpu::TextureView colorView;
++  uint32_t efbWidth = 0;  // the EFB's size (to resolve a multisampled depth view first)
++  uint32_t efbHeight = 0;
+   Range gatherJobs;
+   Range gatherParams;
+   uint32_t gatherWords = 0;
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index fd21523..aa1fe50 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1439,6 +1439,8 @@ bool push_readback_op(std::shared_ptr<readback::Job> job, bool efbSource) {
+     auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+     job->depthView = pass.copySourceDepthView;
+     job->colorView = pass.copySourceView;
++    job->efbWidth = pass.colorAttachments[SceneColorAttachmentIndex].size.width;
++    job->efbHeight = pass.colorAttachments[SceneColorAttachmentIndex].size.height;
+     if (pass.has_content()) {
+       pass.discardable = !pass.has_consumer() && !pass.has_content();
+       enqueue_pass(frame, g_recorder.currentRenderPass);
+-- 
+2.43.0
+
