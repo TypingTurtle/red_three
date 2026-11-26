@@ -226,7 +226,18 @@ u64 g_warpTb = 0;  // total idle skip (R2_GX_LOG / the session log)
 // time nobody sees is skipped. Part of "Fast loading"; R2_NO_IDLE_SKIP=1 turns it off.
 static bool idleSkip(u64 now) {
     static const bool off = getenv("R2_NO_IDLE_SKIP") && atoi(getenv("R2_NO_IDLE_SKIP"));
-    if (off || !settings::get().fastDisc) return false;
+    if (off) return false;
+    // Skipping a cinematic (hle_game_glre64.cpp): nothing is shown, so every wait jumps to the
+    // next event. A cutscene runs to its end by the clock - its streamed speech and music - so
+    // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.
+    if (cinematicSkip()) {
+        const u64 e = s_earliest.load();
+        if (e == ~0ull || e <= now) return false;
+        g_warpTb += e - now;
+        s_warp.fetch_add(e - now, std::memory_order_relaxed);
+        return true;
+    }
+    if (!settings::get().fastDisc) return false;
     const u64 e = s_earliest.load();
     if (e == ~0ull || e <= now) return false;
     const u64 ms = kTbClock / 1000;
