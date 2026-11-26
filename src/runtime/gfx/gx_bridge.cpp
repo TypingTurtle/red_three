@@ -1194,6 +1194,13 @@ AxisMap axisMap(int axis) {
             if (c - half >= -0.5f && c + half <= size + 0.5f) return {moved, s, 1.f, 0.f};
         }
         if (!readOff || s == 0.f) return {o, s, 1.f, 0.f};
+        // Only render-to-texture passes (an axis narrower than the frame's 512 x 450, and the usual
+        // small offset - the lightmap's strips and tiles are 8-144 wide): the frame itself keeps
+        // its viewport and an exact projection. Widened to 514 x 452 its 2D got a projection of
+        // 0.996, which Aurora's rules for the lock-on reticle (projected sprites) and for engine
+        // glows and lens flares (screen sprites) check for exactly 1: the reticle slid toward
+        // the middle again. (A letterboxed cinematic's 264 rows carry an offset of 226: theirs.)
+        if (2.f * std::abs(s) >= 400.f || std::abs(readOff) > 4) return {o, s, 1.f, -float(readOff) / s};
         // The usual 2 in the projection alone moves the picture 2 pixels up and left inside a
         // viewport that stays where it was, so its first two rows and columns were clipped away.
         // Rebel Strike's on-foot lightmaps (a 128x32 texture built once per area in EFB scratch
