@@ -1,0 +1,96 @@
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 0492b8f..3952e14 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -252,6 +252,14 @@ void AuroraSetForcedAnisotropy(uint16_t level);
+  */
+ void AuroraSetHudAnchoring(bool anchor);
+ 
++/**
++ * With a display aspect set: 2D draws under an identity orthographic projection whose position
++ * matrix scales small (pixel-sized) local units and moves them to a point keep that point, and
++ * their 4:3 shape around it: for a game that places such markers (e.g. a lock-on reticle) where
++ * cameras it widened itself project a target. Off by default.
++ */
++void AuroraSetProjectedSprites(bool on);
++
+ /**
+  * Ubershaders: 0 off (a draw whose pipeline is still compiling is skipped), 1 hybrid (a generic
+  * shader draws it meanwhile; default), 2 exclusive (every draw uses the generic shader: testing).
+diff --git a/lib/dolphin/gx/GXAurora.cpp b/lib/dolphin/gx/GXAurora.cpp
+index a87f740..8a924fb 100644
+--- a/lib/dolphin/gx/GXAurora.cpp
++++ b/lib/dolphin/gx/GXAurora.cpp
+@@ -68,6 +68,11 @@ void AuroraSetHudAnchoring(bool anchor) {
+   g_gxState.hudAnchoring = anchor;
+ }
+ 
++void AuroraSetProjectedSprites(bool on) {
++  aurora::gx::fifo::drain();
++  g_gxState.projectedSprites = on;
++}
++
+ void AuroraSetWidenedAspects(const float* aspects, u32 count) {
+   aurora::gx::fifo::drain();
+   count = std::min<u32>(count, static_cast<u32>(g_gxState.widenedAspects.size()));
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 3e3e263..8ca3bb1 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -432,6 +432,30 @@ bool is_screen_sprite(GXPrimitive prim, u32 vtxCount) noexcept {
+          p.m0[3] == 0.f && p.m1[3] == 0.f && s.blendMode == GX_BM_BLEND && s.blendFacDst == GX_BL_ONE;
+ }
+ 
++// A projected sprite (AuroraSetProjectedSprites; Rebel Strike's lock-on reticle on foot): a 2D
++// piece under an identity orthographic projection whose position matrix scales small local units
++// (screen pixels, laid out for 4:3) and moves them to a point the game projected from 3D with its
++// own camera. That camera was already widened for the target, so the point is right as it is;
++// as plain 2D it moved toward the middle by 1 / k (the reticle stopped short of targets toward
++// the sides). Its origin: the matrix's translation through the projection (NDC). The same for
++// every piece drawn with the matrix, so the pieces keep their places around it.
++bool projected_sprite_origin(const PosLayout& l, float& ox, float& oy) noexcept {
++  const auto& p = g_gxState.proj;
++  if (l.mtxIdxOffset >= 0 || std::abs(p.m0[0] - 1.f) > 1e-4f || std::abs(p.m1[1] - 1.f) > 1e-4f || p.m0[1] != 0.f ||
++      p.m1[0] != 0.f || std::abs(p.m0[3]) > 0.05f || std::abs(p.m1[3]) > 0.05f) {
++    return false;
++  }
++  const auto& m = position_matrix(g_gxState.currentPnMtx);
++  // pixel-sized local units: not the identity (vertices already in NDC: the rest of the HUD)
++  const float size = std::max({std::abs(m.m0[0]), std::abs(m.m0[1]), std::abs(m.m1[0]), std::abs(m.m1[1])});
++  if (!(size > 0.f) || size > 0.05f || std::abs(m.m0[3]) > 1.5f || std::abs(m.m1[3]) > 1.5f) {
++    return false;
++  }
++  ox = p.m0[0] * m.m0[3] + p.m0[2] * m.m2[3] + p.m0[3];
++  oy = p.m1[1] * m.m1[3] + p.m1[2] * m.m2[3] + p.m1[3];
++  return true;
++}
++
+ // HUD anchoring: a piece whose center is this far out (NDC) and that stays on one side.
+ constexpr float HudAnchorCenter = 0.45f;
+ 
+@@ -581,6 +605,11 @@ ProjScale ortho_scale(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize,
+     return letterbox_picture_scale(k, v);
+   }
+   logPlacement("scaled as 2D");
++  // A projected sprite keeps its 4:3 shape around its origin, which goes where the scene's
++  // projection was moved (as a screen-position sprite's center)
++  if (float ox, oy; g_gxState.projectedSprites && projected_sprite_origin(layout, ox, oy)) {
++    return {1.f / k, 1.f / v, 1.f, ox * (sScenePersp.x - 1.f / k), oy * (sScenePersp.y - 1.f / v)};
++  }
+   const float center = (minX + maxX) * 0.5f;
+   if (is_screen_sprite(prim, vtxCount)) {
+     const float cy = (minY + maxY) * 0.5f;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 1c54617..a21757c 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -393,6 +393,9 @@ struct GXState {
+   float projYAdd = 0.f;         // NDC shift in y (screen-position sprites), after the scales
+   // Widescreen HUD: 2D pieces clearly on one side move to that edge (AuroraSetHudAnchoring).
+   bool hudAnchoring = false;
++  // Widescreen: 2D pieces placed by their position matrix at a point the game projected with its
++  // own (widened) camera stay at that point (AuroraSetProjectedSprites).
++  bool projectedSprites = false;
+   // GX_AURORA_SET_SCREEN_SPACE_2D: orthographic draws in the target's own screen space
+   bool screenSpace2D = false;
+   // GX_AURORA_SET_FILL_SCREEN: draws stretched out to the target's edges, and the NDC shift

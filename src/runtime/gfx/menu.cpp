@@ -3142,6 +3142,20 @@ void menuDraw() {
     // for it); 4:3 restores the original
     applyDisplayAspect();  // match window: a resize may cross the 21:9 limit
     applyWidenedAspects();  // (noteWidenedAspect's deferred ones)
+#if defined(R2_GAME_GLRE64)
+    // The lock-on reticle on foot: four 2D triangles under an identity orthographic projection,
+    // moved by their position matrix to where the game projected the target with its widened
+    // camera (hle_ViewportAspect). As 4:3 2D Aurora moved them toward the middle by 1 / k (well
+    // inside a probe droid near the screen's edge); as projected sprites they stay on the target
+    // with their 4:3 shape. R2_NO_PROJECTED_SPRITES=1 turns it off (A/B).
+    static const bool projectedSprites = [] {
+        const char* e = getenv("R2_NO_PROJECTED_SPRITES");
+        const bool on = !(e && *e == '1');
+        AuroraSetProjectedSprites(on);
+        return on;
+    }();
+    (void)projectedSprites;
+#endif
     {
         u32 w = 0, h = 0;
         AuroraGetRenderSize(&w, &h);
