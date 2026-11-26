@@ -51,6 +51,8 @@ u8* physPtr(u32 phys, u32 len);
 void vmFlushAll();
 void vmSetSdr1(u32 v);
 void vmAramReport();  // R2_VM_SLOTS: the game's ARAM swap slots
+// whether the page holding a is in the game's page table now (an access there cannot fault)
+bool vmMapped(u32 a);
 
 // --- guest functions ------------------------------------------------------------------
 GuestFn lookupFn(u32 addr);
@@ -170,10 +172,12 @@ void setRestartProgram(const std::string& path);  // main.cpp: restarts start th
 // memory card's last writes reach their files, then the process ends
 [[noreturn]] void quitToDesktop();
 
-// hle_game.cpp: the game's own passcode unlocks (two flag words of its progress block, kept in
-// its save), for the menu's cheats page
+// hle_game.cpp: the game's own passcode unlocks (flags of its progress block, kept in its save),
+// for the menu's cheats page. Each game has its own list (Item: Rogue Leader's).
 namespace unlocks {
 enum Item : int { AllMissions, TechUpgrades, AceMode, ArtGallery, MusicHall, Documentary, Commentary, Credits, BlackWhite, Count };
+int count();                    // the rows: 0 .. count() - 1
+const char* section(int item);  // a heading shown before this row (nullptr: none)
 const char* name(int item);
 const char* help(int item);
 int state(int item);          // 1 on, 0 off, -1 not known yet (the game has not run a frame)

@@ -208,6 +208,8 @@ static void rwatchNote(u32 a) {
     }
 }
 
+bool vmMapped(u32 a) { return isVm(a) && walk(a).found; }
+
 u8* vmMiss(u32 a, bool write) {
     const u32 idx = (a - kVmStart) >> 12;
     static const bool rwInit = [] {

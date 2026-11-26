@@ -964,6 +964,8 @@ std::atomic<u32> s_setBits[2], s_clearBits[2];  // asked for by the menu, not ap
 }  // namespace
 
 namespace unlocks {
+int count() { return Count; }
+const char* section(int) { return nullptr; }
 const char* name(int i) { return i >= 0 && i < Count ? kUnlocks[i].name : ""; }
 const char* help(int i) { return i >= 0 && i < Count ? kUnlocks[i].help : ""; }
 int state(int i) {

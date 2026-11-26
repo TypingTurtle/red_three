@@ -1,7 +1,6 @@
 // Game-side hooks for Rebel Strike (GLRE64): the game's cameras widened for the display
-// (hle_ViewportAspect). The rest of the port options Rogue Leader has at the source (cheats,
-// passcode unlocks, cutscene skip) are not here yet: what the runtime asks of them answers
-// "not available".
+// (hle_ViewportAspect), the hold-to-skip for cutscenes and the passcode unlocks (unlocks::,
+// below). Rogue Leader's other cheats (invincibility, infinite bombs, ...) are not here yet.
 #include "funcs.h"
 #include "runtime.h"
 #include "savestate.h"
@@ -43,7 +42,10 @@ float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
 
 static void endSkippedMovie(u32 r13);  // (below)
 
+static void unlocksFrame();  // (below)
+
 void hleFrame() {
+    unlocksFrame();
     static const bool off = envFlag("R2_NO_HOLD_SKIP");
     if (off) return;
     static u64 lastTb = 0;
@@ -375,13 +377,133 @@ void hle_HudElementDraw(Ctx& c) {
     f_7F59E2D4_orig(c);
     gatherBp(0x7E5C5230);
 }
+// --- Passcodes ---------------------------------------------------------------------------------
+// Options > Passcodes (0x7F5DB1C8, the screen's update): the 8 characters, zero-padded to 1 KiB,
+// go through SHA-1 1000 times (0x7F3F1180; each digest written back into the buffer after the
+// code, wrapping) and the result is looked up in a table of 52 digests at 0x7F683DB4 (the same
+// scheme as Rogue Leader's; every code below checked against it). A two-part code's first half
+// only remembers its index (+0x32B0 of the screen's data); the second half, or a one-part code,
+// calls SetCheat (0x7F319598: progress block r3 = 0x7F824EA8, cheat r4, on r5). That sets bit
+// r4 & 7 of byte r4 >> 3 in the block's cheat bits (+0x2AE8, 39 of them; GetCheat 0x7F31957C)
+// and, for a cheat the game keeps (0x7F319620: all but 5, 9, 10, 17 and 30), +0 = 1: the
+// progress block is saved to the memory card. Loading a save (0x7F3164F0) sets the kept bits
+// from the card and clears the rest, so infinite lives, black and white and Rudy's car last
+// until the game is reset, as with the codes. Some bits the game also sets itself (the arcade
+// games and special features, earned by medals: 0x7F317140).
+// The menu's rows set and clear the same bits and +0 as SetCheat does, from hleFrame (the
+// guest's retrace) and only while both pages of the block are in the game's page table, so
+// they end up in the game's save as if the codes had been entered.
+namespace {
+constexpr u32 kProgress = 0x7F824EA8u, kCheatBits = kProgress + 0x2AE8u;
+struct Unlock {
+    const char* section;  // heading before the row
+    const char* name;
+    const char* help;
+    int cheat;  // SetCheat's number
+};
+const Unlock kUnlocks[] = {
+    {"PASSCODES: MISSIONS", "All missions", "Every regular mission is open (HYWSC!WS, then NONGAMER).", 18},
+    {nullptr, "All missions and bonus missions", "Every regular and bonus mission is open (EEQQ?YPL, then CHE!ATER).", 19},
+    {nullptr, "All co-op missions", "Every co-op mission is open (SWGRCQPL, then UCHEATED).", 20},
+    {nullptr, "Death Star Escape (co-op)", "The co-op mission Death Star Escape (YFCEDFRH, then DSAGAIN?).", 31},
+    {nullptr, "Asteroid Field (co-op)", "The co-op mission Asteroid Field (RWALPIGC, then NOWAYOUT).", 32},
+    {nullptr, "Endurance (co-op)", "The co-op mission Endurance (WPX?FGC!, then EXCERSIZ).", 33},
+    {nullptr, "Ace mode", "Ace Mode in Options > Special Features: the game at its hardest (YNMSFY?P, then YOUDAMAN).", 8},
+    {"PASSCODES: CRAFT", "Millennium Falcon", "The Millennium Falcon in the hangar (QZCRPTG!, then HANSRIDE).", 24},
+    {nullptr, "Naboo starfighter", "The Naboo starfighter in the hangar (RTWCVBSH, then BFNAGAIN).", 22},
+    {nullptr, "Jedi starfighter", "The Jedi starfighter in the hangar (BBGMYWSX, then JEDIWHO?).", 23},
+    {nullptr, "TIE Hunter", "The TIE Hunter in the hangar (FRRVBMJK, then LOOKOUT!).", 28},
+    {nullptr, "TIE Bomber", "The TIE Bomber in the hangar (JASDJWFA, then !DABOMB!).", 29},
+    {nullptr, "TIE Fighter (co-op)", "The TIE Fighter in the co-op hangar (MCKEMAKD, then ONESHOT!).", 26},
+    {nullptr, "TIE Advanced (co-op)", "The TIE Advanced in the co-op hangar (VDX?WK!H, then ANOKSHIP).", 27},
+    {nullptr, "Slave I", "Boba Fett's Slave I in the hangar (TGBCWLPN, then ZZBOUNTY).", 25},
+    {nullptr, "All ships in versus", "Every craft in the versus modes (W!WSTPQB, then FREEPLAY).", 21},
+    {"PASSCODES: SPECIAL FEATURES", "Music hall", "The Music Hall in Options > Special Features (HARKHARK).", 7},
+    {nullptr, "Art gallery", "The Art Gallery in Options > Special Features (!KOOLART).", 6},
+    {nullptr, "Documentary", "The documentary (the making of the game) in Options > Special Features (THEDUDES).", 1},
+    {nullptr, "Credits", "The end credits in Options > Special Features (LOOKMOM!).", 0},
+    {nullptr, "Star Wars arcade", "The original Star Wars arcade game (RTJPFC!G, then TIMEWARP).", 11},
+    {nullptr, "Empire Strikes Back arcade", "The Empire Strikes Back arcade game (!H!F?HXS, then KOOLSTUF).", 12},
+    {nullptr, "Return of the Jedi arcade", "The Return of the Jedi arcade game (!?ATH!RD, then GAME?YES).", 13},
+    {nullptr, "Beggar's Canyon race", "The Beggar's Canyon race (FRLL!CSF, then FARMBOY?).", 38},
+    {"PASSCODES: UNTIL THE GAME IS RESET", "Infinite lives",
+     "Losing a ship costs no life (IIOUAOYE, then WIMPIAM!). Like the code, it lasts until the game is reset: the game "
+     "does not save it.", 17},
+    {nullptr, "Black and white", "The whole game in black and white (NOCOLOR?). Like the code, it lasts until the game is "
+     "reset.", 10},
+    {nullptr, "Rudy's car", "Rudy's car in the hangar (AXCBPRHK, then WHATTHE?). Like the code, it lasts until the game is "
+     "reset.", 30},
+};
+constexpr int kCount = int(sizeof kUnlocks / sizeof kUnlocks[0]);
+constexpr int kBytes = 5;  // cheats 0..38
+// 0x7F319620: the cheats SetCheat does not mark for saving
+bool cheatKept(int n) { return n != 5 && n != 9 && n != 10 && n != 17 && n != 30; }
+std::atomic<u64> s_bitsSeen{0};  // the cheat bits as hleFrame last read them
+std::atomic<bool> s_bitsKnown{false};
+std::atomic<u64> s_setBits{0}, s_clearBits{0};  // asked for by the menu, not applied yet
+}  // namespace
 
 namespace unlocks {
-const char* name(int) { return ""; }
-const char* help(int) { return ""; }
-int state(int) { return -1; }
-void set(int, bool) {}
+int count() { return kCount; }
+const char* section(int i) { return i >= 0 && i < kCount ? kUnlocks[i].section : nullptr; }
+const char* name(int i) { return i >= 0 && i < kCount ? kUnlocks[i].name : ""; }
+const char* help(int i) { return i >= 0 && i < kCount ? kUnlocks[i].help : ""; }
+int state(int i) {
+    if (i < 0 || i >= kCount || !s_bitsKnown.load(std::memory_order_relaxed)) return -1;
+    return (s_bitsSeen.load(std::memory_order_relaxed) >> kUnlocks[i].cheat) & 1;
+}
+void set(int i, bool on) {
+    if (i < 0 || i >= kCount) return;
+    const u64 m = u64(1) << kUnlocks[i].cheat;
+    (on ? s_setBits : s_clearBits).fetch_or(m);
+    (on ? s_clearBits : s_setBits).fetch_and(~m);
+    // shown at once (the next frame confirms it)
+    s_bitsSeen.store(on ? s_bitsSeen.load() | m : s_bitsSeen.load() & ~m);
+}
 }  // namespace unlocks
+
+// From hleFrame: the menu's changes go in, the bits come out.
+static void unlocksFrame() {
+    // R2_UNLOCKS=<seconds>:all or <seconds>:<row numbers> (comma-separated, from 0): switched on
+    // that long after the start (tests of the menu's rows; the game loads its save from the card
+    // at boot, over anything set before)
+    static const char* env = getenv("R2_UNLOCKS");
+    static const u64 envStart = tbNow();
+    if (env && double(tbNow() - envStart) / double(kTbClock) >= atof(env)) {
+        const char* list = strchr(env, ':') ? strchr(env, ':') + 1 : env;
+        const std::string l = std::string(",") + list + ",";
+        for (int i = 0; i < kCount; i++)
+            if (!strcmp(list, "all") || l.find("," + std::to_string(i) + ",") != std::string::npos) unlocks::set(i, true);
+        env = nullptr;
+    }
+    // (the block is bss in the game's virtual memory: a page not mapped now waits for a later frame
+    // rather than taking the game's page fault from the retrace)
+    if (!vmMapped(kProgress) || !vmMapped(kCheatBits)) return;
+    u64 bits = 0;
+    for (int b = 0; b < kBytes; b++) bits |= u64(rd8(kCheatBits + u32(b))) << (8 * b);
+    const u64 on = s_setBits.exchange(0), off = s_clearBits.exchange(0);
+    const u64 nb = (bits | on) & ~off;
+    if (nb != bits) {
+        bool kept = false;
+        for (int b = 0; b < kBytes; b++)
+            if (u8(nb >> (8 * b)) != u8(bits >> (8 * b))) wr8(kCheatBits + u32(b), u8(nb >> (8 * b)));
+        for (const Unlock& u : kUnlocks)
+            if (((bits ^ nb) >> u.cheat) & 1) {
+                if (cheatKept(u.cheat)) kept = true;
+                logf("unlock", "%s %s%s", u.name, (nb >> u.cheat) & 1 ? "on" : "off",
+                     cheatKept(u.cheat) ? " (kept in the game's save)" : " (until the game is reset)");
+            }
+        if (kept) wr32(kProgress, 1);  // as SetCheat does: the game saves the block
+        bits = nb;
+    }
+    static u64 lastLogged = ~u64(0);
+    if (bits != lastLogged) {
+        logf("unlock", "cheat bits %010llX", (unsigned long long)bits);
+        lastLogged = bits;
+    }
+    s_bitsSeen.store(bits, std::memory_order_relaxed);
+    s_bitsKnown.store(true, std::memory_order_relaxed);
+}
 
 void hleSaveState(state::Writer& w) { w.section("HLE "); }
 void hleLoadState(state::Reader& r) { r.section("HLE "); }

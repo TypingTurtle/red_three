@@ -1286,32 +1286,32 @@ void pageAudio(settings::Settings& s) {
 void infoRow(const char* text, const std::string& value, const char* help, ImU32 col);  // (below)
 
 void pageCheats(settings::Settings& s) {
-    if constexpr (!game::kRogueLeaderHooks) {
-        heading("CHEATS");
-        infoRow("Not yet", "-", "This build has no cheats or passcode unlocks for this game yet.", kDim);
-        return;
+    // Rogue Leader's own cheats (hle_game_gswe64.cpp); Rebel Strike has only its passcodes so far
+    if constexpr (game::kRogueLeaderHooks) {
+        heading("REBEL ALLIANCE CLEARANCE");
+        if (toggleRow("Invincibility", s.invincible, "Your ship cannot be destroyed.")) s_changed = true;
+        if (toggleRow("Infinite lives", s.infiniteLives, "Losing a ship costs no life.")) s_changed = true;
+        if (toggleRow("Infinite bombs", s.infiniteAmmo, "Torpedoes, bombs and missiles never run out.")) s_changed = true;
+        if (toggleRow("Perfect mission stats", s.perfectStats,
+                      "The mission results say 0:01, every enemy destroyed, 100% accuracy, no friendlies or lives lost and "
+                      "100% targeting computer efficiency; the medals follow."))
+            s_changed = true;
+        if (toggleRow("All craft", s.allCraft,
+                      "Every craft a mission allows waits in its hangar: the passcode craft (Millennium Falcon, Slave I, TIE "
+                      "fighter, Naboo starfighter, Imperial shuttle, ...) and the medal rewards. Your save is not changed."))
+            s_changed = true;
     }
-    heading("REBEL ALLIANCE CLEARANCE");
-    if (toggleRow("Invincibility", s.invincible, "Your ship cannot be destroyed.")) s_changed = true;
-    if (toggleRow("Infinite lives", s.infiniteLives, "Losing a ship costs no life.")) s_changed = true;
-    if (toggleRow("Infinite bombs", s.infiniteAmmo, "Torpedoes, bombs and missiles never run out.")) s_changed = true;
-    if (toggleRow("Perfect mission stats", s.perfectStats,
-                  "The mission results say 0:01, every enemy destroyed, 100% accuracy, no friendlies or lives lost and 100% "
-                  "targeting computer efficiency; the medals follow."))
-        s_changed = true;
-    if (toggleRow("All craft", s.allCraft,
-                  "Every craft a mission allows waits in its hangar: the passcode craft (Millennium Falcon, Slave I, TIE "
-                  "fighter, Naboo starfighter, Imperial shuttle, ...) and the medal rewards. Your save is not changed."))
-        s_changed = true;
-    heading("PASSCODES");
     if (s_launcher) {  // (the game loads its save at boot, over anything set now)
+        heading("PASSCODES");
         infoRow("Passcode unlocks", "IN THE GAME",
                 "The passcode unlocks live in the game's save, which it loads once it has started: switch them in the "
                 "in-game menu (F1 or the controller's Back).", kDim);
         return;
     }
     // the game's own unlocks: kept in its save like codes entered in Options > Passcodes
-    for (int i = 0; i < unlocks::Count; i++) {
+    if (!unlocks::section(0)) heading("PASSCODES");
+    for (int i = 0; i < unlocks::count(); i++) {
+        if (const char* h = unlocks::section(i)) heading(h);
         bool v = unlocks::state(i) == 1;
         if (toggleRow(unlocks::name(i), v, unlocks::help(i))) unlocks::set(i, v);
     }
