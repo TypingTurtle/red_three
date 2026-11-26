@@ -234,7 +234,10 @@ static void stopSkippedMovie(Ctx& c) {
 }
 
 void hle_GXSetTexCoordGen2(Ctx& c) {
-    if (s_skipMovie) [[unlikely]] stopSkippedMovie(c);
+    // (off unless R2_MOVIE_STOP=1: after Escape from Hoth's intro was stopped this way the game sat
+    // on a black screen for good - the mission waits on something the stop doesn't give it)
+    static const bool movieStop = envFlag("R2_MOVIE_STOP");
+    if (movieStop && s_skipMovie) [[unlikely]] stopSkippedMovie(c);
     if (c.r[3] >= 8) {
         static int logged = 0;
         if (logged < 4) {
