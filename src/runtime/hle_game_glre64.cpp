@@ -31,10 +31,16 @@ constexpr double kHoldSeconds = 1.0;
 constexpr int kFullFrames = 30;
 constexpr double kMaxSkip = 180.0;
 static bool s_skip = false;
-static bool s_skipMovie = false;  // skipping while a movie plays (hle_GXSetTexCoordGen2 ends it)
+static bool s_skipMovie = false;  // skipping while a movie plays (ended from hleFrame)
+static u32 s_r13 = 0;              // the game's small-data base (from its camera update)
+static u32 s_sceneFrames = 0;      // frames a real-time cutscene's time has been moving (hle_ViewportAspect)
+static u32 s_sceneLast = 0;        // hleFrame's frame count when hle_ViewportAspect last saw one
+static u32 s_hleFrames = 0;
 static float s_holdProgress = 0.f;
 bool cinematicSkip() { return s_skip; }
 float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
+
+static void endSkippedMovie(u32 r13);  // (below)
 
 void hleFrame() {
     static const bool off = envFlag("R2_NO_HOLD_SKIP");
@@ -57,8 +63,17 @@ void hleFrame() {
         logf("skip", "movie %s", movie ? "playing" : "over");
         wasMovie = movie;
     }
-    const bool cinematic = (lines > 0 && lines < 400) || movie;
+    // A real-time cutscene shown full frame (the front end's opening, the characters dancing on a
+    // lit floor) is neither letterboxed nor a movie: its scene object is playing (seen by the
+    // camera update within the last few frames)
+    s_hleFrames++;
+    // (off unless R2_SCENE_SKIP=1 until it is known the menus don't play such scenes: holding B to
+    // go back would start a skip there)
+    static const bool sceneSkip = envFlag("R2_SCENE_SKIP");
+    const bool scene = sceneSkip && s_sceneFrames >= 30 && s_hleFrames - s_sceneLast < 10;
+    const bool cinematic = (lines > 0 && lines < 400) || movie || scene;
     s_skipMovie = s_skip && movie;
+    if (s_skipMovie && s_r13) [[unlikely]] endSkippedMovie(s_r13);
     static u32 lastLines = 0;
     if (lines != lastLines) {
         logf("skip", "VI scans out %u lines (%s)", lines, lines > 0 && lines < 400 ? "letterboxed cinematic" : "full frame");
@@ -85,7 +100,9 @@ void hleFrame() {
     // just keeps running out. Only while the cinematic or movie is on screen, so the presses
     // stop with it.
     static u32 pulse = 0;
-    g_injectButtons = cinematic && (pulse++ % 12) < 4 ? 0x0100 : 0;  // PAD_BUTTON_A
+    // (not through movies: A doesn't end them, and taps running on past a movie's end reached the
+    // menus that came after it)
+    g_injectButtons = cinematic && !movie && (pulse++ % 12) < 4 ? 0x0100 : 0;  // PAD_BUTTON_A
     static int fullFrames = 0;
     static double skipping = 0;
     fullFrames = cinematic ? 0 : fullFrames + 1;
@@ -131,11 +148,14 @@ constexpr u32 kCameraUpdateRet = 0x7F3AA480u;  // 0x7F3AA47C in the camera updat
 constexpr u32 kSceneCameraRet = 0x7F5BC940u;   // 0x7F5BC93C: its aspect goes straight to MTXPerspective
 
 static void endSkippedCutscene(Ctx& c);  // (below)
+static void noteScene(Ctx& c);
 
 void hle_ViewportAspect(Ctx& c) {
     const u32 lr = c.lr;
     const u32 camera = c.r[31];  // (the camera update keeps its camera there; preserved by the call)
     f_7F3AF42C_orig(c);
+    s_r13 = c.r[13];
+    noteScene(c);
     if (s_skip && !s_skipMovie) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
     if (lr != kCameraUpdateRet && lr != kSceneCameraRet) return;
     // R2_WIDE_CULLING=1: the camera update only; 2: 0x7F5BC93C too (it builds small render-to-
@@ -224,10 +244,10 @@ void hle_CullingVolume(Ctx& c) {
 // goes on. Movies play by the clock, so running the game faster left one as long as ever (51 s on
 // the Death Star). Calling the manager's Stop instead (0x7F3C3C08) closed the stream without
 // setting the byte: the mission waited on a black screen for good. Done from here - the movie's
-// own draw sets up its texture coordinates every frame - so the game's code needs no new hook (a
-// new hook regenerates all of it). Found by the code-search agents.
-static void endSkippedMovie(Ctx& c) {
-    const u32 mgr = rd32(c.r[13] - 0x7AA0);
+// own frame (hleFrame), so the game's code needs no new hook (a new hook regenerates all of it).
+// Found by the code-search agents.
+static void endSkippedMovie(u32 r13) {
+    const u32 mgr = rd32(r13 - 0x7AA0);
     if (mgr < 0x7E000000u || mgr >= 0x81800000u || rd32(mgr + 0x94) == 0xFFFFFFFFu || rd8(mgr + 0x89) || rd8(mgr + 1)) return;
     logf("skip", "movie marked ended (stream %d)", int(rd32(mgr + 0x94)));
     wr8(mgr + 1, 1);
@@ -240,6 +260,25 @@ static void endSkippedMovie(Ctx& c) {
 // skip moves the time there, so a long cutscene ends at once instead of running out (35 s for one
 // of Sam's); the game's own skip (A / Start) only works for scenes the save has seen, and drops the
 // events still to come. Scenes with their time frozen (+0x1154 bit 0x20000000) are left alone.
+// whether a real-time cutscene is playing, its time moving (for full-frame ones: hleFrame)
+static void noteScene(Ctx& c) {
+    static u32 lastTime = 0;
+    const u32 game = rd32(c.r[13] - 0x7F98);
+    u32 scene = 0;
+    if (game >= 0x7E000000u && game < 0x81800000u) scene = rd32(game + 4);
+    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != 0x7F756630u ||
+        (rd32(scene + 0x1154) & 0x20000000u)) {
+        s_sceneFrames = 0;
+        return;
+    }
+    const u32 t = rd32(scene + 0x1040);
+    if (t != lastTime) {
+        lastTime = t;
+        if (s_sceneLast != s_hleFrames) s_sceneFrames++;
+        s_sceneLast = s_hleFrames;
+    }
+}
+
 static void endSkippedCutscene(Ctx& c) {
     const u32 game = rd32(c.r[13] - 0x7F98);
     if (game < 0x7E000000u || game >= 0x81800000u) return;
@@ -262,7 +301,6 @@ static void endSkippedCutscene(Ctx& c) {
 }
 
 void hle_GXSetTexCoordGen2(Ctx& c) {
-    if (s_skipMovie) [[unlikely]] endSkippedMovie(c);
     if (c.r[3] >= 8) {
         static int logged = 0;
         if (logged < 4) {

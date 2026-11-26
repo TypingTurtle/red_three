@@ -227,10 +227,10 @@ u64 g_warpTb = 0;  // total idle skip (R2_GX_LOG / the session log)
 static bool idleSkip(u64 now) {
     static const bool off = getenv("R2_NO_IDLE_SKIP") && atoi(getenv("R2_NO_IDLE_SKIP"));
     if (off) return false;
-    // Skipping a cinematic (hle_game_glre64.cpp): nothing is shown, so every wait jumps to the
-    // next event. A cutscene runs to its end by the clock - its streamed speech and music - so
+    // Skipping a cinematic other than a movie (hle_game_glre64.cpp): nothing is shown, so every
+    // wait jumps to the next event. A cutscene runs to its end by the clock - its streamed speech and music - so
     // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.
-    if (cinematicSkip()) {
+    if (cinematicSkip() && secondsSinceMovieRead() > 2.0) {  // (not through a movie: it starved its stream)
         const u64 e = s_earliest.load();
         if (e == ~0ull || e <= now) return false;
         g_warpTb += e - now;
