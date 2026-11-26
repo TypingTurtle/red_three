@@ -38,6 +38,7 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 - The AT-ST's aiming reticle doesn't line up with its line of fire in widescreen.
 - The cockpit targeting computer's view is slightly off (seen on a screen wider than 16:9).
 - Frame rates above 60 are turned off for now.
+- In Speeder Bike Pursuit the forest's birds are louder than on a GameCube or in Dolphin.
 - With anti-aliasing on, F10 bug captures save no picture.
 - The cheats in the launcher's Cheats tab were made for Rogue Leader and are unreliable here.
   The game's own passcodes work.
