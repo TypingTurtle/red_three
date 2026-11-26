@@ -1095,10 +1095,30 @@ void aramDma() {
     const bool toMram = cntH & 0x8000;
     u8* m = physPtr(mm, cnt);
     if (!m) fatal("ARAM DMA with bad main memory address %08X len %X", mm, cnt);
+    // Past the 16 MiB of internal ARAM is the expansion port, empty on a GameCube: reads give
+    // zeros, writes go nowhere (Dolphin's HSP device "none"). The SDK's ARAM size check at boot
+    // writes test data at 0x1000000, 0x1200000, 0x1400000 and 0x2000000 and reads it back; when
+    // those wrapped to the bottom of ARAM here it could take the ARAM for 8 MiB and hand MusyX
+    // buffers that overlap what the game keeps there (Red Two found exactly that, its issue #57:
+    // sound effects played streamed music). Rebel Strike also backs its virtual memory with ARAM
+    // (0x500000 up), so an overlap there corrupts paged-in data. While the check sets the memory
+    // map (AR_INFO 0xCC005012, low bits) to 4, a write below 4 MiB lands 4 MiB higher too, as in
+    // Dolphin's DSP.cpp Do_ARAM_DMA.
+    constexpr u32 kAramSize = 16 * 1024 * 1024;
+    const bool map4 = (dsp[0x12 / 2] & 0xF) == 4;
     for (u32 i = 0; i < cnt; i++) {
-        u8& a = s_aram[(ar + i) & 0x00FFFFFF];
-        if (toMram) m[i] = a;
-        else a = m[i];
+        const u32 x = ar + i;
+        if (x >= kAramSize) {
+            if (toMram) m[i] = 0;
+            continue;
+        }
+        u8& a = s_aram[x];
+        if (toMram) {
+            m[i] = a;
+        } else {
+            a = m[i];
+            if (map4 && x < 0x400000) s_aram[x + 0x400000] = m[i];
+        }
     }
     if (toMram) watchHost(mm, cnt, "ARAM DMA");
     if (static const bool aramLog = envFlag("R2_ARAM_LOG"); aramLog) logf("aram", "%s mram %08X aram %08X len %X", toMram ? "A->M" : "M->A", mm, ar, cnt);
