@@ -288,7 +288,15 @@ void push(const u8* data, u32 frames, u32 rate) {
     if (peak > s_perfPeak.load(std::memory_order_relaxed)) s_perfPeak.store(peak, std::memory_order_relaxed);
     if (s_dump && !s_dumpChannels) s_dumpChannels = outputChannels();
     const bool foldOut = s_stream && foldedStereo(s_speakers, s_channels), foldDump = foldedStereo(s_speakers, s_dumpChannels);
-    const s16* discrete = (s_stream && s_channels > 2) || s_dumpChannels > 2 || foldOut || (s_dump && foldDump)
+    // The game set to MONO in its own Sound Settings mixes every voice into one channel (left and
+    // right the same), its surround ambience mostly cancelled - Dolphin plays that as it is. The
+    // DSP's discrete channels still carry the rear at full level, so folding them back in (or
+    // playing them on rear speakers) kept the Speeder Bike's birds loud whatever the game's
+    // choice (Sam, November 26). A mono block plays as the game mixed it.
+    bool gameMono = true;
+    for (u32 i = 0; i < frames && gameMono; i++)
+        gameMono = data[4 * i] == data[4 * i + 2] && data[4 * i + 1] == data[4 * i + 3];
+    const s16* discrete = !gameMono && ((s_stream && s_channels > 2) || s_dumpChannels > 2 || foldOut || (s_dump && foldDump))
                               ? musyxDiscreteBlock(data, frames)
                               : nullptr;
     static std::vector<s16> buf;
