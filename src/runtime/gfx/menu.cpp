@@ -1252,12 +1252,13 @@ void pageGameplay(settings::Settings& s) {
 
 const char* speakersLabel(settings::Speakers sp) {
     switch (sp) {
-    case settings::Speakers::Stereo: return "Stereo";
+    case settings::Speakers::Stereo: return "Stereo (Pro Logic II encoded)";
+    case settings::Speakers::Folded: return "Stereo (surround folded in)";
     case settings::Speakers::Surround51: return "5.1 surround";
     case settings::Speakers::Surround71: return "7.1 surround";
     default: {
         const int n = audio::outputChannels();
-        return n == 8 ? "Automatic (7.1)" : n == 6 ? "Automatic (5.1)" : "Automatic (stereo)";
+        return n == 8 ? "Automatic (7.1)" : n == 6 ? "Automatic (5.1)" : "Automatic (stereo, surround folded in)";
     }
     }
 }
@@ -1270,8 +1271,10 @@ void pageAudio(settings::Settings& s) {
         s_changed = true;
     heading("OUTPUT");
     if (enumRow("Speakers", s.speakers, speakersLabel,
-                "Stereo plays the game's Pro Logic II surround matrix-encoded, for a receiver's decoder. 5.1 and "
-                "7.1 play it on speakers of their own (the game's sound setting must be STEREO, not MONO).")) {
+                "Surround folded in: the rear sounds join the front speakers in phase (TV speakers, headphones). "
+                "Pro Logic II encoded: as the GameCube put it out, for a receiver's decoder - without one the rear "
+                "sounds (ambience) come out hollow and too loud. 5.1 and 7.1 play it on speakers of their own (the "
+                "game's sound setting must be STEREO, not MONO).")) {
         s_changed = true;
         audio::setSpeakers(int(s.speakers));
     }

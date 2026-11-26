@@ -372,6 +372,7 @@ const char* speakersName(Speakers s) {
     case Speakers::Stereo: return "stereo";
     case Speakers::Surround51: return "5.1";
     case Speakers::Surround71: return "7.1";
+    case Speakers::Folded: return "folded";
     default: return "auto";
     }
 }

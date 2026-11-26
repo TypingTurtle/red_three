@@ -34,12 +34,13 @@ enum class StickCurve : int { Smooth = 0, Linear, GameCube, Count };
 
 // Sound output (audio.cpp): Auto follows the default device's channels (the system's speaker
 // setup); 5.1 / 7.1 play the game's Pro Logic II surround on speakers of their own, stereo plays
-// it matrix-encoded (a receiver's Pro Logic II decoder unfolds it). settings.ini:
-// speakers=auto|stereo|5.1|7.1
+// it matrix-encoded (a receiver's Pro Logic II decoder unfolds it), folded stereo plays the rear
+// in phase on the front pair (TV speakers and headphones: no decoder). Auto on a stereo device is
+// folded. settings.ini: speakers=auto|stereo|5.1|7.1|folded
 // Player 2 (port 2, multiplayer): off, the next free controller, or the keyboard (which then
 // leaves port 1, so port 1 is the controller alone)
 enum class Player2 : int { Off = 0, Controller, Keyboard, Count };
-enum class Speakers : int { Auto = 0, Stereo, Surround51, Surround71, Count };
+enum class Speakers : int { Auto = 0, Stereo, Surround51, Surround71, Folded, Count };
 
 struct Settings {
     // start: the launcher (the settings menu before the game boots, gfx/menu.cpp) or straight

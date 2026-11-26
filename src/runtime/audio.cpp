@@ -108,7 +108,8 @@ int deviceChannels() {
 // the output's channels for a speakers setting
 int channelsFor(int speakers) {
     switch (settings::Speakers(speakers)) {
-    case settings::Speakers::Stereo: return 2;
+    case settings::Speakers::Stereo:
+    case settings::Speakers::Folded: return 2;
     case settings::Speakers::Surround51: return 6;
     case settings::Speakers::Surround71: return 8;
     default: {
@@ -118,7 +119,20 @@ int channelsFor(int speakers) {
     }
 }
 
-const char* layoutName(int channels) { return channels == 8 ? "7.1" : channels == 6 ? "5.1" : "stereo"; }
+// Stereo without a decoder (setting folded, or automatic on a stereo device): the game's Pro Logic
+// II mix carries the rear matrix-encoded - out of phase between left and right. Played as it is,
+// rear sounds come out hollow and too loud for what they are: the birds and insects of the Endor
+// forest in Speeder Bike Pursuit, mostly left-minus-right in Sam's recording. Folded, the front
+// is the discrete front and each rear channel joins its side in phase (-3 dB), as a decoder
+// would mix it down.
+bool foldedStereo(int speakers, int channels) {
+    const auto sp = settings::Speakers(speakers);
+    return channels == 2 && (sp == settings::Speakers::Folded || sp == settings::Speakers::Auto);
+}
+
+const char* layoutName(int channels) {
+    return channels == 8 ? "7.1" : channels == 6 ? "5.1" : foldedStereo(s_speakers, channels) ? "stereo (surround folded in)" : "stereo (Pro Logic II encoded)";
+}
 
 // opened paused: playback starts once the cushion is queued (push)
 bool openStream() {
@@ -241,11 +255,17 @@ void setGain(float gain) {
 
 // one block as `channels` interleaved channels (SDL's order: FL FR FC LFE BL BR SL SR); the
 // discrete channels from the DSP when it wrote the block, else the stereo on the front pair
-void compose(const u8* data, u32 frames, int channels, const s16* discrete, std::vector<s16>& out) {
+void compose(const u8* data, u32 frames, int channels, const s16* discrete, bool fold, std::vector<s16>& out) {
     out.assign(size_t(frames) * size_t(channels), 0);
     for (u32 i = 0; i < frames; i++) {
         s16* o = &out[size_t(i) * size_t(channels)];
         const s16* d = discrete ? discrete + i * 8 : nullptr;
+        if (channels == 2 && !fold) d = nullptr;  // (matrix-encoded: the game's own stereo)
+        if (d && channels == 2) {  // folded stereo: the front, and the rear in phase at -3 dB
+            o[0] = s16(std::clamp(int(d[0]) + (int(d[2]) * 23170 >> 15), -32768, 32767));
+            o[1] = s16(std::clamp(int(d[1]) + (int(d[3]) * 23170 >> 15), -32768, 32767));
+            continue;
+        }
         o[0] = d ? d[0] : s16(data[4 * i] << 8 | data[4 * i + 1]);
         o[1] = d ? d[1] : s16(data[4 * i + 2] << 8 | data[4 * i + 3]);
         if (!d || channels == 2) continue;
@@ -267,18 +287,20 @@ void push(const u8* data, u32 frames, u32 rate) {
     s_perfBlocks++;
     if (peak > s_perfPeak.load(std::memory_order_relaxed)) s_perfPeak.store(peak, std::memory_order_relaxed);
     if (s_dump && !s_dumpChannels) s_dumpChannels = outputChannels();
-    const s16* discrete =
-        (s_stream && s_channels > 2) || s_dumpChannels > 2 ? musyxDiscreteBlock(data, frames) : nullptr;
+    const bool foldOut = s_stream && foldedStereo(s_speakers, s_channels), foldDump = foldedStereo(s_speakers, s_dumpChannels);
+    const s16* discrete = (s_stream && s_channels > 2) || s_dumpChannels > 2 || foldOut || (s_dump && foldDump)
+                              ? musyxDiscreteBlock(data, frames)
+                              : nullptr;
     static std::vector<s16> buf;
     if (s_dump) {
         if (!s_dumpRate) s_dumpRate = rate;
-        compose(data, frames, s_dumpChannels, discrete, buf);
+        compose(data, frames, s_dumpChannels, discrete, foldDump, buf);
         fwrite(buf.data(), 2, buf.size(), s_dump);
         s_dumpBytes += u32(buf.size() * 2);
         writeWavHeader();
     }
     if (!s_stream) return;
-    compose(data, frames, s_channels, discrete, buf);
+    compose(data, frames, s_channels, discrete, foldOut, buf);
     const int bytes = int(buf.size() * 2);
     if (rate != s_rate) {
         const SDL_AudioSpec spec{SDL_AUDIO_S16, s_channels, int(rate)};
