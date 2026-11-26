@@ -40,6 +40,7 @@
 #include <initializer_list>
 #include <unordered_map>
 #include <unordered_set>
+#include <thread>
 #include <vector>
 
 #include "../../../extern/aurora/lib/gx/fifo.hpp"
@@ -481,6 +482,8 @@ void pictureCopy(u32 line, u32 lines, u32 srcTop, u32 rows, u32 copyW) {
     if (line + rows >= lines) pic.complete = true;
 }
 
+void savePicture(Picture pic);  // (below: on its own thread)
+
 void picturePoll() {
     for (size_t i = 0; i < s_pictures.size();) {
         Picture& pic = s_pictures[i];
@@ -495,6 +498,16 @@ void picturePoll() {
         }
         const bool stale = s_frames > pic.started + 30;  // results that never came: save what did
         if (!((pic.complete && all) || stale)) { i++; continue; }
+        // Encoding and writing the PNGs takes over a second at 4K (Sam's F10s held the game still
+        // for 1.3 s, read as a hitch in the scene): done on a thread of its own from a copy that
+        // owns the pixels.
+        std::thread(savePicture, std::move(pic)).detach();
+        s_pictures.erase(s_pictures.begin() + i);
+    }
+}
+
+void savePicture(Picture pic) {
+    {
         const std::filesystem::path dir = std::filesystem::path(mods::userDir()) / "logs";
         const std::string base = (dir / ("gx_frame_" + std::to_string(pic.frame))).string();
         // the picture: each part's rows (Aurora's logical frame buffer: 480 rows, no VIConfigure here)
@@ -542,7 +555,6 @@ void picturePoll() {
             }
             logf("gfx", "picture of frame %llu saved (%zu parts)", (unsigned long long)pic.frame, pic.parts.size());
         }
-        s_pictures.erase(s_pictures.begin() + i);
     }
 }
 
