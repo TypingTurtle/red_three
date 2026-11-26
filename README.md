@@ -18,27 +18,24 @@ it up to date.
 It's a fork of **[Red Two](https://github.com/gminustwo/red_two)**, which does the same for
 Rogue Leader.
 
-## Credit
-
-Almost all of this is Red Two's work, by [gminustwo](https://github.com/gminustwo) and
-contributors: the recompiler, the runtime, graphics, audio, input, menus and launcher. Red Three
-adds what Rebel Strike needs on top of that. Every commit before `354ae8b` is Red Two's history.
-
-Red Two's [MIT license](LICENSE) applies unchanged. Its original README is in
-[docs/RED_TWO_README.md](docs/RED_TWO_README.md). Red Three isn't affiliated with Red Two's
-authors, so please report Red Three problems here, not to them.
-
 ## Status
 
-Early, but playable. The game boots, plays its cinematics with sound, saves to a memory card,
-and runs missions at 60 fps, including two-player co-op.
+Playable from start to finish, with small QoL improvements to the original. The game boots, plays its cinematics with
+sound, saves to a memory card, and runs missions at 60 fps, including two-player co-op.
+
+- **Widescreen** works (16:9 tested most), with the game drawing and culling the whole wide
+  view. HUD pieces move to the screen's edges, and targeting reticles stay on their targets.
+- **Hold B** for a second to skip a cutscene or movie, also ones the game itself won't let you
+  skip yet. (The opening on a new memory card isn't covered yet.)
+- **High resolution** up to 4K, with anti-aliasing and anisotropic filtering.
 
 Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
-- A grey copy of the last frame shows after some cinematics fade out.
-- A green screen can show briefly between levels.
-- Widescreen and the cheats in the launcher's Cheats tab were made for Rogue Leader and are
-  turned off or unreliable here. The game's own passcodes work.
+- Some shadows on foot are darker than on a GameCube (a darkened box around characters).
+- A few culling gaps at the screen's edges, mostly on screens wider than 16:9.
+- With anti-aliasing on, F10 bug captures save no picture.
+- The cheats in the launcher's Cheats tab were made for Rogue Leader and are unreliable here.
+  The game's own passcodes work.
 
 ## What you need
 
@@ -125,9 +122,13 @@ Settings are in the launcher and in the in-game menu (F1).
   a keyboard is then enough for two players.
 - **Graphics:** internal resolution, anti-aliasing and anisotropic filtering are on the Display
   page. HD texture packs in Dolphin's format load from the Mods page.
+- **Stick response:** Controls → Stick response. "GameCube" is the game's own curve, as on a
+  GameCube or in Dolphin; "Smooth" and "Linear" are gentler near the centre.
+- **Sound:** set to stereo with the game's surround mixed in by default. The game's own Sound
+  Settings (Mono / Stereo / Pro Logic II) still apply on top.
 - **Keys:** F1 menu, F11 or Alt+Enter fullscreen, F5 save state, F8 load state, F6/F7 change
-  save slot, F10 saves the next two frames' graphics commands to the logs folder (for bug
-  reports).
+  save slot, F10 saves the next two frames' graphics commands and pictures to the logs folder
+  (for bug reports). On a controller, hold Back and click the right stick for the same capture.
 
 ## Reporting a problem
 
@@ -140,10 +141,34 @@ Open an issue with:
 
 ## Legal
 
-Red Three is released under the [MIT License](LICENSE), as Red Two is. It covers this
+Red Three is released under the [MIT License](LICENSE). It covers this
 repository's own code only, not the game's code that a build (and the downloads) contain in
 recompiled form.
 
 This repository contains no code or assets from the game. Star Wars, Rogue Leader and Rebel
 Strike are trademarks of Lucasfilm Ltd.; GameCube is a trademark of Nintendo. This project isn't
 affiliated with or endorsed by them.
+
+## Credit
+
+A lot of this was built on Red Two's work, by [gminustwo](https://github.com/gminustwo) and
+contributors: the recompiler, the runtime, graphics, audio, input, menus and launcher. Red Three
+adds what Rebel Strike needs on top of that. Every commit before `354ae8b` is Red Two's history.
+Fixes taken from other projects after the fork are marked with an asterisk (\*) in the release
+notes and listed under [Borrowed fixes](#borrowed-fixes).
+
+Red Two's [MIT license](LICENSE) applies unchanged. Its original README is in
+[docs/RED_TWO_README.md](docs/RED_TWO_README.md). Red Three isn't affiliated with Red Two's
+authors, so please report Red Three problems here, not to them.
+
+## Borrowed fixes
+
+Taken from other projects after Red Three forked, with thanks:
+
+- \* **[Red Two](https://github.com/gminustwo/red_two)** (gminustwo, rengar-91948):
+  - ARAM is 16 MiB, as on a GameCube; the SDK's size check no longer misreads it (Red Two issue
+    #57, commit `e80431a`; the same rule as Dolphin's).
+  - Renderer: texture matrices loaded at any row (`1dc6989`), unknown blend logic ops drawn as a
+    copy instead of stopping (`db4d14f`), and ripple offsets in stages that sample no texture
+    (water reflections, Red Two issue #60, `d88b057`).
+
