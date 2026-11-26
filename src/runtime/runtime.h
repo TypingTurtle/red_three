@@ -142,6 +142,7 @@ u32 viRetraceCount();      // retraces so far
 std::string hwState();    // PI interrupts and the retrace, one line (freeze captures)
 std::string eventsState(); // the event table (freeze captures)
 std::string peState();     // hw.cpp: the PE's interrupt flags and queues (freeze captures)
+std::string diHistory();   // hw.cpp: the last 64 disc commands and whether each finished (freeze captures)
 std::string gxFifoState(); // hw/gx_fifo.cpp: the GP FIFO, its breakpoint and the PE's interrupts (freeze captures)
 u32 viXfbLines();          // lines the VI scans out (304 for letterboxed cinematics, 450 in game)
 void setAudioSpeed(double speed, bool mute);  // hw.cpp: AI (audio) clock speed-up, output muted

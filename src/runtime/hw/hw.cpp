@@ -283,6 +283,16 @@ struct DiOp {
     u32 cmd0 = 0, off = 0, len = 0, mar = 0;
 } s_diOp;
 
+// The last disc commands, for freeze captures (diHistory): a load that hangs on data that never
+// arrived (Fondor, November 25) needs to show which reads were asked for and which finished.
+struct DiRecord {
+    u64 startTb = 0, doneTb = 0;
+    u32 cmd0 = 0, off = 0, len = 0, mar = 0;
+    bool overwritten = false;  // a new command came while this one was still running
+};
+DiRecord s_diHist[64];
+u32 s_diHistNext = 0;
+
 void onDi() {
     if (!s_diOp.active) return;
     const u32 cmd = s_diOp.cmd0 >> 24;
@@ -294,6 +304,7 @@ void onDi() {
         watchHost(s_diOp.mar, s_diOp.len, "DVD read");
         di[DIMAR] = s_diOp.mar + s_diOp.len;
     }
+    if (s_diHistNext) s_diHist[(s_diHistNext - 1) % 64].doneTb = tbNow();
     s_diOp.active = false;
     di[DILEN] = 0;
     di[DICR] &= ~1u;
@@ -304,7 +315,9 @@ void onDi() {
 void diStart() {
     const u32 cmd0 = di[DICMD0];
     const u32 cmd = cmd0 >> 24;
+    if (s_diOp.active && s_diHistNext) s_diHist[(s_diHistNext - 1) % 64].overwritten = true;
     s_diOp = {true, cmd0, di[DICMD1], di[DILEN], di[DIMAR]};
+    s_diHist[s_diHistNext++ % 64] = {tbNow(), 0, cmd0, di[DICMD1], di[DILEN], di[DIMAR], false};
     // Command overhead: the drive's 0.5 ms, or 0.05 ms with fast loading. Rebel Strike streams its
     // texture pool in thousands of 4 KiB reads (1087 in the half second the transport left Relics
     // of Geonosis, 5600 loading the mission): at 0.5 ms each the overhead alone held the picture
@@ -690,6 +703,25 @@ void cardInit(int slot, const std::string& path) {
 }
 
 }  // namespace (reopened below)
+
+// (outside the anonymous namespace: runtime.h declares it)
+std::string diHistory() {
+    std::string r = "disc commands (oldest first; ms before now; offset, length -> physical address):\n";
+    const u64 now = tbNow();
+    const double ms = double(kTbClock) / 1000.0;
+    char b[256];
+    for (u32 i = s_diHistNext > 64 ? s_diHistNext - 64 : 0; i < s_diHistNext; i++) {
+        const DiRecord& d = s_diHist[i % 64];
+        const u64 o = u64(d.off) << 2;
+        snprintf(b, sizeof b, "  %9.1f %08X %09llX len %6X -> %08X %s%s  %s\n", double(now - d.startTb) / ms, d.cmd0,
+                 (unsigned long long)o, d.len, d.mar, d.doneTb ? "done" : "NOT DONE",
+                 d.overwritten ? " (replaced by the next command)" : "",
+                 (d.cmd0 >> 24) == 0xA8 ? discFileAt(o).c_str() : "");
+        r += b;
+    }
+    return r;
+}
+
 
 // --- card images for the save importer (runtime.h) ----------------------------------------
 std::string cardImagePath(int slot) {

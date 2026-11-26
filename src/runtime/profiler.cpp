@@ -282,6 +282,7 @@ void writeFreezeCapture(const char* why, double stalledMs) {
         fprintf(f, "  %08X state %u prio %u suspend %u queue %08X\n", t, peekGuest32(t + 0x2C8) >> 16,
                 peekGuest32(t + 0x2D0), peekGuest32(t + 0x2CC), peekGuest32(t + 0x2DC));
     }
+    fputs(diHistory().c_str(), f);
     fprintf(f, "The game thread's stacks are in the session log (the stall lines).\n");
     fclose(f);
     logf("stall", "freeze capture (%s) written to %s", why, path.c_str());
