@@ -33,6 +33,7 @@ struct Config {
     std::set<uint32_t> extraEntries;         // entries the analysis cannot see
     std::set<uint32_t> notEntries;           // false positives to drop
     std::set<uint32_t> idleLoops;            // spin-wait loop heads: block until an event is due
+    std::set<uint32_t> noPollLoops;          // loop heads whose back-edges take no interrupts (Red Two's nopoll)
     std::vector<uint32_t> embedded;          // layout.txt "embedded <addr>": DOL images inside the DOL
     std::vector<uint32_t> embeddedZlib;      // layout.txt "embedded_zlib <addr>": the same, zlib-compressed
     bool load(const std::string& dir);
