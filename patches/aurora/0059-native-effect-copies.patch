@@ -1,0 +1,191 @@
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 8be0c63..a707e99 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -9,6 +9,7 @@
+ #include "../vi/vi_internal.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstdlib>
+ #include <string>
+@@ -104,6 +105,7 @@ aurora::gx::GXState::CopyTextureRef* enclosing_copy(const void* dest, u32 width,
+ 
+ namespace aurora::gx {
+ void copy_tex(const void* dest, GXBool clear) noexcept {
++  const bool fromCopy = texture::take_small_pass_from_copy();
+   {
+     // remembered: draws into this rectangle (from the next frame on) render a texture
+     const auto& src = g_gxState.texCopySrc;
+@@ -167,6 +169,28 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+     dstWidth = std::min(dstWidth, g_gxState.texCopyDstWidth * n);
+     dstHeight = std::min(dstHeight, g_gxState.texCopyDstHeight * n);
+   }
++  // An effect buffer - a small color copy (a quarter of the 640x480 frame or less on each axis) of
++  // a pass drawn from a copied texture - is kept at its logical size, as the console made it.
++  // Rebel Strike's glow and light shafts copy the picture into a 128x112 map and blur it with
++  // taps 1.1 texels apart; scaled to the render resolution the taps fell 5 texels apart at 4K
++  // and showed as separate copies (horizontal bands, ghosts of the cockpit frame). The pass is
++  // still drawn at the render resolution and the copy averages it down (recording.cpp). Small
++  // copies of geometry (shadow maps, menu models) keep the render resolution.
++  // R2_NO_NATIVE_SMALL_COPIES=1: every copy scaled, as before.
++  static const bool nativeSmall = std::getenv("R2_NO_NATIVE_SMALL_COPIES") == nullptr;
++  const auto& src = g_gxState.texCopySrc;
++  if (nativeSmall && fromCopy && !is_depth_format(g_gxState.texCopyFmt) && src.width <= 160 && src.height <= 120 &&
++      (dstWidth > g_gxState.texCopyDstWidth || dstHeight > g_gxState.texCopyDstHeight)) {
++    dstWidth = std::min(dstWidth, g_gxState.texCopyDstWidth);
++    dstHeight = std::min(dstHeight, g_gxState.texCopyDstHeight);
++    static std::array<std::array<s32, 4>, 16> logged{};
++    static u32 count = 0;
++    const std::array<s32, 4> key{src.x, src.y, src.width, src.height};
++    if (count < logged.size() && std::find(logged.begin(), logged.begin() + count, key) == logged.begin() + count) {
++      logged[count++] = key;
++      Log.info("effect copy {}x{} at ({}, {}): kept at its logical size", src.width, src.height, src.x, src.y);
++    }
++  }
+   const auto texCopyFmt = g_gxState.texCopyFmt;
+   const auto copy = texture::resolve_copy_texture({
+       .dest = dest,
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 6e4ea86..fd21523 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -20,7 +20,10 @@
+ #endif
+ #include "../window.hpp"
+ 
++#include <algorithm>
+ #include <array>
++#include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <new>
+ #include <optional>
+@@ -1097,11 +1100,28 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
+   prevPass.resolveSourceFormat = sourceFormat;
+   const auto srcW = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.width);
+   const auto srcH = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.height);
+-  const tex_copy_conv::Uniforms uniforms{
++  tex_copy_conv::Uniforms uniforms{
+       .offset = {static_cast<float>(rect.x) / srcW, static_cast<float>(rect.y) / srcH},
+       .scale = {static_cast<float>(rect.width) / srcW, static_cast<float>(rect.height) / srcH},
+       .opaqueAlpha = !gx::efb_has_alpha(sourceFormat),
+   };
++  // Red Three: a copy more than twice smaller than its source rectangle (a small effect buffer
++  // copied at its logical size from a scaled EFB, GXFrameBuffer.cpp) averages the source pixels
++  // each texel covers; one bilinear sample reads 2x2 of 9x9 at 4K and the picture flickers.
++  // At 2x or less one bilinear sample already covers them.
++  static const bool boxCopies = std::getenv("R2_NO_NATIVE_SMALL_COPIES") == nullptr;
++  if (boxCopies && !gx::is_depth_format(resolveFormat)) {
++    const auto& tex = prevPass.resolveTarget;
++    const bool part = dstRect.width > 0 && dstRect.height > 0;
++    const float dstW = part ? static_cast<float>(dstRect.width) : static_cast<float>(tex->size.width);
++    const float dstH = part ? static_cast<float>(dstRect.height) : static_cast<float>(tex->size.height);
++    const float ratio = std::max(static_cast<float>(rect.width) / dstW, static_cast<float>(rect.height) / dstH);
++    if (ratio > 2.f) {
++      uniforms.taps = std::min(static_cast<uint32_t>(std::ceil(ratio)), 8u);
++      const float n = static_cast<float>(uniforms.taps);
++      uniforms.step = {uniforms.scale.x / dstW / n, uniforms.scale.y / dstH / n};
++    }
++  }
+   prevPass.resolveUniformRange = push_uniform(uniforms);
+   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+   resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
+diff --git a/lib/gfx/tex_copy_conv.cpp b/lib/gfx/tex_copy_conv.cpp
+index 44fdb11..09447fd 100644
+--- a/lib/gfx/tex_copy_conv.cpp
++++ b/lib/gfx/tex_copy_conv.cpp
+@@ -29,6 +29,8 @@ struct Uniforms {
+     offset: vec2f,
+     scale: vec2f,
+     opaqueAlpha: u32,
++    taps: u32,
++    step: vec2f,
+ };
+ @group(0) @binding(2) var<uniform> ubuf: Uniforms;
+ 
+@@ -56,7 +58,19 @@ var<private> uvs: array<vec2f, 3> = array(
+ }
+ 
+ fn sample_efb(uv: vec2f) -> vec4f {
+-    let c = textureSample(src, src_samp, uv);
++    var c = textureSampleLevel(src, src_samp, uv, 0.0);
++    if (ubuf.taps > 1u) {
++        // the texel's whole footprint in the source, as the console's box-filtered copies
++        let n = f32(ubuf.taps);
++        var sum = vec4f(0.0);
++        for (var j = 0u; j < ubuf.taps; j++) {
++            for (var i = 0u; i < ubuf.taps; i++) {
++                let o = (vec2f(f32(i), f32(j)) + 0.5 - 0.5 * n) * ubuf.step;
++                sum += textureSampleLevel(src, src_samp, uv + o, 0.0);
++            }
++        }
++        c = sum / (n * n);
++    }
+     return vec4f(c.rgb, select(c.a, 1.0, ubuf.opaqueAlpha != 0u));
+ }
+ 
+diff --git a/lib/gfx/tex_copy_conv.hpp b/lib/gfx/tex_copy_conv.hpp
+index 3555c17..b1e9531 100644
+--- a/lib/gfx/tex_copy_conv.hpp
++++ b/lib/gfx/tex_copy_conv.hpp
+@@ -17,7 +17,10 @@ struct alignas(16) Uniforms {
+   Vec2<float> offset;
+   Vec2<float> scale{1.f, 1.f};
+   uint32_t opaqueAlpha = 0;
+-  std::array<uint32_t, 3> _pad{};
++  // Red Three: a copy much smaller than its source averages taps x taps samples per texel, step
++  // apart (source UV), instead of one bilinear sample that skips most of the source's pixels
++  uint32_t taps = 1;
++  Vec2<float> step;
+ };
+ static_assert(sizeof(Uniforms) == 32);
+ 
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+index a6cff84..5adda91 100644
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -824,16 +824,28 @@ void evict_copy_texture(const void* dest) noexcept {
+   texture::invalidate_bindings();
+ }
+ 
++namespace {
++bool s_smallPassFromCopy = false;
++} // namespace
++
++bool texture::take_small_pass_from_copy() noexcept { return std::exchange(s_smallPassFromCopy, false); }
++
+ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
+   ZoneScoped;
+   apply_pending_invalidations();
+ 
++  // an effect pass: a small viewport (a quarter of the 640x480 frame or less on each axis) drawn
++  // from a copied texture (GXFrameBuffer.cpp keeps its copy at the logical size)
++  const bool smallViewport = g_gxState.logicalViewport.width <= 160.f && g_gxState.logicalViewport.height <= 120.f;
+   for (u32 i = 0; i < MaxTextures; ++i) {
+     if (!info.sampledTextures.test(i)) {
+       continue;
+     }
+ 
+     GXTexObj_ obj = g_gxState.loadedTextures[i];
++    if (smallViewport && !s_smallPassFromCopy && g_gxState.copyTextures.contains(obj.data)) {
++      s_smallPassFromCopy = true;
++    }
+     auto& textureBind = g_gxState.textures[i];
+     if (textureBind.generation == s_bindGeneration && obj.texObjId != 0 &&
+         obj.texObjId == textureBind.texObj.texObjId && obj.texDataVersion == textureBind.texObj.texDataVersion) {
+diff --git a/lib/gx/texture.hpp b/lib/gx/texture.hpp
+index 28457d9..cdbbbef 100644
+--- a/lib/gx/texture.hpp
++++ b/lib/gx/texture.hpp
+@@ -41,6 +41,9 @@ size_t tlut_source_size(u16 numEntries) noexcept;
+ 
+ void invalidate_bindings() noexcept;
+ uint64_t frame_count() noexcept; // frames ended so far (CopyTextureRef::frame)
++// Red Three: whether a draw into a small viewport sampled a copied texture since the last texture
++// copy (an effect pass over a copy of the picture); clears the mark
++bool take_small_pass_from_copy() noexcept;
+ uint64_t current_bind_generation() noexcept;
+ void invalidate_replacement(uint64_t replacementId) noexcept;
+ void end_frame() noexcept;
