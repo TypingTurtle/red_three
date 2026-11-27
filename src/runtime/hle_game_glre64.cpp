@@ -596,16 +596,21 @@ static void hle_StreamReadDone(Ctx& c) {
         if (c.r[3]) stream = rd32(c.r[1] + 8);
         c.r[1] = sp;
     }
+    // The flag holds a value of our own and is cleared afterwards only if it still does: the
+    // callback can wait on the stream's lock, and a stream closed meanwhile (0x7F3E854C sets the
+    // flag to 1, waits until nothing is outstanding, then frees its buffers) must stay stopped.
+    // Cleared unconditionally, its loader could go on reading into buffers being freed.
+    constexpr u32 kOurStop = 0x52335354u;  // "R3ST"
     const bool early = stream && s32(rd32(stream + 0x38)) <= 0 && rd32(stream + 0x40) == 0;
     if (early) {
-        wr32(stream + 0x40, 1);
+        wr32(stream + 0x40, kOurStop);
         if (s_streamRaces++ < 20) logf("game", "stream %08X: a read finished before the loader counted it (next read left to the loader)", stream);
     }
     c.r[3] = status;
     c.r[4] = id;
     c.lr = lr;
     f_7F3E80A0(c);
-    if (early) wr32(stream + 0x40, 0);
+    if (early && rd32(stream + 0x40) == kOurStop) wr32(stream + 0x40, 0);
 }
 
 void hleInit() {
