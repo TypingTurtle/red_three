@@ -5,7 +5,8 @@
 #   R2_EXE   the build (default ~/bl/red_three)
 #   R2_LP_THREADS  llvmpipe's thread count (0: single-threaded, a fallback if the software GPU hangs)
 # Automated runs ignore settings.ini: they play at 4:3 unless told otherwise, e.g. R2_SET="aspect=1"
-# for 16:9 (frame dumps then also write gx_frame_<n>_screen.png, the picture as the screen shows it).
+# for 16:9 (frame dumps then also write gx_frame_<n>_screen.png, the picture as the screen shows it),
+# or R2_ASPECT=<w/h> for any display shape, e.g. R2_ASPECT=1.896 (Sam's 4096x2160).
 name=$1; secs=$2; shift 2
 game=${R2_GAME:-$HOME/game}; exe=${R2_EXE:-$HOME/bl/red_three}
 cd "$game" || exit 1

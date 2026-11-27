@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -399,6 +400,14 @@ float resolutionScale(Resolution r) {
 }
 
 float aspectValue(Aspect a) {
+    // R2_ASPECT=<w/h> (automated runs): any display shape, e.g. 1.896 for a 4096x2160 screen.
+    // Headless runs have no window to match, so without it they cover only the fixed choices.
+    static const float forced = [] {
+        const char* e = getenv("R2_ASPECT");
+        const float v = e ? float(atof(e)) : 0.f;
+        return v >= 1.f && v <= 4.f ? v : 0.f;
+    }();
+    if (forced > 0.f) return forced;
     switch (a) {
     case Aspect::R16_9: return 16.f / 9.f;
     case Aspect::R16_10: return 16.f / 10.f;
