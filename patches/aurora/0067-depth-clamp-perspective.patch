@@ -1,0 +1,175 @@
+From ba9c8ccf07e4eab38dcb972dcd286d1290bfc360 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 14:41:45 -0600
+Subject: [PATCH] Depth clamping for perspective draws (cockpits nearer than
+ the near plane)
+
+Rebel Strike's cockpits come closer to the eye than the projection's 0.15 near plane (the AT-ST's
+left wall when looking left, the Y-wing's canopy frame at depth 0.012). Clipped there, the wall
+ended in a straight line at x = -0.96, outside the console's 4:3 picture but inside a widened one.
+Perspective draws now clamp depth instead (depth-clip-control, when the device has it);
+R2_NO_DEPTH_CLAMP=1 turns it off. Pipeline config version 14 (cached pipelines rebuild once).
+---
+ lib/gx/gx.cpp       | 28 ++++++++++++++++++++++++++--
+ lib/gx/pipeline.hpp |  4 +++-
+ lib/gx/regs.cpp     |  3 +++
+ lib/webgpu/gpu.cpp  |  7 ++++++-
+ lib/webgpu/gpu.hpp  |  1 +
+ 5 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index be1e27b..1a50a30 100644
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -246,7 +246,7 @@ wgpu::ColorWriteMask to_write_mask(bool colorUpdate, bool alphaUpdate) {
+   return writeMask;
+ }
+ 
+-wgpu::PrimitiveState to_primitive_state(GXCullMode gx_cullMode) {
++wgpu::PrimitiveState to_primitive_state(GXCullMode gx_cullMode, bool unclippedDepth) {
+   auto cullMode = wgpu::CullMode::None;
+   switch (gx_cullMode) {
+     DEFAULT_FATAL("unsupported cull mode {}", underlying(gx_cullMode));
+@@ -265,6 +265,7 @@ wgpu::PrimitiveState to_primitive_state(GXCullMode gx_cullMode) {
+       .stripIndexFormat = wgpu::IndexFormat::Undefined,
+       .frontFace = wgpu::FrontFace::CW,
+       .cullMode = cullMode,
++      .unclippedDepth = unclippedDepth && webgpu::g_depthClipControlSupported,
+   };
+ }
+ } // namespace
+@@ -503,7 +504,7 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
+               .bufferCount = static_cast<uint32_t>(vtxBuffers.size()),
+               .buffers = vtxBuffers.data(),
+           },
+-      .primitive = to_primitive_state(config.cullMode),
++      .primitive = to_primitive_state(config.cullMode, config.unclippedDepth),
+       .depthStencil = layout.depthStencilFormat != wgpu::TextureFormat::Undefined ? &depthStencil : nullptr,
+       .multisample = wgpu::MultisampleState{.count = layout.sampleCount},
+       .fragment = &fragmentState,
+@@ -530,6 +531,28 @@ void normalize_pipeline_config(PipelineConfig& config) noexcept {
+   }
+ }
+ 
++// Red Three: perspective draws clamp depth at the near and far planes instead of being clipped
++// there (R2_NO_DEPTH_CLAMP=1 turns it off). Rebel Strike's cockpits come closer to the eye than
++// the 0.15 near plane: looking sideways in the AT-ST, the cockpit wall was cut off in a straight
++// line at about x = -0.96, which the console's 4:3 picture (+-0.70) never shows but a widened
++// one does; the Y-wing's canopy frame reaches depth 0.012. Clamped, those pieces are drawn at the
++// nearest depth; the depth buffer's precision is unchanged (the near plane stays where it is).
++// Orthographic draws (HUD, 2D, effect copies) keep the console's clipping.
++static bool depth_clamp_for_draw() noexcept {
++  static const bool enabled = [] {
++    const char* e = std::getenv("R2_NO_DEPTH_CLAMP");
++    const bool off = e && *e == '1';
++    if (off) {
++      Log.info("Depth clamping off (R2_NO_DEPTH_CLAMP=1): near-plane clipping as before");
++    } else if (!webgpu::g_depthClipControlSupported) {
++      Log.warn("Depth clamping unavailable (the device lacks depth-clip-control): geometry nearer than the "
++               "near plane is clipped");
++    }
++    return !off && webgpu::g_depthClipControlSupported;
++  }();
++  return enabled && g_gxState.projType == GX_PERSPECTIVE;
++}
++
+ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
+   ZoneScoped;
+ 
+@@ -653,6 +676,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
+       .depthUpdate = g_gxState.depthUpdate,
+       .alphaUpdate = alphaUpdate,
+       .colorUpdate = g_gxState.colorUpdate,
++      .unclippedDepth = depth_clamp_for_draw(),
+   };
+ }
+ 
+diff --git a/lib/gx/pipeline.hpp b/lib/gx/pipeline.hpp
+index 54456ed..4de4fd6 100644
+--- a/lib/gx/pipeline.hpp
++++ b/lib/gx/pipeline.hpp
+@@ -17,7 +17,7 @@ struct DrawData {
+   uint32_t dstAlpha;
+ };
+ 
+-constexpr uint32_t GXPipelineConfigVersion = 13;
++constexpr uint32_t GXPipelineConfigVersion = 14;
+ struct PipelineConfig {
+   uint32_t version = GXPipelineConfigVersion;
+   uint32_t msaaSamples = 1; // deprecated
+@@ -32,6 +32,8 @@ struct PipelineConfig {
+   uint32_t polygonOffsetScaleBits;
+   uint32_t polygonOffsetClampBits;
+   bool depthCompare, depthUpdate, alphaUpdate, colorUpdate;
++  bool unclippedDepth; // depth clamped instead of clipped at the near and far planes
++  uint8_t pad[3];
+ };
+ static_assert(std::has_unique_object_representations_v<PipelineConfig>);
+ 
+diff --git a/lib/gx/regs.cpp b/lib/gx/regs.cpp
+index d04d18b..03fb55b 100644
+--- a/lib/gx/regs.cpp
++++ b/lib/gx/regs.cpp
+@@ -930,6 +930,9 @@ void xf_load_projection(const u8* data) noexcept {
+   f32 p4 = read_bits<f32>(data + 16);
+   f32 p5 = read_bits<f32>(data + 20);
+   u32 projType = read_bits<u32>(data + 24);
++  if (g_gxState.projType != static_cast<GXProjectionType>(projType)) {
++    g_gxState.dirty |= DirtyPipeline; // depth clamping follows the projection type (gx.cpp)
++  }
+   g_gxState.projType = static_cast<GXProjectionType>(projType);
+   auto& proj = g_gxState.proj;
+   proj = {};
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index 97f886f..edadbe1 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -58,6 +58,7 @@ wgpu::Instance g_instance;
+ wgpu::AdapterInfo g_adapterInfo;
+ bool g_hasCoreFeatures = false;
+ bool g_dualSourceBlendingSupported = false;
++bool g_depthClipControlSupported = false;
+ bool g_bcTexturesSupported = false;
+ bool g_astcTexturesSupported = false;
+ bool g_textureComponentSwizzleSupported = false;
+@@ -876,13 +877,15 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+     g_astcTexturesSupported = false;
+     g_textureComponentSwizzleSupported = false;
+     g_dualSourceBlendingSupported = false;
++    g_depthClipControlSupported = false;
+     wgpu::SupportedFeatures supportedFeatures;
+     g_adapter.GetFeatures(&supportedFeatures);
+     for (size_t i = 0; i < supportedFeatures.featureCount; ++i) {
+       const auto feature = supportedFeatures.features[i];
+       if (feature == wgpu::FeatureName::CoreFeaturesAndLimits || feature == wgpu::FeatureName::TextureCompressionBC ||
+           feature == wgpu::FeatureName::TextureCompressionASTC ||
+-          feature == wgpu::FeatureName::TextureComponentSwizzle || feature == wgpu::FeatureName::DualSourceBlending) {
++          feature == wgpu::FeatureName::TextureComponentSwizzle || feature == wgpu::FeatureName::DualSourceBlending ||
++          feature == wgpu::FeatureName::DepthClipControl) {
+         if (feature == wgpu::FeatureName::CoreFeaturesAndLimits) {
+           g_hasCoreFeatures = true;
+         } else if (feature == wgpu::FeatureName::TextureCompressionBC) {
+@@ -893,6 +896,8 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+           g_textureComponentSwizzleSupported = true;
+         } else if (feature == wgpu::FeatureName::DualSourceBlending) {
+           g_dualSourceBlendingSupported = true;
++        } else if (feature == wgpu::FeatureName::DepthClipControl) {
++          g_depthClipControlSupported = true;
+         }
+         requiredFeatures.push_back(feature);
+       }
+diff --git a/lib/webgpu/gpu.hpp b/lib/webgpu/gpu.hpp
+index 62d4040..382ce4f 100644
+--- a/lib/webgpu/gpu.hpp
++++ b/lib/webgpu/gpu.hpp
+@@ -59,6 +59,7 @@ extern bool g_bcTexturesSupported;
+ extern bool g_astcTexturesSupported;
+ extern bool g_textureComponentSwizzleSupported;
+ extern bool g_dualSourceBlendingSupported;
++extern bool g_depthClipControlSupported;
+ 
+ bool initialize(AuroraBackend backend, bool allowCpu);
+ void shutdown();
+-- 
+2.43.0
+
