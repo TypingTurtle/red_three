@@ -2270,10 +2270,23 @@ void onCommand(const u8* p, u32 len) {
             // height. The game keeps drawing a frame every retrace meanwhile; hardware showed black
             // for those ~0.1 s, Red Three held the last frame and it read as a hitch. (Not the
             // 2-line scratch copies that clear EFB bands, nor 528-line copies of the whole EFB.)
+            // Not half a picture: Rebel Strike's frames are two copies of 226 and 224 lines (the
+            // halves of a 450-line XFB). Shown at their own height, each half filled the screen
+            // for a frame, twice as tall as it should be (the results screen after Mission Failed
+            // flickered larger while the VI switched back from the letterboxed mode). A half is
+            // placed in the XFB the VI showed last, at the height it had, when it lands in it, and
+            // is otherwise left out (the last picture stays on screen). Halves only come with a
+            // full-height XFB, so they are placed at the last full height the VI had.
+            static u32 s_lastFullLines = 450;
+            if (const u32 vl = viXfbLines(); vl >= 400) s_lastFullLines = vl;
             if (disp && !shown && viXfbLines() == 0 && h >= 200 && h <= 480 && stride && stride >= 2 * ((s_bp[0x4A] & 0x3FF) + 1)) {
-                shown = true;
-                line = 0;
-                lines = h;
+                if (h >= 240) {
+                    shown = true;
+                    line = 0;
+                    lines = h;
+                } else {
+                    shown = viLocateCopy(dest, stride, line, lines, s_lastFullLines);
+                }
             }
             // Reaching the bottom completes the frame. So does a second copy to the top (a
             // frame that never reached the bottom was a whole picture after all), which bounds

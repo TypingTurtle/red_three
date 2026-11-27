@@ -1427,8 +1427,9 @@ float viXfbScaleX() {
     return (hsr & 0x1000) && step ? 256.f / float(step) : 1.f;
 }
 
-bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines) {
+bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines, u32 linesIfOff) {
     lines = viXfbLines();
+    if (!lines) lines = linesIfOff;
     if (!strideBytes || !lines) return false;
     for (u32 base : s_viTop) {
         if (!base || dest < base) continue;
