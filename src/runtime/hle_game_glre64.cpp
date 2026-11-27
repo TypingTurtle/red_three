@@ -406,9 +406,10 @@ void hle_HudElementDraw(Ctx& c) {
 // calls SetCheat (0x7F319598: progress block r3 = 0x7F824EA8, cheat r4, on r5). That sets bit
 // r4 & 7 of byte r4 >> 3 in the block's cheat bits (+0x2AE8, 39 of them; GetCheat 0x7F31957C)
 // and, for a cheat the game keeps (0x7F319620: all but 5, 9, 10, 17 and 30), +0 = 1: the
-// progress block is saved to the memory card. Loading a save (0x7F3164F0) sets the kept bits
-// from the card and clears the rest, so infinite lives, black and white and Rudy's car last
-// until the game is reset, as with the codes. Some bits the game also sets itself (the arcade
+// progress block is saved to the memory card. Loading a save (0x7F316454, the loop at
+// 0x7F3164F0) sets the kept bits from the card and clears the rest, so with the codes infinite
+// lives, black and white and Rudy's car last until the game is reset (Red Three's record puts
+// them back: below). Some bits the game also sets itself (the arcade
 // games and special features, earned by medals: 0x7F317140).
 // The menu's rows set and clear the same bits and +0 as SetCheat does, from hleFrame (the
 // guest's retrace) and only while both pages of the block are in the game's page table, so
@@ -434,8 +435,8 @@ const Unlock kUnlocks[] = {
     {"Asteroid Field (co-op)", "The co-op mission Asteroid Field (RWALPIGC, then NOWAYOUT).", 32},
     {"Beggar's Canyon race (T-16 Skyhopper)", "The Beggar's Canyon race in the T-16 Skyhopper (FRLL!CSF, then "
      "FARMBOY?).", 38},
-    {"Black and white", "The whole game in black and white (NOCOLOR?). Like the code, it lasts until the game is "
-     "reset.", 10},
+    {"Black and white", "The whole game in black and white (NOCOLOR?). The game does not save it; Red Three puts it "
+     "back at each start until it is switched off here.", 10},
     {"Co-op Endurance", "The co-op mission Endurance (WPX?FGC!, then EXCERSIZ).", 33},
     {"Credits", "The end credits in Options > Special Features (LOOKMOM!).", 0},
     {"Death Star Escape (co-op)", "The co-op mission Death Star Escape (YFCEDFRH, then DSAGAIN?).", 31},
@@ -443,15 +444,15 @@ const Unlock kUnlocks[] = {
      3},
     {"Documentary", "The documentary (the making of the game) in Options > Special Features (THEDUDES).", 1},
     {"Empire Strikes Back arcade", "The Empire Strikes Back arcade game (!H!F?HXS, then KOOLSTUF).", 12},
-    {"Infinite lives", "Losing a ship costs no life (IIOUAOYE, then WIMPIAM!). Like the code, it lasts until the game "
-     "is reset: the game does not save it.", 17},
+    {"Infinite lives", "Losing a ship costs no life (IIOUAOYE, then WIMPIAM!). The game does not save it; Red Three "
+     "puts it back at each start until it is switched off here.", 17},
     {"Jedi starfighter", "The Jedi starfighter in the hangar (BBGMYWSX, then JEDIWHO?).", 23},
     {"Millennium Falcon", "The Millennium Falcon in the hangar (QZCRPTG!, then HANSRIDE).", 24},
     {"Music hall", "The Music Hall in Options > Special Features (HARKHARK).", 7},
     {"Naboo starfighter", "The Naboo starfighter in the hangar (RTWCVBSH, then BFNAGAIN).", 22},
     {"Return of the Jedi arcade", "The Return of the Jedi arcade game (!?ATH!RD, then GAME?YES).", 13},
-    {"Rudy's car (\"Buick\")", "Rudy's car, a Buick Electra, in the hangar (AXCBPRHK, then WHATTHE?). Like the code, "
-     "it lasts until the game is reset.", 30},
+    {"Rudy's car (\"Buick\")", "Rudy's car, a Buick Electra, in the hangar (AXCBPRHK, then WHATTHE?). The game does "
+     "not save it; Red Three puts it back at each start until it is switched off here.", 30},
     {"Slave I", "Boba Fett's Slave I in the hangar (TGBCWLPN, then ZZBOUNTY).", 25},
     {"Star Wars arcade", "The original Star Wars arcade game (RTJPFC!G, then TIMEWARP).", 11},
     {"TIE Advanced (co-op)", "The TIE Advanced in the co-op hangar (VDX?WK!H, then ANOKSHIP).", 27},
@@ -466,6 +467,23 @@ bool cheatKept(int n) { return n != 5 && n != 9 && n != 10 && n != 17 && n != 30
 std::atomic<u64> s_bitsSeen{0};  // the cheat bits as hleFrame last read them
 std::atomic<bool> s_bitsKnown{false};
 std::atomic<u64> s_setBits{0}, s_clearBits{0};  // asked for by the menu, not applied yet
+// The record in the settings (passcodes / passcodes_set): the launcher's rows show and change it
+// before the game has loaded its save, and it goes into the game's bits when the save loads
+// (0x7F316454, called through a table: hle_ProgressLoad) and at the first frame the block is there
+// (a new card, no save). The game's bits come back into the record once they are its own: after
+// a save has loaded, or when the record already decides every bit. Before that the bits are the
+// block's empty start, and taking them would switch off everything the save holds (a row
+// switched in the game's menu then goes into the record alone).
+// Only the rows' bits: the ones the game earns itself (medals) stay its own.
+u64 rowBits() {
+    u64 m = 0;
+    for (const Unlock& u : kUnlocks) m |= u64(1) << u.cheat;
+    return m;
+}
+const u64 kRowBits = rowBits();
+bool s_recordApplied = false;  // (the game's thread only)
+bool s_saveLoaded = false;
+std::atomic<bool> s_saveLoading{false}, s_applyRecord{false};
 }  // namespace
 
 namespace unlocks {
@@ -477,6 +495,18 @@ int state(int i) {
     if (i < 0 || i >= kCount || !s_bitsKnown.load(std::memory_order_relaxed)) return -1;
     return (s_bitsSeen.load(std::memory_order_relaxed) >> kUnlocks[i].cheat) & 1;
 }
+int recorded(int i) {
+    if (i < 0 || i >= kCount) return -1;
+    const settings::Settings& s = settings::get();
+    return int((s.passcodes & s.passcodesSet) >> kUnlocks[i].cheat) & 1;
+}
+void record(int i, bool on) {
+    if (i < 0 || i >= kCount) return;
+    settings::Settings& s = settings::get();
+    const u64 m = u64(1) << kUnlocks[i].cheat;
+    s.passcodesSet |= m;
+    s.passcodes = on ? s.passcodes | m : s.passcodes & ~m;
+}
 void set(int i, bool on) {
     if (i < 0 || i >= kCount) return;
     const u64 m = u64(1) << kUnlocks[i].cheat;
@@ -484,6 +514,10 @@ void set(int i, bool on) {
     (on ? s_clearBits : s_setBits).fetch_and(~m);
     // shown at once (the next frame confirms it)
     s_bitsSeen.store(on ? s_bitsSeen.load() | m : s_bitsSeen.load() & ~m);
+    // the record takes this row at once: before the save has loaded the rest of the block is
+    // not the save's yet, and taking it all would switch off what the save holds
+    record(i, on);
+    settings::save();
 }
 }  // namespace unlocks
 
@@ -504,9 +538,23 @@ static void unlocksFrame() {
     // (the block is bss in the game's virtual memory: a page not mapped now waits for a later frame
     // rather than taking the game's page fault from the retrace)
     if (!vmMapped(kProgress) || !vmMapped(kCheatBits)) return;
+    if (s_saveLoading.load()) return;  // (a retrace in the middle of the save's load: its bits half set)
     u64 bits = 0;
     for (int b = 0; b < kBytes; b++) bits |= u64(rd8(kCheatBits + u32(b))) << (8 * b);
-    const u64 on = s_setBits.exchange(0), off = s_clearBits.exchange(0);
+    u64 on = s_setBits.exchange(0), off = s_clearBits.exchange(0);
+    settings::Settings& st = settings::get();
+    // (before a save has loaded, the game empties the block at boot after the first frames: the
+    // record goes in again, also for a new card that has no save to load)
+    const bool emptied = !s_saveLoaded && !(bits & kRowBits) && (st.passcodes & st.passcodesSet & kRowBits);
+    if (!s_recordApplied || s_applyRecord.exchange(false) || emptied) {
+        s_recordApplied = true;
+        const u64 want = st.passcodesSet & kRowBits;
+        if (want) logf("unlock", "the recorded passcodes go in: %010llX of %010llX", (unsigned long long)(st.passcodes & want),
+                       (unsigned long long)want);
+        // (the menu's changes since stay on top)
+        on |= st.passcodes & want & ~off;
+        off |= ~st.passcodes & want & ~on;
+    }
     const u64 nb = (bits | on) & ~off;
     if (nb != bits) {
         bool kept = false;
@@ -516,7 +564,7 @@ static void unlocksFrame() {
             if (((bits ^ nb) >> u.cheat) & 1) {
                 if (cheatKept(u.cheat)) kept = true;
                 logf("unlock", "%s %s%s", u.name, (nb >> u.cheat) & 1 ? "on" : "off",
-                     cheatKept(u.cheat) ? " (kept in the game's save)" : " (until the game is reset)");
+                     cheatKept(u.cheat) ? " (kept in the game's save)" : " (not in the game's save: Red Three keeps it)");
             }
         if (kept) wr32(kProgress, 1);  // as SetCheat does: the game saves the block
         bits = nb;
@@ -528,6 +576,26 @@ static void unlocksFrame() {
     }
     s_bitsSeen.store(bits, std::memory_order_relaxed);
     s_bitsKnown.store(true, std::memory_order_relaxed);
+    // the record follows the game's bits once they are the game's own
+    if ((s_saveLoaded || (st.passcodesSet & kRowBits) == kRowBits) &&
+        ((st.passcodes ^ bits) & kRowBits || (st.passcodesSet & kRowBits) != kRowBits)) {
+        st.passcodes = bits & kRowBits;
+        st.passcodesSet = kRowBits;
+        logf("unlock", "the record follows the game: %010llX", (unsigned long long)st.passcodes);
+        settings::save();
+    }
+}
+
+// The progress block's load from the save (0x7F316454, from 0x7F3ECD34 at boot with r4 the
+// block): it sets the kept cheat bits from the card and clears the rest, so the record goes in
+// again after it.
+static void hle_ProgressLoad(Ctx& c) {
+    s_saveLoading = true;
+    f_7F316454(c);
+    s_saveLoaded = true;
+    s_applyRecord = true;
+    s_saveLoading = false;
+    logf("unlock", "the game loaded its save");
 }
 
 // The Jedi starfighter and co-op Raid on Bespin. BuildHangar (0x7F334490, at a mission's load)
@@ -633,6 +701,7 @@ static void hle_StreamReadDone(Ctx& c) {
 
 void hleInit() {
     replaceFn(0x7F3E80A0u, hle_StreamReadDone);
+    replaceFn(0x7F316454u, hle_ProgressLoad);
 }
 
 void hleSaveState(state::Writer& w) { w.section("HLE "); }

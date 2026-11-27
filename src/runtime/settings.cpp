@@ -88,6 +88,8 @@ void set(const std::string& key, const std::string& value) {
     else if (key == "infinite_ammo") s.infiniteAmmo = parseBool(value);
     else if (key == "perfect_stats") s.perfectStats = parseBool(value);
     else if (key == "all_craft") s.allCraft = parseBool(value);
+    else if (key == "passcodes") s.passcodes = strtoull(value.c_str(), nullptr, 16);
+    else if (key == "passcodes_set") s.passcodesSet = strtoull(value.c_str(), nullptr, 16);
     else if (key == "achievements") s.achievements = parseBool(value);
     else if (key == "ra_user") s.raUser = value;
     else if (key == "ra_token") s.raToken = value;
@@ -211,13 +213,13 @@ std::string summary() {
              "disc_path=%s launcher=%d check_updates=%d fullscreen=%d resolution=%s msaa=%d anisotropy=%d aspect=%s fps=%d ubershaders=%d precompile_shaders=%d hud_edges=%d tile_menus=%d game_dither=%d "
              "show_fps=%d volume=%d background_audio=%d speakers=%s skip_logos=%d skip_cutscenes=%d fast_disc=%d invincible=%d "
              "infinite_lives=%d infinite_ammo=%d perfect_stats=%d all_craft=%d custom_textures=%d prefetch_textures=%d "
-             "textures_folder=%s button_prompts=%s stick_deadzone=%d stick_sensitivity=%d stick_curve=%s cstick_deadzone=%d cstick_sensitivity=%d bumper_clicks=%d gyro=%s gyro_button=%s gyro_speed=%d/%d gyro_invert_y=%d state_slot=%d achievements=%d ra_user=%s ra_notifications=%d ra_encore=%d",
+             "textures_folder=%s button_prompts=%s stick_deadzone=%d stick_sensitivity=%d stick_curve=%s cstick_deadzone=%d cstick_sensitivity=%d bumper_clicks=%d gyro=%s gyro_button=%s gyro_speed=%d/%d gyro_invert_y=%d state_slot=%d achievements=%d ra_user=%s ra_notifications=%d ra_encore=%d passcodes=%llX/%llX",
              s.discPath.empty() ? "-" : s.discPath.c_str(), s.launcher, s.checkUpdates, s.fullscreen, resolutionName(s.resolution), s.msaa, s.anisotropy, aspectName(s.aspect), s.fps, s.ubershaders, s.precompileShaders, s.hudEdges,
              s.tileMenus, s.gameDither, s.showFps, s.volume, s.backgroundAudio, speakersName(s.speakers), s.skipLogos, s.skipCutscenes,
              s.fastDisc, s.invincible, s.infiniteLives, s.infiniteAmmo, s.perfectStats, s.allCraft, s.customTextures,
              s.prefetchTextures, s.texturesFolder.empty() ? "-" : s.texturesFolder.c_str(), buttonPromptsName(s.buttonPrompts), s.stickDeadzone, s.stickSensitivity, stickCurveName(s.stickCurve), s.cStickDeadzone, s.cStickSensitivity, s.bumperClicks, gyroModeName(s.gyroMode),
              s.gyroButton.c_str(), s.gyroSpeedX, s.gyroSpeedY, s.gyroInvertY, s.stateSlot, s.achievements, s.raUser.empty() ? "-" : s.raUser.c_str(),
-             s.raNotifications, s.raEncore);
+             s.raNotifications, s.raEncore, (unsigned long long)s.passcodes, (unsigned long long)s.passcodesSet);
     return b;
 }
 
@@ -272,6 +274,9 @@ void save() {
     fprintf(f, "perfect_stats=%d\n", s.perfectStats);
     fprintf(f, "# every craft a mission allows in its hangar (the craft passcodes and medal rewards)\n");
     fprintf(f, "all_craft=%d\n", s.allCraft);
+    fprintf(f, "# the game's passcode cheats (bit n: cheat n, hexadecimal), put into its save when it loads; set: the bits decided here\n");
+    fprintf(f, "passcodes=%llX\n", (unsigned long long)s.passcodes);
+    fprintf(f, "passcodes_set=%llX\n", (unsigned long long)s.passcodesSet);
     fprintf(f, "# texture packs in the textures folder next to this file (Dolphin's format)\n");
     fprintf(f, "custom_textures=%d\n", s.customTextures);
     fprintf(f, "# texture packs loaded into memory before the game starts (up to half the RAM)\n");

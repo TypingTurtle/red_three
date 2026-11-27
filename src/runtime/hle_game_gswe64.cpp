@@ -981,6 +981,8 @@ void set(int i, bool on) {
     // shown at once (the game's frame update confirms it)
     s_flagsSeen[u.word].store(on ? s_flagsSeen[u.word].load() | u.mask : s_flagsSeen[u.word].load() & ~u.mask);
 }
+int recorded(int) { return -1; }  // (Rogue Leader's unlocks are switched in the game only)
+void record(int, bool) {}
 }  // namespace unlocks
 
 // From GameFrameDelta (every mode loop's frame update): the menu's changes go in, the words come out.

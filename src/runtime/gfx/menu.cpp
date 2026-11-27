@@ -1301,6 +1301,19 @@ void pageCheats(settings::Settings& s) {
                       "fighter, Naboo starfighter, Imperial shuttle, ...) and the medal rewards. Your save is not changed."))
             s_changed = true;
     }
+    if (s_launcher && unlocks::recorded(0) >= 0) {
+        // before the game has started: the record in the settings, put into the game's save
+        // when it loads (as if the codes had been entered in Options > Passcodes)
+        for (int i = 0; i < unlocks::count(); i++) {
+            if (const char* h = unlocks::section(i)) heading(h);
+            bool v = unlocks::recorded(i) == 1;
+            if (toggleRow(unlocks::name(i), v, unlocks::help(i))) {
+                unlocks::record(i, v);
+                s_changed = true;
+            }
+        }
+        return;
+    }
     if (s_launcher) {  // (the game loads its save at boot, over anything set now)
         heading("PASSCODES");
         infoRow("Passcode unlocks", "IN THE GAME",
@@ -2872,6 +2885,13 @@ bool launcherFrame() {
     modsPoll();
     updatePoll();
     const float t = float(double(SDL_GetTicks()) / 1000.0);
+    // R2_MENU_SECTION=<n> (screenshots): the launcher turns to that page 1 s after it opened
+    // (its opening puts DISPLAY up first)
+    static const u64 sectionTb = tbNow();
+    if (static const char* sec = getenv("R2_MENU_SECTION"); sec && double(tbNow() - sectionTb) / double(kTbClock) >= 1.0) {
+        switchSection(std::clamp(atoi(sec), 0, int(SectionCount) - 1));
+        sec = nullptr;
+    }
     drawMenu(settings::get(), t);
     if (s_open) bindSelfTest();
     padSelfTest();

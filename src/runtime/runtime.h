@@ -184,6 +184,10 @@ const char* name(int item);
 const char* help(int item);
 int state(int item);          // 1 on, 0 off, -1 not known yet (the game has not run a frame)
 void set(int item, bool on);  // applied at the game's next frame
+// the record in the settings (the launcher, before the game has loaded its save): 1 on, 0 off,
+// -1 none kept for this game; record() also changes the settings (saved by the caller)
+int recorded(int item);
+void record(int item, bool on);
 }  // namespace unlocks
 
 namespace gfx {

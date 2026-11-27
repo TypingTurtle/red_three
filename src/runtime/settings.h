@@ -142,6 +142,10 @@ struct Settings {
     std::string hotkeyPad[6] = {"back + rightshoulder", "back + leftshoulder", "back + dpright", "back + dpleft", "back + dpup",
                                 "back + rightstick"};
     std::string hotkeyKeys[6] = {"F5", "F8", "F7", "F6", "F9", ""};
+    // The game's passcode cheats as Red Three last knew them (bit n: cheat n), so the launcher can
+    // show and switch them before the game has loaded its save: passcodesSet marks the bits this
+    // record decides, passcodes their state. Applied when the game loads its save (unlocks::).
+    unsigned long long passcodes = 0, passcodesSet = 0;
 };
 // hotkey actions (the index into hotkeyPad / hotkeyKeys)
 // (HkToggleTextures: texture packs hidden / shown at once, mods.cpp toggleTexturesShown)
