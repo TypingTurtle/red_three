@@ -1,0 +1,18 @@
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 6be3fbc..6196175 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -624,7 +624,12 @@ ProjScale ortho_scale(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize,
+   if (sProjected2D.on) {
+     const float ox = proj.m0[0] * sProjected2D.x + proj.m0[1] * sProjected2D.y + proj.m0[3];
+     const float oy = proj.m1[0] * sProjected2D.x + proj.m1[1] * sProjected2D.y + proj.m1[3];
+-    return {1.f / k, 1.f / v, 1.f, ox * (sScenePersp.x - 1.f / k), oy * (sScenePersp.y - 1.f / v)};
++    // The projection's own shift (m0[3]: the game's viewport inside its frame, Rebel Strike's
++    // 2-pixel box offset, -1/128) is the scene's too, and the scene's gets its off-center scale
++    // (xOffset, 1 / k for the game's widened camera): the point goes where the scene put it,
++    // not that shift's (1 - 1 / k) further over (about 5 pixels to the left at 4K, 1.9:1)
++    const float tx = sScenePersp.x * (ox - proj.m0[3] + proj.m0[3] * sScenePersp.xOffset);
++    return {1.f / k, 1.f / v, 1.f, tx - ox / k, oy * (sScenePersp.y - 1.f / v)};
+   }
+   const float center = (minX + maxX) * 0.5f;
+   if (is_screen_sprite(prim, vtxCount)) {
