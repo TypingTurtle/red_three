@@ -26,22 +26,21 @@ sound, saves to a memory card, and runs missions at 60 fps, including two-player
 - **Widescreen** works (16:9 tested most), with the game drawing and culling the whole wide
   view. HUD pieces move to the screen's edges, and targeting reticles stay on their targets.
 - **Hold B** for a second to skip a cutscene or movie, also ones the game itself won't let you
-  skip yet. (The opening on a new memory card isn't covered yet.)
+  skip yet, including the opening.
+- **Two-player split screen** (co-op and versus) in widescreen.
+- **Cheats tab**: every Rebel Strike passcode as an on/off switch, kept in the game's save as if
+  entered in Options > Passcodes.
 - **High resolution** up to 4K, with anti-aliasing and anisotropic filtering.
 
 Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
-- Some shadows on foot are darker than on a GameCube (a darkened box around characters).
-- Culling gaps at the screen's edges in a few places, mostly on screens wider than 16:9: the
-  mission select room (black corners, pilots popping in), the opening behind Vader, a wall in
-  Extraction from Ralltiir's opening.
-- The AT-ST's aiming reticle doesn't line up with its line of fire in widescreen.
-- The cockpit targeting computer's view is slightly off (seen on a screen wider than 16:9).
+- In the mission select room, pilots and doors can pop in at the screen's edges as the room turns.
+- A few spots may still show gaps or flicker at the screen's edges on wide screens (the opening
+  behind Vader, a wall in Extraction from Ralltiir's opening, Dagobah's left edge); some of these
+  may be how the original game draws them.
+- The AT-ST's shots don't always land in the centre of its aiming reticle.
 - Frame rates above 60 are turned off for now.
 - In Speeder Bike Pursuit the forest's birds are louder than on a GameCube or in Dolphin.
-- With anti-aliasing on, F10 bug captures save no picture.
-- The cheats in the launcher's Cheats tab were made for Rogue Leader and are unreliable here.
-  The game's own passcodes work.
 
 ## What you need
 
