@@ -1613,7 +1613,7 @@ struct TileTex {
 };
 std::unordered_map<u64, TileTex> s_tileTex;  // texture (address | format/size << 32)
 std::vector<u64> s_tileRun;                   // current run of ascending candidate textures
-u32 s_tileRunLast = 0;
+u32 s_tileRunLast = 0, s_tileRunLastEnd = 0;  // the last tile texture: its address and where it ends
 bool s_tileRunOk = false;    // the current run reached kTileRun: its later tiles join at once
 bool s_seamPending = false;  // tiles were copied since the last seam blend
 
@@ -1650,9 +1650,20 @@ void tileDraw(const u8* p, u32 len) {
     u64 key;
     if (!tileCandidate(key)) return;
     const u32 addr = u32(key);
-    // run detection: ascending addresses, a few KiB apart (the same texture again continues it)
+    // run detection: each texture right after the one before in memory (the same texture again
+    // continues it). Rebel Strike's mosaics are packed (gaps of 0-32 bytes in every menu dumped).
+    // Its Options screen draws its B-wing (two 336x64 wing pieces and a 128x128 cockpit, a few KiB
+    // apart just below the panels) before the panels in some frames: with "a few KiB apart" they
+    // started the panels' run and were repeated at the sides as background (a second cockpit at
+    // the right edge, the wing running on past it, both zooming with the screen's exit animation).
+    const u32 img = u32(key >> 32), w = (img & 0x3FF) + 1, h = ((img >> 10) & 0x3FF) + 1;
+    const u32 end = addr + ((w + 7) / 8) * ((h + 7) / 8) * 32;  // CMPR: 8x8 blocks of 32 bytes
     if (s_tileRun.empty() || addr != s_tileRunLast) {
+#if defined(R2_GAME_GLRE64)
+        const bool continues = !s_tileRun.empty() && addr >= s_tileRunLastEnd && addr - s_tileRunLastEnd <= 0x40;
+#else  // (Rogue Leader's mosaics: not checked for gaps)
         const bool continues = !s_tileRun.empty() && addr > s_tileRunLast && addr - s_tileRunLast <= 0x10000;
+#endif
         if (!continues) {
             s_tileRun.clear();
             s_tileRunOk = false;
@@ -1671,6 +1682,7 @@ void tileDraw(const u8* p, u32 len) {
         }
     }
     s_tileRunLast = addr;
+    s_tileRunLastEnd = end;
     auto it = s_tileTex.find(key);
     if (it == s_tileTex.end()) return;
     it->second.lastFrame = s_frames;
@@ -2028,7 +2040,7 @@ void cardFill(const u8* p, u32 len) {
 
 void tileFrameEnd() {
     s_tileRun.clear();
-    s_tileRunLast = 0;
+    s_tileRunLast = s_tileRunLastEnd = 0;
     s_tileRunOk = false;
     s_seamPending = false;
     s_wingSeen = false;
