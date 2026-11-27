@@ -12,7 +12,16 @@ game=${R2_GAME:-$HOME/game}; exe=${R2_EXE:-$HOME/bl/red_three}
 cd "$game" || exit 1
 mkdir -p runs; rm -rf "runs/$name.user"; cp -r "${R2_USER:-user}" "runs/$name.user"
 lp=(); [ -n "$R2_LP_THREADS" ] && lp=(LP_NUM_THREADS=$R2_LP_THREADS)
+# Shaders are not precompiled: with the software GPU, compiling the whole shared shader cache
+# (2685 shaders by November 27) grew the process past 6 GB during boot and the machine's memory
+# limit killed it without a word in the log. They compile as the game meets them instead.
+args=(); set_seen=0
+for a in "$@"; do
+  case "$a" in R2_SET=*) a="$a;precompile_shaders=0"; set_seen=1 ;; esac
+  args+=("$a")
+done
+[ $set_seen = 0 ] && args=(R2_SET=precompile_shaders=0 "${args[@]}")
 env -i PATH=/usr/bin:/bin HOME="$HOME" RECOMPLAUNCHER_DATA="$game/runs/$name.user" R2_HEADLESS=1 R2_CPU_GPU=1 \
-  R2_NO_AUDIO=1 R2_LOG_STDERR=1 SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy "${lp[@]}" "$@" \
+  R2_NO_AUDIO=1 R2_LOG_STDERR=1 SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy "${lp[@]}" "${args[@]}" \
   timeout -s INT "$secs" "$exe" --disc "$game/rs.iso" --no-launcher > "runs/$name.log" 2>&1
 echo "exit $?"
