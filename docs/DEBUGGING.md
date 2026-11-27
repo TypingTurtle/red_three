@@ -70,3 +70,11 @@ V | VSID | H | API; the page index is API << 10 | (PTEG index ^ VSID), and word 
 `gen/code_*.cpp` holds every function as `void f_XXXXXXXX(Ctx& c)`, each instruction after a
 `// ADDR: HEX` comment; hooked functions keep their body as `f_XXXXXXXX_orig`. To find the
 function holding an address, grep its comment and take the last `^void f_` above it.
+- Loops that sleep (hooks.txt `nopoll`, from Red Two's freeze after Strike at the Core): Red Two's
+  game waits for its frames in flight with interrupts on, `OSSleepThread; if (frames > 0) goto`,
+  and an interrupt taken at the back-edge woke nobody. Rebel Strike has no such loop (checked
+  November 26): OSSleepThread (0x800269E8) is called only by the SDK - OSSendMessage,
+  OSReceiveMessage, OSJamMessage, OSLockMutex, 0x80025860, 0x8002A20C, 0x8002A2DC, 0x8002C5E4,
+  0x800374F0 - each with interrupts off around its loop, so no loop needs listing.
+- Indirectly called functions (callbacks) can be hooked without regenerating: `replaceFn` in
+  `hleInit` (hle_game_glre64.cpp) swaps the table entry (the loader's read callback 0x7F3E80A0).
