@@ -170,6 +170,24 @@ constexpr u32 kSceneCameraRet = 0x7F5BC940u;   // 0x7F5BC93C: its aspect goes st
 static void endSkippedCutscene(Ctx& c);  // (below)
 static void noteScene(Ctx& c);
 
+// The lines the frame being drawn is shown at. While the game switches video modes (at each cut
+// to and from a 304-line cinematic) the VI scans out nothing for about 0.1 s, and the frames drawn
+// meanwhile are shown at their own height (gx_bridge.cpp). Taken for 4:3 frames, a cinematic's
+// first frames had their camera widened as gameplay's is (aspect 2.105 to 2.994 at 1.9:1): the
+// Emperor's hologram and co-op cutscenes opened zoomed out for a few frames, then jumped. The
+// camera's own aspect tells which picture those frames are: 4:3 stretched by 480 / lines in a
+// letterboxed one. (Only up to a 253-line picture: a split screen's half, 512x224 at 8:3, is not
+// a letterboxed frame.)
+static u32 pictureLines(double aspect) {
+    if (const u32 lines = viXfbLines()) return lines;
+    const double stretch = aspect / (4.0 / 3.0);
+    if (!(stretch > 1.05 && stretch < 1.9)) return 0;
+    const u32 lines = u32(std::lround(480.0 / stretch));
+    static int logged = 0;
+    if (logged < 6 && ++logged) logf("wide", "VI off (mode switch): camera of aspect %.4f taken as a %u-line picture", aspect, lines);
+    return lines;
+}
+
 void hle_ViewportAspect(Ctx& c) {
     const u32 lr = c.lr;
     const u32 camera = c.r[31];  // (the camera update keeps its camera there; preserved by the call)
@@ -188,7 +206,7 @@ void hle_ViewportAspect(Ctx& c) {
     const bool gameCulling = wideCulling <= 0 || (lr == kSceneCameraRet && wideCulling < 2);
     const double display = s_displayAspect.load(std::memory_order_relaxed);
     const double aspect = c.f[1];
-    const u32 lines = viXfbLines();
+    const u32 lines = pictureLines(aspect);
     if (gameCulling || display < 4.0 / 3.0 + 0.01 || !(aspect > 0.5 && aspect < 8.0)) return;
     // The picture's shape as the game draws it: 4:3, or in a letterboxed frame (the 304-line
     // cinematics, the turn-around at a map's edge) 4:3 stretched by 480 / lines, which Aurora
@@ -224,14 +242,14 @@ void hle_ViewportAspect(Ctx& c) {
 void hle_CullingVolume(Ctx& c) {
     const u32 camera = c.r[3];
     double open = 1.0;
-    const u32 lines = viXfbLines();
+    float aspect;
+    const u32 bits = rd32(camera + 0x90);
+    memcpy(&aspect, &bits, 4);
+    const u32 lines = pictureLines(aspect);
     const double display = s_displayAspect.load(std::memory_order_relaxed);
     static const bool noFill = getenv("R2_NO_LETTERBOX_FILL") && atoi(getenv("R2_NO_LETTERBOX_FILL"));
     if (settings::get().wideCulling && !noFill && lines >= 200 && lines < 408 && display > 4.0 / 3.0 + 0.01) {
         const double picture = 4.0 / 3.0 * 480.0 / double(lines);
-        float aspect;
-        const u32 bits = rd32(camera + 0x90);
-        memcpy(&aspect, &bits, 4);
         // (the scene's camera: its aspect is the picture's; not the small render-to-texture ones)
         if (display < picture && aspect > picture * 0.9 && aspect < picture * 1.1) open = picture / display * 1.02;
         else if (static int m = 0; display < picture && m++ < 3)
