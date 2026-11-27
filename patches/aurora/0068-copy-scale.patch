@@ -1,0 +1,76 @@
+From a7c47498758700cd36cbad80c23a14f8f7bd20ea Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 14:43:00 -0600
+Subject: [PATCH] The frame copies' render scale for the game
+ (AuroraGetCopyScale)
+
+---
+ include/dolphin/gx/GXAurora.h    |  7 +++++++
+ lib/dolphin/gx/GXFrameBuffer.cpp | 16 ++++++++++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 47ece84..db26922 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -299,6 +299,13 @@ void AuroraSetWidenedAspects(const float* aspects, u32 count);
+  */
+ void AuroraGetRenderSize(u32* width, u32* height);
+ 
++/**
++ * Red Three: render-target texels per logical texel of the copies scaled to the render resolution
++ * (frame copies; not the passes' copies), as of the last one made (0 before the first). Safe to
++ * call from any thread; a new resolution shows in it from the next copy on.
++ */
++void AuroraGetCopyScale(float* scaleX, float* scaleY);
++
+ /**
+  * Flush pending GX state and wait for FIFO processing without signaling a draw-done callback.
+  */
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index a707e99..a700b1a 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -10,11 +10,15 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cmath>
+ #include <cstdlib>
+ #include <string>
+ 
+ namespace {
++// Red Three: the last frame copy's scale (AuroraGetCopyScale), written here on the render side
++std::atomic<float> g_copyScaleX{0.f}, g_copyScaleY{0.f};
++
+ aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight, bool uniform = false) {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
+     return {logicalWidth, logicalHeight};
+@@ -30,6 +34,9 @@ aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight, bool
+   float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+   if (uniform) {
+     scaleX = scaleY = std::min(scaleX, scaleY);
++  } else {
++    g_copyScaleX.store(scaleX, std::memory_order_relaxed);
++    g_copyScaleY.store(scaleY, std::memory_order_relaxed);
+   }
+   const auto scaledWidth = std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(logicalWidth) * scaleX)), 1);
+   const auto scaledHeight = std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(logicalHeight) * scaleY)), 1);
+@@ -468,4 +475,13 @@ u16 GXGetNumXfbLines(u16 efbHeight, f32 yScale) {
+ }
+ // TODO GXClearBoundingBox
+ // TODO GXReadBoundingBox
++
++void AuroraGetCopyScale(float* scaleX, float* scaleY) {
++  if (scaleX != nullptr) {
++    *scaleX = g_copyScaleX.load(std::memory_order_relaxed);
++  }
++  if (scaleY != nullptr) {
++    *scaleY = g_copyScaleY.load(std::memory_order_relaxed);
++  }
++}
+ }
+-- 
+2.43.0
+
