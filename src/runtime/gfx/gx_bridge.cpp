@@ -1446,6 +1446,90 @@ bool paletteFrameCopyDraw() {
     }
     return false;
 }
+
+// The same quad colours the targets: it reads that copy through palette BF0 at texture
+// coordinates +0.002 and -0.002 (texture matrices 0078 / 0084, the highlight) and through BE0
+// unshifted (the fill over it), so the highlight shows where a shifted target is not covered by
+// the fill. On the console 0.002 is one texel of the 512-wide copy: a thin rim. At the render
+// resolution the copy keeps the frame's detail and 0.002 is still the same share of the screen
+// (8 pixels at 4K): a sharp yellow copy of each target beside it (Sam, gx_frame_11566,
+// gx_frame_56436 draw #1901). For this draw the shift is made a pixel or two of the copy as
+// rendered (AuroraGetCopyScale): the rim hugs each target at full resolution. Palettes and fill
+// are the game's. R2_TC_GAME_HIGHLIGHT=1: the game's shift (the old look).
+struct TcMtxRestore {
+    u32 addr;
+    u32 w[8];
+};
+std::vector<TcMtxRestore> s_tcMtxRestore;
+
+void xfLoad(u32 addr, const u32* w, u32 n) {
+    fifo::write_u8(0x10);
+    fifo::write_u32(((n - 1) << 16) | addr);
+    for (u32 i = 0; i < n; i++) fifo::write_u32(w[i]);
+}
+
+bool targetingOutlineBegin() {
+    static const bool gameHighlight = envFlag("R2_TC_GAME_HIGHLIGHT");
+    if (gameHighlight || !s_projKnown || s_xfProj[6] == 0 || (s_bp[0x00] & 0xF) == 0) return false;
+    const u32 stages = ((s_bp[0x00] >> 10) & 0xF) + 1;
+    // the frame copy read as C8 through two palettes
+    u32 addr = 0, tlut = 0, img = 0;
+    bool two = false;
+    for (u32 s = 0; s < stages && !two; s++) {
+        const u32 order = s_bp[0x28 + s / 2] >> (12 * (s & 1));
+        if (!((order >> 6) & 1)) continue;
+        const u32 base = texRegBase(order & 7);
+        if (((s_bp[base + 0x08] >> 20) & 0xF) != 9) continue;  // C8
+        const u32 a = (s_bp[base + 0x14] & 0x1FFFFF) << 5, t = s_bp[base + 0x18] & 0x3FF;
+        if (addr == 0) {
+            const auto it = s_copyDests.find(a);
+            if (it == s_copyDests.end() || it->second.w < 400) continue;
+            addr = a, tlut = t, img = s_bp[base + 0x08];
+        } else if (a == addr && t != tlut) {
+            two = true;
+        }
+    }
+    if (!two) return false;
+    float sx = 0.f, sy = 0.f;
+    AuroraGetCopyScale(&sx, &sy);
+    if (sx <= 0.f || sy <= 0.f) return false;
+    const float texW = float((img & 0x3FF) + 1) * sx, texH = float(((img >> 10) & 0x3FF) + 1) * sy;
+    const float px = float(std::max(1L, std::lround(sy / 2.f)));  // 2 pixels at 1440p and 4K
+    // the matrices of the stages reading it, where they only shift it by under two texels
+    for (u32 s = 0; s < stages; s++) {
+        const u32 order = s_bp[0x28 + s / 2] >> (12 * (s & 1));
+        if (!((order >> 6) & 1)) continue;
+        const u32 base = texRegBase(order & 7);
+        if (((s_bp[base + 0x14] & 0x1FFFFF) << 5) != addr) continue;
+        const u32 coord = (order >> 3) & 7;
+        const u32 idx = coord < 4 ? (s_xfMem[0x1018] >> (6 + 6 * coord)) & 0x3F : (s_xfMem[0x1019] >> (6 * (coord - 4))) & 0x3F;
+        const u32 m = idx * 4;
+        if (m + 8 > 0x100) continue;
+        if (std::any_of(s_tcMtxRestore.begin(), s_tcMtxRestore.end(), [&](const TcMtxRestore& r) { return r.addr == m; }))
+            continue;
+        const float tx = s_xfMtx[m + 3], ty = s_xfMtx[m + 7];
+        if ((tx == 0.f && ty == 0.f) || std::abs(tx) > 0.004f || std::abs(ty) > 0.004f) continue;
+        TcMtxRestore r{m, {}};
+        memcpy(r.w, &s_xfMem[m], sizeof r.w);
+        s_tcMtxRestore.push_back(r);
+        u32 w[8];
+        memcpy(w, r.w, sizeof w);
+        const float nx = tx == 0.f ? 0.f : std::copysign(px / texW, tx), ny = ty == 0.f ? 0.f : std::copysign(px / texH, ty);
+        memcpy(&w[3], &nx, 4);
+        memcpy(&w[7], &ny, 4);
+        xfLoad(m, w, 8);
+    }
+    static int logs = 0;
+    if (!s_tcMtxRestore.empty() && logs < 3 && ++logs)
+        logf("gfx", "targeting computer highlight: shifted %g px of its %gx%g copy, not the game's %g%s", px, texW, texH,
+             double(s_xfMtx[s_tcMtxRestore[0].addr + 3]), logs == 3 ? " (last report)" : "");
+    return !s_tcMtxRestore.empty();
+}
+
+void targetingOutlineEnd() {
+    for (const TcMtxRestore& r : s_tcMtxRestore) xfLoad(r.addr, r.w, 8);
+    s_tcMtxRestore.clear();
+}
 #endif
 
 void screenSpace2D() {
@@ -2151,9 +2235,15 @@ void onCommand(const u8* p, u32 len) {
             fifo::write_u32(0x650003FFu);
         }
         const bool water = waterExperimentBegin();
+#if defined(R2_GAME_GLRE64)
+        const bool tcOutline = targetingOutlineBegin();
+#endif
         fifo::write_data(p, len);
         fifo::finish_draw();
         if (water) waterExperimentEnd();
+#if defined(R2_GAME_GLRE64)
+        if (tcOutline) targetingOutlineEnd();
+#endif
         tileDraw(p, len);
         xwingDraw(p, len);
         cardFill(p, len);
