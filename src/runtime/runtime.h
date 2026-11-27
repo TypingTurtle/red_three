@@ -56,6 +56,7 @@ bool vmMapped(u32 a);
 
 // --- guest functions ------------------------------------------------------------------
 GuestFn lookupFn(u32 addr);
+void replaceFn(u32 addr, GuestFn fn);  // an indirectly called function's table entry (hleInit)
 GuestFn lookupOrig(u32 addr);  // translated body of a hooked function
 void tableInit();
 void interpret(Ctx& c, u32 addr);  // interp.cpp: code with no recompiled function
@@ -153,6 +154,7 @@ bool cinematicSkip();                         // hle_game.cpp: a cinematic is be
 float cinematicHoldProgress();                // hle_game.cpp: 0-1 while B is held to skip one (0: not held)
 extern u16 g_injectButtons;                   // input.cpp: pressed on port 1 for the game (the cinematic skip)
 void hleFrame();                              // hle_game.cpp: once per guest frame (viFrameHook)
+void hleInit();                               // hle_game.cpp: once, after the function table is built
 void setGameAspect(double aspect);  // hle_game.cpp: the game's camera aspect (widescreen)
 // hw.cpp: a display copy to dest lands at this line of the VI's (front or back) frame buffer
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines);

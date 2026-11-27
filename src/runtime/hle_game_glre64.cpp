@@ -561,6 +561,52 @@ static void hangarFrame() {
     logf("craft", "co-op hangar: the Jedi starfighter is flyable here now (in place of the A-wing that shares its bay)");
 }
 
+// The loader's compressed streams (0x7F3E7E6C reads one: zlib inflate over 32 KiB chunks read
+// from the disc through the game's I/O thread). The chunk read that starts a stream (0x7F3E7D18,
+// called from 0x7F3E832C, and from 0x7F3E7BC0 when a stream leaves its prefetched blocks) is
+// issued without the stream's lock and counted only after the request is queued: read so far
+// +0x28, issued +0x34, outstanding +0x38. If the read completes before that, the I/O thread's
+// callback (0x7F3E80A0 -> 0x7F3E80E4) comes in between and preempts the loader: it then sees
+// nothing outstanding and nothing read, queues the read again into the same chunk, and the
+// stream is handed twice its length. On a GameCube the drive takes milliseconds, far longer than
+// the loader's next few instructions; here a fast-loading read completes in about 0.1 ms of host
+// time, and anything the host does in between (an interrupt, a frame) can be longer. Sam's
+// freeze of November 26 (14:58 log, item 40): a 0x3444-byte stream read twice (+0x28 0x6888,
+// +0x34 2), inflate found no zlib header (the second read was landing on the chunk) and the
+// loader, which never checks inflate's result, looped at priority 13 for good, above the game
+// thread. Such a completion (nothing outstanding yet) now leaves the next read alone: the stop
+// flag (+0x40) is held for the callback, and the loader queues the next chunk itself when it
+// releases this one (0x7F3E7C40), as it does for every later chunk.
+static u32 s_streamRaces = 0;
+static void hle_StreamReadDone(Ctx& c) {
+    const u32 status = c.r[3], id = c.r[4], lr = c.lr, sp = c.r[1];
+    u32 stream = 0;
+    if (status == 0) {  // the stream, as the callback looks it up (0x7F2064BC: the I/O request's record)
+        c.r[1] = sp - 0x40;
+        wr32(c.r[1], sp);
+        c.r[3] = id;
+        c.r[4] = c.r[1] + 8;
+        c.lr = 0x7F3E80C0u;
+        f_7F2064BC(c);
+        if (c.r[3]) stream = rd32(c.r[1] + 8);
+        c.r[1] = sp;
+    }
+    const bool early = stream && s32(rd32(stream + 0x38)) <= 0 && rd32(stream + 0x40) == 0;
+    if (early) {
+        wr32(stream + 0x40, 1);
+        if (s_streamRaces++ < 20) logf("game", "stream %08X: a read finished before the loader counted it (next read left to the loader)", stream);
+    }
+    c.r[3] = status;
+    c.r[4] = id;
+    c.lr = lr;
+    f_7F3E80A0(c);
+    if (early) wr32(stream + 0x40, 0);
+}
+
+void hleInit() {
+    replaceFn(0x7F3E80A0u, hle_StreamReadDone);
+}
+
 void hleSaveState(state::Writer& w) { w.section("HLE "); }
 void hleLoadState(state::Reader& r) { r.section("HLE "); }
 void hleAfterLoad() {}

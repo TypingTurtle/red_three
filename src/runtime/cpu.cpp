@@ -54,6 +54,17 @@ GuestFn lookupFn(u32 addr) {
     return nullptr;
 }
 
+// A game hook for a function that is only ever called indirectly (a callback): it takes the
+// function's place in the table, so no code is regenerated (hle_game_*.cpp, hleInit)
+void replaceFn(u32 addr, GuestFn fn) {
+    for (auto& r : s_regions)
+        if (addr >= r.base && addr < r.end && !(addr & 3) && r.fns[(addr - r.base) / 4]) {
+            r.fns[(addr - r.base) / 4] = fn;
+            return;
+        }
+    fatal("replaceFn: no function at %08X", addr);
+}
+
 GuestFn lookupOrig(u32 addr) {
     for (auto& [a, f] : s_orig)
         if (a == addr) return f;

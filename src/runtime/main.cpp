@@ -1104,6 +1104,7 @@ int main(int argc, char** argv) {
     s_t0Tb = tbNow();
     if (!memInit()) fatal("could not reserve the guest address space");
     tableInit();
+    hleInit();
     // The disc: --disc, else the one chosen in the launcher before (setting disc_path), else the
     // usual places (findDisc: next to the program, the user folder, ...). None, or one that is not
     // Rogue Leader (USA, revision 0): the launcher (gfx::init) asks for it before anything boots.

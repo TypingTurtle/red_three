@@ -1218,6 +1218,7 @@ static void craftDiffProbe() {
 // --- save states ----------------------------------------------------------------------------
 #include "savestate.h"
 namespace rt {
+void hleInit() {}
 void hleSaveState(state::Writer& w) {
     w.section("HLE ");
     w.vec(s_weapons);
