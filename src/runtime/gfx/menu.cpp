@@ -1308,8 +1308,10 @@ void pageCheats(settings::Settings& s) {
                 "in-game menu (F1 or the controller's Back).", kDim);
         return;
     }
-    // the game's own unlocks: kept in its save like codes entered in Options > Passcodes
-    if (!unlocks::section(0)) heading("PASSCODES");
+    // the game's own unlocks: kept in its save like codes entered in Options > Passcodes. Rebel
+    // Strike's are one plain list in alphabetical order (no heading); Rogue Leader's follow its
+    // own cheats under a heading of their own.
+    if (game::kRogueLeaderHooks && !unlocks::section(0)) heading("PASSCODES");
     for (int i = 0; i < unlocks::count(); i++) {
         if (const char* h = unlocks::section(i)) heading(h);
         bool v = unlocks::state(i) == 1;

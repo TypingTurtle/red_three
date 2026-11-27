@@ -398,43 +398,48 @@ void hle_HudElementDraw(Ctx& c) {
 namespace {
 constexpr u32 kProgress = 0x7F824EA8u, kCheatBits = kProgress + 0x2AE8u;
 struct Unlock {
-    const char* section;  // heading before the row
     const char* name;
     const char* help;
     int cheat;  // SetCheat's number
 };
+// One list in alphabetical order of the names (the menu shows the rows as they are here), named
+// after what each unlocks. Every code of the game's table is here but one: entries 8 and 9 (a
+// two-part code) set cheat 4, which only swaps the level "Training" for "Training2"; it is left
+// out until that level has been seen to load.
 const Unlock kUnlocks[] = {
-    {"PASSCODES: MISSIONS", "All missions", "Every regular mission is open (HYWSC!WS, then NONGAMER).", 18},
-    {nullptr, "All missions and bonus missions", "Every regular and bonus mission is open (EEQQ?YPL, then CHE!ATER).", 19},
-    {nullptr, "All co-op missions", "Every co-op mission is open (SWGRCQPL, then UCHEATED).", 20},
-    {nullptr, "Death Star Escape (co-op)", "The co-op mission Death Star Escape (YFCEDFRH, then DSAGAIN?).", 31},
-    {nullptr, "Asteroid Field (co-op)", "The co-op mission Asteroid Field (RWALPIGC, then NOWAYOUT).", 32},
-    {nullptr, "Endurance (co-op)", "The co-op mission Endurance (WPX?FGC!, then EXCERSIZ).", 33},
-    {nullptr, "Ace mode", "Ace Mode in Options > Special Features: the game at its hardest (YNMSFY?P, then YOUDAMAN).", 8},
-    {"PASSCODES: CRAFT", "Millennium Falcon", "The Millennium Falcon in the hangar (QZCRPTG!, then HANSRIDE).", 24},
-    {nullptr, "Naboo starfighter", "The Naboo starfighter in the hangar (RTWCVBSH, then BFNAGAIN).", 22},
-    {nullptr, "Jedi starfighter", "The Jedi starfighter in the hangar (BBGMYWSX, then JEDIWHO?).", 23},
-    {nullptr, "TIE Hunter", "The TIE Hunter in the hangar (FRRVBMJK, then LOOKOUT!).", 28},
-    {nullptr, "TIE Bomber", "The TIE Bomber in the hangar (JASDJWFA, then !DABOMB!).", 29},
-    {nullptr, "TIE Fighter (co-op)", "The TIE Fighter in the co-op hangar (MCKEMAKD, then ONESHOT!).", 26},
-    {nullptr, "TIE Advanced (co-op)", "The TIE Advanced in the co-op hangar (VDX?WK!H, then ANOKSHIP).", 27},
-    {nullptr, "Slave I", "Boba Fett's Slave I in the hangar (TGBCWLPN, then ZZBOUNTY).", 25},
-    {nullptr, "All ships in versus", "Every craft in the versus modes (W!WSTPQB, then FREEPLAY).", 21},
-    {"PASSCODES: SPECIAL FEATURES", "Music hall", "The Music Hall in Options > Special Features (HARKHARK).", 7},
-    {nullptr, "Art gallery", "The Art Gallery in Options > Special Features (!KOOLART).", 6},
-    {nullptr, "Documentary", "The documentary (the making of the game) in Options > Special Features (THEDUDES).", 1},
-    {nullptr, "Credits", "The end credits in Options > Special Features (LOOKMOM!).", 0},
-    {nullptr, "Star Wars arcade", "The original Star Wars arcade game (RTJPFC!G, then TIMEWARP).", 11},
-    {nullptr, "Empire Strikes Back arcade", "The Empire Strikes Back arcade game (!H!F?HXS, then KOOLSTUF).", 12},
-    {nullptr, "Return of the Jedi arcade", "The Return of the Jedi arcade game (!?ATH!RD, then GAME?YES).", 13},
-    {nullptr, "Beggar's Canyon race", "The Beggar's Canyon race (FRLL!CSF, then FARMBOY?).", 38},
-    {"PASSCODES: UNTIL THE GAME IS RESET", "Infinite lives",
-     "Losing a ship costs no life (IIOUAOYE, then WIMPIAM!). Like the code, it lasts until the game is reset: the game "
-     "does not save it.", 17},
-    {nullptr, "Black and white", "The whole game in black and white (NOCOLOR?). Like the code, it lasts until the game is "
+    {"Ace Mode", "Ace Mode in Options > Special Features: the game at its hardest (YNMSFY?P, then YOUDAMAN).", 8},
+    {"All co-op missions (level select in co-op)", "Every co-op mission is open (SWGRCQPL, then UCHEATED).", 20},
+    {"All missions (regular and bonus)", "Every regular and bonus mission is open (EEQQ?YPL, then CHE!ATER).", 19},
+    {"All ships in versus", "Every craft in the versus modes (W!WSTPQB, then FREEPLAY).", 21},
+    {"All single-player regular missions", "Every regular mission is open (HYWSC!WS, then NONGAMER).", 18},
+    {"Art gallery", "The Art Gallery in Options > Special Features (!KOOLART).", 6},
+    {"Asteroid Field (co-op)", "The co-op mission Asteroid Field (RWALPIGC, then NOWAYOUT).", 32},
+    {"Beggar's Canyon race (T-16 Skyhopper)", "The Beggar's Canyon race in the T-16 Skyhopper (FRLL!CSF, then "
+     "FARMBOY?).", 38},
+    {"Black and white", "The whole game in black and white (NOCOLOR?). Like the code, it lasts until the game is "
      "reset.", 10},
-    {nullptr, "Rudy's car", "Rudy's car in the hangar (AXCBPRHK, then WHATTHE?). Like the code, it lasts until the game is "
-     "reset.", 30},
+    {"Co-op Endurance", "The co-op mission Endurance (WPX?FGC!, then EXCERSIZ).", 33},
+    {"Credits", "The end credits in Options > Special Features (LOOKMOM!).", 0},
+    {"Death Star Escape (co-op)", "The co-op mission Death Star Escape (YFCEDFRH, then DSAGAIN?).", 31},
+    {"Developer commentary", "The developers' commentary in Options > Special Features (no passcode for it is known).",
+     3},
+    {"Documentary", "The documentary (the making of the game) in Options > Special Features (THEDUDES).", 1},
+    {"Empire Strikes Back arcade", "The Empire Strikes Back arcade game (!H!F?HXS, then KOOLSTUF).", 12},
+    {"Infinite lives", "Losing a ship costs no life (IIOUAOYE, then WIMPIAM!). Like the code, it lasts until the game "
+     "is reset: the game does not save it.", 17},
+    {"Jedi starfighter", "The Jedi starfighter in the hangar (BBGMYWSX, then JEDIWHO?).", 23},
+    {"Millennium Falcon", "The Millennium Falcon in the hangar (QZCRPTG!, then HANSRIDE).", 24},
+    {"Music hall", "The Music Hall in Options > Special Features (HARKHARK).", 7},
+    {"Naboo starfighter", "The Naboo starfighter in the hangar (RTWCVBSH, then BFNAGAIN).", 22},
+    {"Return of the Jedi arcade", "The Return of the Jedi arcade game (!?ATH!RD, then GAME?YES).", 13},
+    {"Rudy's car (\"Buick\")", "Rudy's car, a Buick Electra, in the hangar (AXCBPRHK, then WHATTHE?). Like the code, "
+     "it lasts until the game is reset.", 30},
+    {"Slave I", "Boba Fett's Slave I in the hangar (TGBCWLPN, then ZZBOUNTY).", 25},
+    {"Star Wars arcade", "The original Star Wars arcade game (RTJPFC!G, then TIMEWARP).", 11},
+    {"TIE Advanced (co-op)", "The TIE Advanced in the co-op hangar (VDX?WK!H, then ANOKSHIP).", 27},
+    {"TIE Bomber", "The TIE Bomber in the hangar (JASDJWFA, then !DABOMB!).", 29},
+    {"TIE Fighter (co-op)", "The TIE Fighter in the co-op hangar (MCKEMAKD, then ONESHOT!).", 26},
+    {"TIE Hunter", "The TIE Hunter in the hangar (FRRVBMJK, then LOOKOUT!).", 28},
 };
 constexpr int kCount = int(sizeof kUnlocks / sizeof kUnlocks[0]);
 constexpr int kBytes = 5;  // cheats 0..38
@@ -447,7 +452,7 @@ std::atomic<u64> s_setBits{0}, s_clearBits{0};  // asked for by the menu, not ap
 
 namespace unlocks {
 int count() { return kCount; }
-const char* section(int i) { return i >= 0 && i < kCount ? kUnlocks[i].section : nullptr; }
+const char* section(int) { return nullptr; }
 const char* name(int i) { return i >= 0 && i < kCount ? kUnlocks[i].name : ""; }
 const char* help(int i) { return i >= 0 && i < kCount ? kUnlocks[i].help : ""; }
 int state(int i) {
