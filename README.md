@@ -34,7 +34,6 @@ sound, saves to a memory card, and runs missions at 60 fps, including two-player
 
 Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
-- In the mission select room, pilots and doors can pop in at the screen's edges as the room turns.
 - A few spots may still show gaps or flicker at the screen's edges on wide screens (the opening
   behind Vader, a wall in Extraction from Ralltiir's opening, Dagobah's left edge); some of these
   may be how the original game draws them.
