@@ -1201,6 +1201,15 @@ AxisMap axisMap(int axis) {
         // glows and lens flares (screen sprites) check for exactly 1: the reticle slid toward
         // the middle again. (A letterboxed cinematic's 264 rows carry an offset of 226: theirs.)
         if (2.f * std::abs(s) >= 400.f || std::abs(readOff) > 4) return {o, s, 1.f, -float(readOff) / s};
+        // A split screen's half (512 x 224) is the frame too, not a pass: its rows widened to 226
+        // scaled the projection's y by 112 / 113, so Aurora no longer knew the game's widened
+        // camera (its aspect off by 0.9%, the match allows 0.2%) and widened it a second time.
+        // The scene showed k * k wide, culled where the game's view ended (black wedges at the
+        // sides), and the game's full-screen triangles (x -1..3: the clouds' haze, the AT-ST
+        // cockpit's shading) shrank to start at x = -1 / k, the 4:3 picture's left edge (Raid on
+        // Bespin, Walker Rampage: a line 15% in on a 1.9:1 display). Its 2D's identity projection
+        // (y 0.991) also missed the exact-1 rules for screen sprites and the projected reticle.
+        if (2.f * std::abs(asFloat(s_xfVp[1 - axis])) >= 400.f) return {o, s, 1.f, -float(readOff) / s};
         // The usual 2 in the projection alone moves the picture 2 pixels up and left inside a
         // viewport that stays where it was, so its first two rows and columns were clipped away.
         // Rebel Strike's on-foot lightmaps (a 128x32 texture built once per area in EFB scratch
