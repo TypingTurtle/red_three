@@ -519,14 +519,15 @@ static void unlocksFrame() {
 // and Raid on Bespin (mission 0x20) has both players in A-wings, so with the passcode entered
 // before that mission was completed player 2's A-wing was hidden behind a Jedi starfighter that
 // could not be flown, and the mission could not be started. In a co-op hangar a Jedi starfighter
-// that cannot be flown yet now comes off the shown list: the A-wing keeps its bay, and once the
-// mission has been completed the Jedi starfighter is flyable and shown as the game has it. The
-// save and the single-player hangars are not touched.
+// on the shown list is now flyable at once, as the game makes it once the mission has been
+// completed: player 2 flies it in place of the A-wing the first time. With the passcode off (the
+// Cheats tab) the bay holds the A-wing again. The save and the single-player hangars are not
+// touched.
 static void hangarFrame() {
     constexpr u32 kShown = 0x7F66CE44u, kFlyable = 0x7F66CE88u, kOffered = 0x7F66CECCu;
     constexpr u32 kPlayer2Craft = 0x800A88A0u - 0x5C94u;  // (r13 is 0x800A88A0)
     constexpr u8 kJedi = 28, kEnd = 50;
-    constexpr u32 kMax = 64;
+    constexpr u32 kMax = 64;  // (each list has 68 bytes, the next one's start)
     if (!vmMapped(kShown)) return;  // (the three lists share a page)
     struct List {
         u8 v[kMax];
@@ -554,12 +555,10 @@ static void hangarFrame() {
         logf("craft", "hangar craft: %s", lists.c_str());
         return;
     }
-    if (player2 == kEnd || !shown.has(kJedi) || flyable.has(kJedi)) return;
-    u32 to = 0;
-    for (u32 i = 0; i < shown.n; i++)
-        if (shown.v[i] != kJedi) wr8(kShown + to++, shown.v[i]);
-    wr8(kShown + to, kEnd);
-    logf("craft", "co-op hangar: the Jedi starfighter cannot be flown here yet, so it leaves its bay to the A-wing");
+    if (player2 == kEnd || !shown.has(kJedi) || flyable.has(kJedi) || flyable.n + 1 >= kMax) return;
+    wr8(kFlyable + flyable.n, kJedi);
+    wr8(kFlyable + flyable.n + 1, kEnd);
+    logf("craft", "co-op hangar: the Jedi starfighter is flyable here now (in place of the A-wing that shares its bay)");
 }
 
 void hleSaveState(state::Writer& w) { w.section("HLE "); }
