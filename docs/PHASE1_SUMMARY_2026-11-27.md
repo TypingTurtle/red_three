@@ -10,7 +10,7 @@ All builds on Sam's PC ran through the build watcher (`Testing\start_build_watch
 | # | Item | Status | Commit | Notes |
 |---|---|---|---|---|
 | 40 | Freeze after a split-screen versus match | fixed | cddce53, dd58bcf | The loader queued a stream's first read without its lock and counted it after; a read that finished at once (host disc) was queued again and overwrote the data under zlib, which then looped forever. The I/O callback now suppresses the duplicate; dd58bcf keeps a stream closed meanwhile stopped. Reproduced headless with instant reads (froze without, clean with). Found with Sam's minidump (zscan). |
-| 23 | Disc reads on their own thread (Red Two e4cd07c) | reverted for the release | 426e441, 9a58c25 | Ported and tested, but after it headless runs froze or crashed intermittently (state loads, front end, one loader-page crash). No root cause found in 7 targeted runs; reverted so the release keeps the tested synchronous reads. Phase 4: retry with a deterministic completion order. |
+| 23 | Disc reads on their own thread (Red Two e4cd07c) | reverted for the release | 426e441, 9a58c25 | Ported and tested. Later most of the headless "freezes" turned out to be the machine's memory limit killing runs (all shaders precompiled on the software GPU, ~6.2 GB; fixed for headless runs by 5ee8f53's precompile_shaders=0), but one real crash (a loader page record with a zero pool pointer at the title screen) stayed unexplained after 7 targeted runs. Judgment call: keep the tested synchronous reads for the release; retry the port in Phase 4. |
 | 22 | Red Two's wait-loop nopoll | closed (not needed) | baf8684 | Rebel Strike has no such loop; notes in DEBUGGING.md. |
 | 3 | Crash after the results screen | awaiting Sam | 7708f53 (earlier) | Probably fixed by the ARAM change; Sam hasn't hit it since. |
 | 4 | Fondor freeze | closed | – | Sam played past the take-off. |
@@ -26,7 +26,7 @@ All builds on Sam's PC ran through the build watcher (`Testing\start_build_watch
 | 33 | P2's targeting-computer tint wider than its frame | fixed, awaiting Sam | b49ef83 | Same double widening (the bezel was squeezed). |
 | 28 | Intro: room behind Vader black | likely original | – | The black band is inside the 4:3 area where culling is the game's own; one camera, normal path. Sam: compare on Dolphin at 4:3. |
 | 12, 14 | Yavin terrain edge / skyline divide | likely original | – | Same Yavin moment: terrain reaches as far at 1.896 (our culling) as at 4:3. |
-| 29 | Ralltiir cinematic wall flicker | in progress / see below | – | No flicker in the opening shot at 4:3 or 1.896; the wall shot was blocked by the headless freezes (now reverted). |
+| 29 | Ralltiir cinematic wall flicker | not reproduced | – | 110 consecutive frames at 4:3 and 30 at 1.896 of the opening cinematic: no flicker, and the speckled light panel in Sam's frame never appears on the software GPU. Most likely depth fighting or pop-in on his real GPU at 4K. Sam: does it flicker at 4:3 too, and at a smaller resolution? |
 | 19 (left edge) | Dagobah trees/ground missing at the left | set aside | – | Projection matches; strip outside 4:3. Jedi trials not reachable from the test cards. Next: a Dagobah run with the R2_CULL_DIAG diagnostic (/tmp/inv-vis-out/cull-diag.diff). |
 | – | Mission select pop-in (pilots, doors, walls) | set aside | – | A 5% culling margin showed no visible effect (not merged). Next: the culling path that rebuilds side planes from the projection window. |
 
@@ -71,4 +71,5 @@ All builds on Sam's PC ran through the build watcher (`Testing\start_build_watch
 9. **Anti-aliasing on:** F10 saves a picture; shadows/lens flares look right.
 10. **Comparisons on Dolphin at 4:3 (or a GameCube):** intro behind Vader (28), Yavin horizon (frame 6776's spot), Vader's TIE glow in versus (35), Vader's green targeting view position (34).
 11. **F10s wanted:** Sail Barge sand (20); two back-to-back F10s while a Dagobah tree pops (19); the Ralltiir wall if still flickering (29).
-12. Delete `Testing\red_three\src\runtime\disc_reader.cpp` (no longer built).
+12. Ralltiir (29): does the wall flicker at 4:3 too, and at a lower resolution?
+13. Delete `Testing\red_three\src\runtime\disc_reader.cpp` (no longer built).
