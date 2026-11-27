@@ -1194,12 +1194,21 @@ AxisMap axisMap(int axis) {
             if (c - half >= -0.5f && c + half <= size + 0.5f) return {moved, s, 1.f, 0.f};
         }
         if (!readOff || s == 0.f) return {o, s, 1.f, 0.f};
-        // Only render-to-texture passes (an axis narrower than the frame's 512 x 450, and the usual
-        // small offset - the lightmap's strips and tiles are 8-144 wide): the frame itself keeps
-        // its viewport and an exact projection. Widened to 514 x 452 its 2D got a projection of
-        // 0.996, which Aurora's rules for the lock-on reticle (projected sprites) and for engine
-        // glows and lens flares (screen sprites) check for exactly 1: the reticle slid toward
-        // the middle again. (A letterboxed cinematic's 264 rows carry an offset of 226: theirs.)
+        // Full-width passes (the frame, a letterboxed cinematic's 512 x 264, and shadow or glow
+        // passes drawn at the frame's size) go where the hardware draws them: the viewport moved
+        // by the offset onto the game's own rectangle, the projection left exactly as the game set
+        // it. With the offset in the projection alone their first two rows and columns were
+        // clipped away: a black band along the picture's top and left edges (16 pixels wide at
+        // 4K), and a full-size map the level clamps kept a dark edge. Widened instead (to 514 x
+        // 452) their projection became 0.996, and Aurora's rules for the lock-on reticle
+        // (projected sprites) and for engine glows and lens flares (screen sprites) check for
+        // exactly 1: the reticle slid toward the middle.
+        if (2.f * std::abs(asFloat(s_xfVp[0])) >= 400.f && std::abs(readOff) <= 4) {
+            const float size = axis ? 528.f : 640.f, moved = o - float(readOff), c = moved - kAuroraVpBias, half = std::abs(s);
+            if (c - half >= -0.5f && c + half <= size + 0.5f) return {moved, s, 1.f, 0.f};
+        }
+        // Otherwise only render-to-texture passes are widened (an axis narrower than the frame's
+        // 512 x 450, and the usual small offset - the lightmap's strips and tiles are 8-144 wide).
         if (2.f * std::abs(s) >= 400.f || std::abs(readOff) > 4) return {o, s, 1.f, -float(readOff) / s};
         // A split screen's half (512 x 224) is the frame too, not a pass: its rows widened to 226
         // scaled the projection's y by 112 / 113, so Aurora no longer knew the game's widened
@@ -1502,9 +1511,11 @@ float s_fillShiftX = 0.f, s_fillShiftY = 0.f;
 void fillScreen() {
     float dx = 0.f, dy = 0.f;
     if (s_fillWindow && (s_boxOffX || s_boxOffY)) {
+        // (none where the offset went into the viewport instead: axisMap)
         const float sx = asFloat(s_xfVp[0]), sy = asFloat(s_xfVp[1]);
-        dx = sx != 0.f ? -float(s_boxOffX) / sx : 0.f;
-        dy = sy != 0.f ? -float(s_boxOffY) / sy : 0.f;
+        const AxisMap mx = axisMap(0), my = axisMap(1);
+        dx = mx.a == 1.f ? mx.b : sx != 0.f ? -float(s_boxOffX) / sx : 0.f;
+        dy = my.a == 1.f ? my.b : sy != 0.f ? -float(s_boxOffY) / sy : 0.f;
     }
     if (s_fillWindow == s_fillSent && dx == s_fillShiftX && dy == s_fillShiftY) return;
     s_fillSent = s_fillWindow;
