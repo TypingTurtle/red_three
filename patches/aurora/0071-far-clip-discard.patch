@@ -1,0 +1,223 @@
+From 6501448b418164dca66c1c8cd11b2dee32324fca Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 04:21:45 -0600
+Subject: [PATCH] Far-plane clipping kept for depth-clamped draws (fragments
+ beyond the far plane discarded)
+
+---
+ lib/gx/gx.cpp       | 37 +++++++++++++++++++++++++++++++++++++
+ lib/gx/gx.hpp       |  6 +++++-
+ lib/gx/pipeline.hpp |  2 +-
+ lib/gx/shader.cpp   | 15 +++++++++++++++
+ lib/gx/uber.cpp     | 27 +++++++++++++++++++++------
+ 5 files changed, 79 insertions(+), 8 deletions(-)
+
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index 1a50a30..fc73215 100644
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -553,6 +553,42 @@ static bool depth_clamp_for_draw() noexcept {
+   return enabled && g_gxState.projType == GX_PERSPECTIVE;
+ }
+ 
++// Red Three: depth clamping (above) is wanted at the near plane only. At the far plane the console
++// clips: clamped instead, terrain and water beyond it landed on the far depth, where the sky dome
++// drawn after them replaced them (sky-coloured tiles in the distant ground: the versus Death Star
++// map's edge, Yavin's lake at 21:9, seen on NVIDIA). Draws with clamped depth therefore pass their
++// clip-space depth to the fragment stage, which discards what lies beyond the far plane
++// (shader.cpp, uber.cpp). R2_NO_FAR_CLIP_DISCARD=1 turns only this off (clamped at both planes, as
++// 0067 alone); R2_NO_DEPTH_CLAMP=1 turns the whole clamp off; R2_FAR_CLIP=0 (a test that keeps
++// geometry beyond the far plane at the far depth) also turns it off.
++bool far_clip_discard_show() noexcept {
++  static const bool show = [] {
++    const char* e = std::getenv("R2_FAR_CLIP_DISCARD");
++    const bool on = e && std::string_view{e} == "show";
++    if (on) {
++      Log.info("Far-plane discard test (R2_FAR_CLIP_DISCARD=show): fragments beyond the far plane drawn magenta");
++    }
++    return on;
++  }();
++  return show;
++}
++
++static bool far_clip_discard_enabled() noexcept {
++  static const bool enabled = [] {
++    const char* e = std::getenv("R2_NO_FAR_CLIP_DISCARD");
++    const char* keepFar = std::getenv("R2_FAR_CLIP");
++    if (e && *e == '1') {
++      Log.info("Far-plane discard off (R2_NO_FAR_CLIP_DISCARD=1): clamped draws are clamped at the far plane too");
++      return false;
++    }
++    if (keepFar && *keepFar == '0') {
++      return false;
++    }
++    return true;
++  }();
++  return enabled;
++}
++
+ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
+   ZoneScoped;
+ 
+@@ -678,6 +714,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
+       .colorUpdate = g_gxState.colorUpdate,
+       .unclippedDepth = depth_clamp_for_draw(),
+   };
++  config.shaderConfig.farClipDiscard = config.unclippedDepth && far_clip_discard_enabled();
+ }
+ 
+ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 05d62e6..eb4b3d5 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -650,7 +650,8 @@ struct ShaderConfig {
+   u8 fogRangeEnabled : 1 = false;
+   u8 zFreeze : 1 = false; // depth from the zfreeze reference plane (GenMode bit 19)
+   u8 rgba6 : 1 = false;   // the EFB is RGBA6_Z24: the output is cut to 6 bits a channel (R2_RGBA6)
+-  u8 pad1 : 3 = 0;
++  u8 farClipDiscard : 1 = false; // depth clamped (unclippedDepth): fragments beyond the far plane discarded
++  u8 pad1 : 2 = 0;
+   u8 pad2 = 0;
+   std::array<AttrConfig, MaxVtxAttr> attrs;
+   std::array<TevSwap, MaxTevSwap> tevSwapTable;
+@@ -699,6 +700,9 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
+ // Clears state the shader does not read (konst selectors of stages without a KONST input), so
+ // equal shaders share one pipeline; also applied to configs loaded from the pipeline cache.
+ void normalize_pipeline_config(PipelineConfig& config) noexcept;
++// Red Three: R2_FAR_CLIP_DISCARD=show paints the fragments the far-plane discard would remove
++// magenta instead (shader.cpp, uber.cpp; a test).
++bool far_clip_discard_show() noexcept;
+ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
+                                     const PipelineOptions& options, ArrayRef<wgpu::VertexBufferLayout> vtxBuffers,
+                                     wgpu::ShaderModule shader, const char* label) noexcept;
+diff --git a/lib/gx/pipeline.hpp b/lib/gx/pipeline.hpp
+index 4de4fd6..251db1b 100644
+--- a/lib/gx/pipeline.hpp
++++ b/lib/gx/pipeline.hpp
+@@ -17,7 +17,7 @@ struct DrawData {
+   uint32_t dstAlpha;
+ };
+ 
+-constexpr uint32_t GXPipelineConfigVersion = 14;
++constexpr uint32_t GXPipelineConfigVersion = 15;
+ struct PipelineConfig {
+   uint32_t version = GXPipelineConfigVersion;
+   uint32_t msaaSamples = 1; // deprecated
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+index 641117e..812c433 100644
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -1049,6 +1049,14 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+         "\n    let clip_base = select(clip_a, clip_b, use_b);"
+         "\n    out.pos = vec4f(clip_base.xy + offset_ndc * clip_base.w, clip_base.zw);";
+   }
++  // Red Three: draws with clamped depth (unclippedDepth, gx.cpp) are clipped at the far plane in
++  // the fragment stage, as the console clips there: the projection's clip-space z and w (before the
++  // viewport depth range) reach the fragment, which discards what lies beyond the far plane
++  // (reversed Z: z < 0; else z > w). Only the near side stays clamped.
++  if (config.farClipDiscard) {
++    vtxOutAttrs += fmt::format("\n    @location({}) clip_zw: vec2f,", vtxOutIdx++);
++    vtxXfrAttrsPre += "\n    out.clip_zw = out.pos.zw;";
++  }
+   // Viewport depth range (see depth_range in shader_info.cpp): applied to vertices inside the
+   // projection's near/far planes and saturated like the hardware's 24-bit depth; vertices outside
+   // keep their clip-space z and are clipped.
+@@ -1091,6 +1099,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+   uniBufAttrs += fmt::format("\n    postex_mtx: array<mat3x4f, {}>,", MaxPnMtx + MaxTexMtx + 1);
+   uniBufAttrs += fmt::format("\n    nrm_mtx: array<mat3x4f, {}>,", MaxPnMtx);
+   std::string fragmentFnPre;
++  const std::string_view beyondFar = UseReversedZ ? "in.clip_zw.x < 0.0" : "in.clip_zw.x > in.clip_zw.y";
++  if (config.farClipDiscard && !far_clip_discard_show()) {
++    fragmentFnPre += fmt::format("\n    if ({}) {{ discard; }} // beyond the far plane", beyondFar);
++  }
+   std::string fragmentFn;
+ 
+   static std::array regName{"prev"sv, "tevreg0"sv, "tevreg1"sv, "tevreg2"sv};
+@@ -1718,6 +1730,9 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+     }
+   }
+ 
++  if (config.farClipDiscard && far_clip_discard_show()) {
++    fragmentReturn.insert(0, fmt::format("\n    if ({}) {{ prev = vec4f(1.0, 0.0, 1.0, 1.0); }}", beyondFar));
++  }
+   auto shaderSource =
+       fmt::format(R"""(
+ {12}
+diff --git a/lib/gx/uber.cpp b/lib/gx/uber.cpp
+index fe109ef..6d6f3c4 100644
+--- a/lib/gx/uber.cpp
++++ b/lib/gx/uber.cpp
+@@ -840,6 +840,7 @@ PipelineConfig uber_pipeline_config(const PipelineConfig& config) noexcept {
+   uber.shaderConfig = {};
+   uber.shaderConfig.lineMode = config.shaderConfig.lineMode;
+   uber.shaderConfig.zFreeze = config.shaderConfig.zFreeze;
++  uber.shaderConfig.farClipDiscard = config.shaderConfig.farClipDiscard;
+   // The destination alpha value reaches the blend constant at draw time; only whether there is one
+   // (and whether it is 0, see create_pipeline) changes the pipeline.
+   if (uber.dstAlpha != UINT32_MAX && uber.dstAlpha != 0) {
+@@ -848,8 +849,8 @@ PipelineConfig uber_pipeline_config(const PipelineConfig& config) noexcept {
+   return uber;
+ }
+ 
+-static std::string build_uber_shader_source(u8 lineMode, bool zFreeze, DstAlphaMode dstAlphaMode,
+-                                            uint32_t normalAttachment) {
++static std::string build_uber_shader_source(u8 lineMode, bool zFreeze, bool farClipDiscard,
++                                            DstAlphaMode dstAlphaMode, uint32_t normalAttachment) {
+   std::string src;
+   if (dstAlphaMode == DstAlphaMode::DualSource) {
+     src += "enable dual_source_blending;\n";
+@@ -930,12 +931,18 @@ static std::string build_uber_shader_source(u8 lineMode, bool zFreeze, DstAlphaM
+         "\n        }";
+   }
+   replace_all(body, "%VTX_IN%", vtxIn);
++  // Far-plane discard for draws with clamped depth (see shader.cpp)
++  if (farClipDiscard) {
++    vtxPre += "\n    out.clip_zw = out.pos.zw;";
++  }
+   replace_all(body, "%VTX_PRE%", vtxPre);
+   replace_all(body, "%TC_OFFSET%", tcOffset);
+ 
+   // Outputs (as the specialized shaders): normal target, dual source blending, zfreeze depth.
+   const bool normalTarget = normalAttachment != UINT32_MAX;
+-  replace_all(body, "%NRM_OUT_DECL%", normalTarget ? "\n    @location(10) mv_nrm: vec3f," : "");
++  replace_all(body, "%NRM_OUT_DECL%",
++              std::string{normalTarget ? "\n    @location(10) mv_nrm: vec3f," : ""} +
++                  (farClipDiscard ? "\n    @location(11) clip_zw: vec2f," : ""));
+   replace_all(body, "%NRM_OUT%", normalTarget ? "\n    out.mv_nrm = mv_nrm;" : "");
+   std::string fragOutput;
+   std::string fragOutType = "@location(0) vec4f";
+@@ -988,6 +995,14 @@ static std::string build_uber_shader_source(u8 lineMode, bool zFreeze, DstAlphaM
+   }
+   replace_all(body, "%FRAG_OUTPUT_STRUCT%", fragOutput);
+   replace_all(body, "%FRAG_OUT_TYPE%", fragOutType);
++  if (farClipDiscard) {
++    const std::string_view beyondFar = UseReversedZ ? "in.clip_zw.x < 0.0" : "in.clip_zw.x > in.clip_zw.y";
++    if (far_clip_discard_show()) {
++      fragReturn.insert(0, fmt::format("\n    if ({}) {{ prev = vec4f(1.0, 0.0, 1.0, 1.0); }}", beyondFar));
++    } else {
++      fragPre.insert(0, fmt::format("\n    if ({}) {{ discard; }} // beyond the far plane", beyondFar));
++    }
++  }
+   replace_all(body, "%FRAG_PRE%", fragPre);
+   replace_all(body, "%FRAG_RETURN%", fragReturn);
+   replace_all(body, "%DST_ALPHA%", dstAlphaMode == DstAlphaMode::Replace ? "\n    prev.a = 1.0;" : "");
+@@ -1009,12 +1024,12 @@ wgpu::ShaderModule build_uber_shader(const PipelineConfig& config, const gfx::Re
+     }
+   }
+   const auto source = build_uber_shader_source(config.shaderConfig.lineMode, config.shaderConfig.zFreeze,
+-                                               dstAlphaMode, normalAttachment);
++                                               config.shaderConfig.farClipDiscard, dstAlphaMode, normalAttachment);
+   wgpu::ShaderSourceWGSL wgslDescriptor{};
+   wgslDescriptor.code = source.c_str();
+-  const auto label = fmt::format("GX Ubershader {} {} {} {}", config.shaderConfig.lineMode,
++  const auto label = fmt::format("GX Ubershader {} {} {} {} {}", config.shaderConfig.lineMode,
+                                  static_cast<u32>(config.shaderConfig.zFreeze), static_cast<u32>(dstAlphaMode),
+-                                 normalAttachment);
++                                 normalAttachment, static_cast<u32>(config.shaderConfig.farClipDiscard));
+   const wgpu::ShaderModuleDescriptor shaderDescriptor{
+       .nextInChain = &wgslDescriptor,
+       .label = label.c_str(),
+-- 
+2.43.0
+
