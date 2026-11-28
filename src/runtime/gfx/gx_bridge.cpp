@@ -1497,6 +1497,9 @@ constexpr u32 kProjected2DMagic = 0x5C5230;
 bool s_projected2DWindow = false, s_projected2DSent = false;
 int s_projected2DPending = 0;  // point coordinates still to come
 float s_projected2DXY[2] = {}, s_projected2DSentXY[2] = {};
+// hle_HudElementDraw's bracket for every caller but the aim reticles: pieces of the 4:3 HUD
+constexpr u32 kHudPieceMagic = 0x5C5240;
+bool s_hudPieceWindow = false;
 
 #if defined(R2_GAME_GLRE64)
 // Rebel Strike's on-foot binoculars and targeting computer: the scene's silhouettes go into the
@@ -1652,8 +1655,8 @@ void widenedAspectsInOrder() {
 // HUD - at 1.9:1 the arc sat about 1.4 ring radii left of the ring (Sam's gx_frame_34285 draw
 // #4218: corners x -0.945..-0.727, drawn at -0.835 instead of -0.587 under the ring). In Rebel
 // Strike's frame dumps every such quad that is not full-width is one of these HUD pieces, so
-// they go to Aurora as 2D at the point (0, 0): their 4:3 shape around the middle, i.e. scaled
-// with the HUD exactly as plain 2D. R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
+// they go to Aurora as HUD 2D (GX_AURORA_SET_HUD_2D): laid out with the HUD exactly as plain 2D.
+// R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
 #if defined(R2_GAME_GLRE64)
 bool additiveHudQuad(u8 op, u32 count) {
     static const bool off = envFlag("R2_HUD_GLOWS_AS_SPRITES");
@@ -1669,26 +1672,40 @@ bool additiveHudQuad(u8 op, u32 count) {
 bool additiveHudQuad(u8, u32) { return false; }
 #endif
 
-void projected2D(u8 op, u32 count) {
-    bool want = s_projected2DWindow && s_projected2DPending == 0 && s_projKnown && s_xfProj[6] != 0;
-    float x = s_projected2DXY[0], y = s_projected2DXY[1];
-    if (!want && !s_projected2DWindow && !s_screenSpaceWindow && !s_screenSpaceAllWindow && additiveHudQuad(op, count)) {
-        want = true;
-        x = y = 0.f;
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            logf("wide", "HUD glow quads (damage arc, flashes) laid out with the 4:3 HUD, not as screen sprites");
-        }
-    }
-    if (want == s_projected2DSent && (!want || (x == s_projected2DSentXY[0] && y == s_projected2DSentXY[1]))) return;
+void projected2D() {
+    const bool want = s_projected2DWindow && s_projected2DPending == 0 && s_projKnown && s_xfProj[6] != 0;
+    if (want == s_projected2DSent &&
+        (!want || (s_projected2DXY[0] == s_projected2DSentXY[0] && s_projected2DXY[1] == s_projected2DSentXY[1])))
+        return;
     s_projected2DSent = want;
-    s_projected2DSentXY[0] = x;
-    s_projected2DSentXY[1] = y;
+    s_projected2DSentXY[0] = s_projected2DXY[0];
+    s_projected2DSentXY[1] = s_projected2DXY[1];
     aur(GX_AURORA_SET_PROJECTED_2D);
     fifo::write_u8(want ? 1 : 0);
-    fifo::write_f32(x);
-    fifo::write_f32(y);
+    fifo::write_f32(s_projected2DXY[0]);
+    fifo::write_f32(s_projected2DXY[1]);
+}
+
+// 2D that is a piece of the game's 4:3 HUD layout whatever its blending or matrix: the HUD glows
+// above, and what hle_HudElementDraw brackets for every caller but the aim reticles (the
+// radar's ring, the weapon box, the shield ring, the wingman D-pad's highlight, drawn with a
+// position matrix in pixel units that Aurora took for projected sprites).
+u8 s_hud2DSent = 0;
+void hud2D(u8 op, u32 count) {
+    const bool ortho = s_projKnown && s_xfProj[6] != 0;
+    u8 want = 0;
+    if (ortho && !s_projected2DWindow && !s_screenSpaceWindow && !s_screenSpaceAllWindow) {
+        if (s_hudPieceWindow || additiveHudQuad(op, count)) want = 1;
+    }
+    if (want == s_hud2DSent) return;
+    s_hud2DSent = want;
+    static bool logged = false;
+    if (want && !logged) {
+        logged = true;
+        logf("wide", "HUD pieces laid out with the 4:3 HUD, not as screen or projected sprites");
+    }
+    aur(GX_AURORA_SET_HUD_2D);
+    fifo::write_u8(want);
 }
 
 // --- movies filling the screen -------------------------------------------------------------
@@ -2401,7 +2418,8 @@ void onCommand(const u8* p, u32 len) {
             return;
         if (s_seamPending && !isTileDraw()) seamBlend();  // the background is complete
         screenSpace2D();
-        projected2D(op, be16(p + 1));
+        projected2D();
+        hud2D(op, be16(p + 1));
         widenedAspectsInOrder();
         fillScreen();
         prepareArrays(p);
@@ -2483,6 +2501,10 @@ void onCommand(const u8* p, u32 len) {
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kProjected2DMagic) {
             s_projected2DWindow = raw & 1;  // hle_HudElementDraw's bracket
             s_projected2DPending = (raw & 1) ? 2 : 0;
+            return;
+        }
+        if (reg == kScreenSpaceMarker && (raw & 0xFFFFF8) == kHudPieceMagic) {
+            s_hudPieceWindow = raw & 1;  // hle_HudElementDraw's bracket (pieces of the 4:3 HUD)
             return;
         }
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kScreenSpaceMagic) {

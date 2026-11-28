@@ -415,9 +415,28 @@ static u32 hudFixed(u32 bits) {
     return u32(v) & 0xFFFFFFu;
 }
 
+// Every other caller draws a piece of the HUD's 4:3 layout at its element's point (the radar's
+// ring, the weapon box, the shield ring, the wingman D-pad's highlight; mission-select panels).
+// Some pieces come with the transform in their position matrix (pixel units scaled 1/320 and
+// moved to the point) instead of in NDC. Aurora took those for projected sprites (the on-foot
+// lock-on reticle's rule, gfx/menu.cpp) and left their point where the 4:3 layout has it while
+// the rest of the HUD was drawn toward the middle by 1 / k: at 1.9:1 the D-pad's highlight
+// cross (Sam's gx_frame_18665 draws #7672-7677, x -0.86..-0.62 in 4:3, translation -0.9375)
+// was drawn at -0.89..-0.72, left of its arms and labels (NDC, drawn at -0.61..-0.33). They go
+// to Aurora as HUD 2D (gfx/gx_bridge.cpp, hud2D), laid out as the rest of the HUD.
+// R2_HUD_PIECES_AS_SPRITES=1: the old placement (A/B).
+
 void hle_HudElementDraw(Ctx& c) {
+    if (c.lr < kTargetingHud || c.lr >= kTargetingHudEnd) {
+        static const bool off = envFlag("R2_HUD_PIECES_AS_SPRITES");
+        if (off) return f_7F59E2D4_orig(c);
+        gatherBp(0x7E5C5241);
+        f_7F59E2D4_orig(c);
+        gatherBp(0x7E5C5240);
+        return;
+    }
     static const bool off = envFlag("R2_NO_PROJECTED_SPRITES");
-    if (off || c.lr < kTargetingHud || c.lr >= kTargetingHudEnd) return f_7F59E2D4_orig(c);
+    if (off) return f_7F59E2D4_orig(c);
     static bool logged = false;
     if (!logged) {
         logged = true;
