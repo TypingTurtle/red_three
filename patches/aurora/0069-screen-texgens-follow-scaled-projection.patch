@@ -1,0 +1,114 @@
+From f2f83f4a8604b17166f8e85ed3f65f6971f070ca Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 22:01:17 -0600
+Subject: [PATCH] Screen-projection texgens follow the projection's widescreen
+ scales
+
+---
+ lib/gx/gx.hpp          | 60 +++++++++++++++++++++++++++++++++++++++++-
+ lib/gx/shader_info.cpp |  4 +--
+ 2 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index a21757c..3f7edfa 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -9,6 +9,8 @@
+ #include <absl/container/flat_hash_map.h>
+ #include <type_traits>
+ #include <cstring>
++#include <cstdlib>
++#include <cmath>
+ #include <bitset>
+ #include <memory>
+ #include <array>
+@@ -513,7 +515,63 @@ inline void apply_widescreen_scale(Mat4x4<float>& proj) noexcept {
+   if (s.projYAdd != 0.f) {
+     proj.m1 = proj.m1 + proj.m3 * Vec4{s.projYAdd, s.projYAdd, s.projYAdd, s.projYAdd};
+   }
+-}struct ShaderInfo;
++}
++
++// A post-transform texture matrix that maps eye space to where the scene's projection puts a
++// point on the screen (a frame copy sampled from 3D: Rebel Strike's sky and heat haze in
++// Deception at Destrillion read the frame back through rows (P0/2, 0, -1/2), (0, -P2/2, -1/2),
++// (0, 0, -1)): its rows are combinations of the projection's x, y and w rows. The game builds it
++// from its own projection; once the scales above change that projection (a letterboxed
++// cinematic opened to a wider display), the draw lands elsewhere than the copy is read there: a
++// magnified copy of the scene showed over the sky (a ghost of the structure, streaks). The same
++// combinations of the scaled rows keep the two together. Other matrices stay as they are.
++// R2_NO_SCREEN_TEXGEN_SCALE=1 (Red Three) leaves them all as they are (A/B).
++inline Mat3x4<float> scaled_screen_texgen(const Mat3x4<float>& t) noexcept {
++  const auto& s = g_gxState;
++  if (s.projType == GX_ORTHOGRAPHIC || (s.projXScale == 1.f && s.projXOffsetScale == 1.f && s.projXAdd == 0.f &&
++                                        s.projYScale == 1.f && s.projYAdd == 0.f)) {
++    return t;
++  }
++  static const bool off = [] {
++    const char* e = std::getenv("R2_NO_SCREEN_TEXGEN_SCALE");
++    return e && *e && *e != '0';
++  }();
++  const auto& p = s.proj;
++  if (off || std::abs(p.m3[2]) < 1e-6f) {
++    return t;
++  }
++  // row = a * axis + b * w (axis: the projection's x or y row; w: its last row)
++  const auto split = [&p](const Vec4<float>& row, const Vec4<float>& axis, int col, float& a, float& b) {
++    if (std::abs(axis[col]) < 1e-6f) {
++      return false;
++    }
++    a = row[col] / axis[col];
++    b = (row[2] - a * axis[2]) / p.m3[2];
++    const float tol = 1e-3f * (std::abs(row[0]) + std::abs(row[1]) + std::abs(row[2]) + std::abs(row[3]) + 1e-6f);
++    for (int i = 0; i < 4; ++i) {
++      if (std::abs(row[i] - (a * axis[i] + b * p.m3[i])) > tol) {
++        return false;
++      }
++    }
++    return a != 0.f;
++  };
++  float ax = 0.f, bx = 0.f, ay = 0.f, by = 0.f;
++  if (!split(t.m0, p.m0, 0, ax, bx) || !split(t.m1, p.m1, 1, ay, by)) {
++    return t;
++  }
++  // the last row: w alone
++  const float tol = 1e-3f * (std::abs(t.m2[2]) + 1e-6f);
++  if (t.m2[2] == 0.f || std::abs(t.m2[0]) > tol || std::abs(t.m2[1]) > tol ||
++      std::abs(t.m2[3] - t.m2[2] / p.m3[2] * p.m3[3]) > tol) {
++    return t;
++  }
++  auto scaled = p;
++  apply_widescreen_scale(scaled);
++  return {scaled.m0 * Vec4{ax, ax, ax, ax} + p.m3 * Vec4{bx, bx, bx, bx},
++          scaled.m1 * Vec4{ay, ay, ay, ay} + p.m3 * Vec4{by, by, by, by}, t.m2};
++}
++
++struct ShaderInfo;
+ 
+ void initialize() noexcept;
+ void shutdown() noexcept;
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index 8ede9f4..0bdca60 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -620,7 +620,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+   }
+   if (info.usesPTTexMtx.any()) {
+     for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
+-      buf.append(g_gxState.ptTexMtxs[i]);
++      buf.append(scaled_screen_texgen(g_gxState.ptTexMtxs[i]));
+     }
+   }
+   if (info.usesFog) {
+@@ -903,7 +903,7 @@ gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info
+     }
+     const bool post = t.postMtx != GX_PTIDENTITY;
+     if (post) {
+-      u.tcgPost[i] = g_gxState.ptTexMtxs[((t.postMtx - GX_PTTEXMTX0) / 3) % MaxPTTexMtx];
++      u.tcgPost[i] = scaled_screen_texgen(g_gxState.ptTexMtxs[((t.postMtx - GX_PTTEXMTX0) / 3) % MaxPTTexMtx]);
+     }
+     u.tcgs[i][0] = kind | (kind == 2 ? static_cast<u32>(t.type - GX_TG_BUMP0) << 4 : 0u);
+     u.tcgs[i][1] = static_cast<u32>(t.src);
+-- 
+2.43.0
+
