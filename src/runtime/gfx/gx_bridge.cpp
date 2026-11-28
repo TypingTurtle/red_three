@@ -1500,6 +1500,7 @@ float s_projected2DXY[2] = {}, s_projected2DSentXY[2] = {};
 // hle_HudElementDraw's bracket for every caller but the aim reticles: pieces of the 4:3 HUD
 constexpr u32 kHudPieceMagic = 0x5C5240;
 bool s_hudPieceWindow = false;
+u8 s_hudPieceSide = 0;  // its element's side: 1 left, 2 right, 3 middle (0: not given)
 
 #if defined(R2_GAME_GLRE64)
 // Rebel Strike's on-foot binoculars and targeting computer: the scene's silhouettes go into the
@@ -1655,8 +1656,8 @@ void widenedAspectsInOrder() {
 // HUD - at 1.9:1 the arc sat about 1.4 ring radii left of the ring (Sam's gx_frame_34285 draw
 // #4218: corners x -0.945..-0.727, drawn at -0.835 instead of -0.587 under the ring). In Rebel
 // Strike's frame dumps every such quad that is not full-width is one of these HUD pieces, so
-// they go to Aurora as HUD 2D (GX_AURORA_SET_HUD_2D): laid out with the HUD exactly as plain 2D.
-// R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
+// they go to Aurora as HUD 2D (GX_AURORA_SET_HUD_2D): laid out with the HUD exactly as plain 2D,
+// and moved to a screen edge with it (hud_edges). R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
 #if defined(R2_GAME_GLRE64)
 bool additiveHudQuad(u8 op, u32 count) {
     static const bool off = envFlag("R2_HUD_GLOWS_AS_SPRITES");
@@ -1689,13 +1690,15 @@ void projected2D() {
 // 2D that is a piece of the game's 4:3 HUD layout whatever its blending or matrix: the HUD glows
 // above, and what hle_HudElementDraw brackets for every caller but the aim reticles (the
 // radar's ring, the weapon box, the shield ring, the wingman D-pad's highlight, drawn with a
-// position matrix in pixel units that Aurora took for projected sprites).
+// position matrix in pixel units that Aurora took for projected sprites), with the side of
+// their element for HUD-edge anchoring (1 = Aurora decides by the piece's extent).
 u8 s_hud2DSent = 0;
 void hud2D(u8 op, u32 count) {
     const bool ortho = s_projKnown && s_xfProj[6] != 0;
     u8 want = 0;
     if (ortho && !s_projected2DWindow && !s_screenSpaceWindow && !s_screenSpaceAllWindow) {
-        if (s_hudPieceWindow || additiveHudQuad(op, count)) want = 1;
+        if (s_hudPieceWindow) want = s_hudPieceSide ? u8(1 + s_hudPieceSide) : 1;
+        else if (additiveHudQuad(op, count)) want = 1;
     }
     if (want == s_hud2DSent) return;
     s_hud2DSent = want;
@@ -2504,7 +2507,8 @@ void onCommand(const u8* p, u32 len) {
             return;
         }
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFF8) == kHudPieceMagic) {
-            s_hudPieceWindow = raw & 1;  // hle_HudElementDraw's bracket (pieces of the 4:3 HUD)
+            s_hudPieceWindow = raw & 1;  // hle_HudElementDraw's bracket (the HUD's 4:3 panels)
+            s_hudPieceSide = u8((raw >> 1) & 3);
             return;
         }
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kScreenSpaceMagic) {

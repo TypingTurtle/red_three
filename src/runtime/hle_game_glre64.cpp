@@ -46,9 +46,28 @@ static void endSkippedMovie(u32 r13);  // (below)
 static void unlocksFrame();  // (below)
 static void hangarFrame();
 
+// Widescreen: the HUD's corner pieces at the screen's edges (settings hud_edges, as Rogue
+// Leader's flight HUD: hle_game_gswe64.cpp). The HUD's 4:3 panels - radar, weapon box, shield
+// ring and its figure, the wingman D-pad, their flashes - are drawn by 0x7F59DC2C (called from
+// 0x7F3A8FF0 with its state at 0x7F863F50) only while the byte at +0x10 is set and the one at
+// +0x12 is clear; Aurora then moves each 2D piece clearly on one side, and each off-centre
+// camera (the figure's, the radar's), to that edge (AuroraSetHudAnchoring). Not in letterboxed
+// cinematics or while one is skipped.
+static void hudEdgesFrame() {
+    constexpr u32 kHudPanels = 0x7F863F50u;
+    const auto& s = settings::get();
+    const u32 lines = viXfbLines();
+    // (bss in the game's virtual memory: not mapped at boot, and the retrace must not take the
+    // game's page fault)
+    const bool panels = vmMapped(kHudPanels) && rd8(kHudPanels + 0x10) != 0 && rd8(kHudPanels + 0x12) == 0;
+    gfx::setHudAnchoring(s.hudEdges && settings::aspectValue(s.aspect) != 4.f / 3.f && panels && !s_skip &&
+                         !(lines > 0 && lines < 400));
+}
+
 void hleFrame() {
     unlocksFrame();
     hangarFrame();
+    hudEdgesFrame();
     static const bool off = envFlag("R2_NO_HOLD_SKIP");
     if (off) return;
     static u64 lastTb = 0;
@@ -423,14 +442,21 @@ static u32 hudFixed(u32 bits) {
 // the rest of the HUD was drawn toward the middle by 1 / k: at 1.9:1 the D-pad's highlight
 // cross (Sam's gx_frame_18665 draws #7672-7677, x -0.86..-0.62 in 4:3, translation -0.9375)
 // was drawn at -0.89..-0.72, left of its arms and labels (NDC, drawn at -0.61..-0.33). They go
-// to Aurora as HUD 2D (gfx/gx_bridge.cpp, hud2D), laid out as the rest of the HUD.
+// to Aurora as HUD 2D (gfx/gx_bridge.cpp, hud2D), laid out as the rest of the HUD, with the
+// side of the element's point (left or right of +-kHudSideX, else the middle) for HUD-edge
+// anchoring: every piece of an element then moves by the same offset.
 // R2_HUD_PIECES_AS_SPRITES=1: the old placement (A/B).
+constexpr float kHudSideX = 0.3f;
 
 void hle_HudElementDraw(Ctx& c) {
     if (c.lr < kTargetingHud || c.lr >= kTargetingHudEnd) {
         static const bool off = envFlag("R2_HUD_PIECES_AS_SPRITES");
         if (off) return f_7F59E2D4_orig(c);
-        gatherBp(0x7E5C5241);
+        float x;
+        const u32 xb = rd32(kHudTransform);
+        memcpy(&x, &xb, 4);
+        const u32 side = x < -kHudSideX ? 1 : x > kHudSideX ? 2 : 3;
+        gatherBp(0x7E5C5241 | (side << 1));
         f_7F59E2D4_orig(c);
         gatherBp(0x7E5C5240);
         return;
