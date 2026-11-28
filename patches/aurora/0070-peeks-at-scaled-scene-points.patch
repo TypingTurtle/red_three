@@ -1,0 +1,82 @@
+From 96fbac674ac2d51b992f2397f9225da902671cd5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 22:01:17 -0600
+Subject: [PATCH] EFB depth peeks read where the scene's widescreen scales drew
+ the point
+
+---
+ lib/gx/command_processor.cpp | 18 ++++++++++++++++++
+ lib/gx/gx.hpp                |  4 ++++
+ lib/gx/readback.cpp          | 12 ++++++++++--
+ 3 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 6196175..f3acceb 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -917,6 +917,24 @@ void update_zfreeze_plane() noexcept {
+ }
+ } // namespace
+ 
++// An EFB peek at a point the game projected with its own camera (Rebel Strike's glow occlusion
++// tests) reads where the scales of widescreen_scale drew that point: in a letterboxed cinematic
++// opened to a wider display the scene is drawn 1 / r taller around the viewport's middle than
++// the game placed it. Only inside a scene-sized viewport (not the tiny test boxes the game draws
++// and reads itself, which keep their scale).
++void scene_peek_point(float& x, float& y) noexcept {
++  const ProjScale& ps = sScenePersp;
++  const auto& vp = g_gxState.logicalViewport;
++  if ((ps.x == 1.f && ps.y == 1.f && ps.xAdd == 0.f && ps.yAdd == 0.f) || vp.width < 400.f || vp.height < 200.f) {
++    return;
++  }
++  const float hw = vp.width * 0.5f, hh = vp.height * 0.5f, cx = vp.left + hw, cy = vp.top + hh;
++  const float nx = (x - cx) / hw * ps.x + ps.xAdd;
++  const float ny = (cy - y) / hh * ps.y + ps.yAdd;
++  x = cx + nx * hw;
++  y = cy - ny * hh;
++}
++
+ static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
+ static void handle_aurora(ByteReader& reader) noexcept;
+ 
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 3f7edfa..05d62e6 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -573,6 +573,10 @@ inline Mat3x4<float> scaled_screen_texgen(const Mat3x4<float>& t) noexcept {
+ 
+ struct ShaderInfo;
+ 
++namespace fifo {
++void scene_peek_point(float& x, float& y) noexcept; // command_processor.cpp
++}
++
+ void initialize() noexcept;
+ void shutdown() noexcept;
+ void update() noexcept;
+diff --git a/lib/gx/readback.cpp b/lib/gx/readback.cpp
+index d7bedda..8fecdb4 100644
+--- a/lib/gx/readback.cpp
++++ b/lib/gx/readback.cpp
+@@ -178,8 +178,16 @@ void handle_capture_peeks(ByteReader& reader) {
+   for (uint32_t i = 0; i < header.count; ++i) {
+     const auto key = reader.read<u64>();
+     const bool isColor = reader.read<u8>() == AURORA_READBACK_PEEK_ARGB;
+-    const uint32_t x = reader.read<u16>();
+-    const uint32_t y = reader.read<u16>();
++    uint32_t x = reader.read<u16>();
++    uint32_t y = reader.read<u16>();
++    if (!isColor) {
++      // (Red Three) where the scene's widescreen scales drew the point the game projected
++      float fx = static_cast<float>(x) + 0.5f, fy = static_cast<float>(y) + 0.5f;
++      fifo::scene_peek_point(fx, fy);
++      const auto logicalSize = vi::configured_fb_size();
++      x = static_cast<uint32_t>(std::clamp(fx, 0.f, static_cast<float>(logicalSize.x) - 1.f));
++      y = static_cast<uint32_t>(std::clamp(fy, 0.f, static_cast<float>(logicalSize.y) - 1.f));
++    }
+     outputs[i] = {
+         .key = key,
+         .payloadOffset = i * 4,
+-- 
+2.43.0
+

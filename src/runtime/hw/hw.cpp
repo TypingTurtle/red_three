@@ -22,6 +22,7 @@
 #include "../settings.h"
 #include "gx_fifo.h"
 #include "musyx_dsp.h"
+#include "../gfx/gx_bridge.h"
 
 namespace rt {
 
@@ -1563,8 +1564,10 @@ static void miWrite(u32 off, u16 v) { mi[(off & 0xFF) / 2] = v; }
 
 u32 ioRead(u32 a, int size) {
     if (a < 0xCC000000u) {
-        noteAccess("EFB", a, false, 0);
-        return 0;
+        // EFB reads: GXPeekZ (bits 22-23 = 1) read back from Aurora (gx_bridge.cpp efbPeekZ)
+        const u32 v = ((a >> 22) & 3) == 1 ? rt::gfx::efbPeekZ((a >> 2) & 0x3FF, (a >> 12) & 0x3FF) : 0;
+        noteAccess("EFB", a, false, v);
+        return v;
     }
     const u32 off = a & 0xFFFF;
     u32 v = 0;

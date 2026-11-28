@@ -2235,9 +2235,77 @@ void setMenuTiling(bool on) {
     s_wingOffsetKnown = false;
 }
 
+// ---------------------------------------------------------------------------------------
+// EFB peeks
+// ---------------------------------------------------------------------------------------
+// Rebel Strike tests each engine glow and lens flare for occlusion (0x8000AE74, in a draw-sync
+// callback once the scene is drawn): it projects the glow's center, reads the EFB's depth there
+// with a GXPeekZ and compares it with the glow's own. EFB reads used to give 0 here, so every
+// test came out the same way and every glow was drawn: the glows of engines on the far side of a
+// hull, or of ships behind another ship or the Destrillion ring, showed as discs floating next
+// to the ship in front (Sam's Deception at Destrillion frame 16665: the landing ships' engines).
+// The depth is now read back from Aurora's EFB (AuroraReadbackCapturePeeks): a frame or two
+// late, as Aurora's readback is, and found again by the peek's place in the frame's sequence
+// (the same glows are tested in the same order each frame). The peeks of one burst (no GX
+// command between them: the EFB is the same) go in one capture, sent before the next command.
+// R2_NO_EFB_PEEKS=1: EFB depth reads give 0 again (A/B).
+namespace {
+constexpr u32 kPeekBursts = 8;
+std::vector<AuroraReadbackPeekRequest> s_peekPending;
+AuroraReadbackStream s_peekStreams[kPeekBursts] = {};
+std::unordered_map<u64, u32> s_peekLast;  // key (burst << 16 | index in the frame) -> depth
+u64 s_peekFrame = ~0ull;
+u32 s_peekBurst = 0, s_peekIndex = 0;
+bool s_peekFailed = false;
+
+void flushPeeks() {
+    if (s_peekPending.empty()) return;
+    const u32 b = s_peekBurst % kPeekBursts;
+    if (!s_peekStreams[b]) s_peekStreams[b] = AuroraReadbackCreateStream();
+    if (!AuroraReadbackCapturePeeks(s_peekStreams[b], s_peekPending.data(), u32(s_peekPending.size())) &&
+        !s_peekFailed) {
+        s_peekFailed = true;
+        logf("gfx", "EFB peeks: Aurora refused the capture (readback unavailable?): depth reads stay 0");
+    }
+    s_peekPending.clear();
+    s_peekBurst++;
+}
+}  // namespace
+
+u32 efbPeekZ(u32 x, u32 y) {
+    static const bool off = [] {
+        const char* e = getenv("R2_NO_EFB_PEEKS");
+        return e && *e && *e != '0';
+    }();
+    if (off) return 0;
+    if (s_peekFrame != s_frames) {
+        flushPeeks();
+        s_peekFrame = s_frames;
+        s_peekBurst = 0;
+        s_peekIndex = 0;
+    }
+    const u32 b = s_peekBurst % kPeekBursts;
+    const u64 key = u64(b) << 16 | (s_peekIndex++ & 0xFFFF);
+    u32 z = 0;
+    if (s_peekStreams[b]) {
+        AuroraReadbackDest d{key, &z, sizeof z, GX_FALSE};
+        if (AuroraReadbackGet(s_peekStreams[b], &d, 1) && d.found) s_peekLast[key] = z;
+    }
+    const auto it = s_peekLast.find(key);
+    z = it != s_peekLast.end() ? it->second : 0;
+    s_peekPending.push_back({key, AURORA_READBACK_PEEK_Z, u16(x), u16(y)});
+    static int logged = 0;
+    if (logged < 4 && z) {
+        logged++;
+        logf("gfx", "EFB peek Z at (%u, %u): %06X (read back)", x, y, z);
+    }
+    return z;
+}
+
 namespace {
 
 void onCommand(const u8* p, u32 len) {
+    if (!s_peekPending.empty()) [[unlikely]] flushPeeks();
     ensureFrame();
     if (s_dumpAtTb && tbNow() >= s_dumpAtTb && !s_dump) [[unlikely]] {
         s_dumpAtTb = 0;

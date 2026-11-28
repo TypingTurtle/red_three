@@ -13,6 +13,9 @@ void markSessionClean();
 bool init(int argc, char** argv, std::string& disc, const std::string& discNote);
 void vblank();                     // once per emulated retrace (keeps the window responsive)
 u64 frames();                      // frames presented
+// A GXPeekZ (an EFB read at 0xC8400000 | y << 12 | x << 2): the depth there a frame or two ago,
+// read back asynchronously (gx_bridge.cpp efbPeekZ); 0 until the first result arrives
+u32 efbPeekZ(u32 x, u32 y);
 std::string stats();               // Aurora's per-frame statistics
 
 // menu.cpp: the settings menu (F1 or the controller's Back/Select button)
