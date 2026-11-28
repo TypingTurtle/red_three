@@ -43,7 +43,7 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 - Versus: a stormtrooper's targeting-computer highlight can lie on the ground beside him (Walker
   Rampage); Vader's TIE can glow for a second at the start of a dogfight if player 2 opens the
   targeting computer at once; an orange panel can show on the AT-ST cockpit's left wall.
-- The Naboo starfighter's cockpit view looks too wide.
+- In two-player split screen, the Naboo starfighter's cockpit view looks too wide.
 - The AT-ST's shots don't always land in the centre of its aiming reticle.
 - Frame rates above 60 are turned off for now.
 
