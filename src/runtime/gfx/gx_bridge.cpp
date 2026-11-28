@@ -1643,18 +1643,52 @@ void widenedAspectsInOrder() {
     for (u32 i = 0; i < count; i++) fifo::write_f32(list[i]);
 }
 
-void projected2D() {
-    const bool want = s_projected2DWindow && s_projected2DPending == 0 && s_projKnown && s_xfProj[6] != 0;
-    if (want == s_projected2DSent &&
-        (!want || (s_projected2DXY[0] == s_projected2DSentXY[0] && s_projected2DXY[1] == s_projected2DSentXY[1])))
-        return;
+// Rebel Strike's HUD glows (item 41): the on-foot damage-direction arc (white, then red, at
+// the shield ring), the flashes over the ring, the weapon box and the radar's panel are additive
+// quads with the identity orthographic projection, their corners in NDC laid out for 4:3 like
+// the pieces under them. Aurora took them for screen-position sprites (patch 0013: Rogue
+// Leader's engine glows, placed where the scene's projection puts a point): sized for 4:3 but
+// centred where the game put them, i.e. not drawn toward the middle by 1 / k as the rest of the
+// HUD - at 1.9:1 the arc sat about 1.4 ring radii left of the ring (Sam's gx_frame_34285 draw
+// #4218: corners x -0.945..-0.727, drawn at -0.835 instead of -0.587 under the ring). In Rebel
+// Strike's frame dumps every such quad that is not full-width is one of these HUD pieces, so
+// they go to Aurora as 2D at the point (0, 0): their 4:3 shape around the middle, i.e. scaled
+// with the HUD exactly as plain 2D. R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
+#if defined(R2_GAME_GLRE64)
+bool additiveHudQuad(u8 op, u32 count) {
+    static const bool off = envFlag("R2_HUD_GLOWS_AS_SPRITES");
+    if (off || (op & 0xF8) != 0x80 || count != 4 || !s_projKnown || s_xfProj[6] == 0) return false;
+    if (asFloat(s_xfProj[0]) != 1.f || asFloat(s_xfProj[2]) != 1.f || std::abs(asFloat(s_xfProj[1])) > 0.05f ||
+        std::abs(asFloat(s_xfProj[3])) > 0.05f)
+        return false;
+    const u32 cmode = s_bp[0x41];
+    // blending on (not subtracting), destination factor one: what Aurora calls a sprite
+    return (cmode & 1) && !((cmode >> 11) & 1) && ((cmode >> 5) & 7) == 1;
+}
+#else
+bool additiveHudQuad(u8, u32) { return false; }
+#endif
+
+void projected2D(u8 op, u32 count) {
+    bool want = s_projected2DWindow && s_projected2DPending == 0 && s_projKnown && s_xfProj[6] != 0;
+    float x = s_projected2DXY[0], y = s_projected2DXY[1];
+    if (!want && !s_projected2DWindow && !s_screenSpaceWindow && !s_screenSpaceAllWindow && additiveHudQuad(op, count)) {
+        want = true;
+        x = y = 0.f;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            logf("wide", "HUD glow quads (damage arc, flashes) laid out with the 4:3 HUD, not as screen sprites");
+        }
+    }
+    if (want == s_projected2DSent && (!want || (x == s_projected2DSentXY[0] && y == s_projected2DSentXY[1]))) return;
     s_projected2DSent = want;
-    s_projected2DSentXY[0] = s_projected2DXY[0];
-    s_projected2DSentXY[1] = s_projected2DXY[1];
+    s_projected2DSentXY[0] = x;
+    s_projected2DSentXY[1] = y;
     aur(GX_AURORA_SET_PROJECTED_2D);
     fifo::write_u8(want ? 1 : 0);
-    fifo::write_f32(s_projected2DXY[0]);
-    fifo::write_f32(s_projected2DXY[1]);
+    fifo::write_f32(x);
+    fifo::write_f32(y);
 }
 
 // --- movies filling the screen -------------------------------------------------------------
@@ -2367,7 +2401,7 @@ void onCommand(const u8* p, u32 len) {
             return;
         if (s_seamPending && !isTileDraw()) seamBlend();  // the background is complete
         screenSpace2D();
-        projected2D();
+        projected2D(op, be16(p + 1));
         widenedAspectsInOrder();
         fillScreen();
         prepareArrays(p);
