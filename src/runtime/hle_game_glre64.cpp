@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 namespace rt {
 
@@ -191,7 +192,24 @@ static u32 pictureLines(double aspect) {
 void hle_ViewportAspect(Ctx& c) {
     const u32 lr = c.lr;
     const u32 camera = c.r[31];  // (the camera update keeps its camera there; preserved by the call)
+    const u32 viewport = c.r[3];
     f_7F3AF42C_orig(c);
+    struct DiagOut { ~DiagOut() { if (fn) fn(); } std::function<void()> fn; } diagOut;
+    static const bool diag = envFlag("R2_WIDE_DIAG");
+    if (diag) {
+        const double in = c.f[1];
+        diagOut.fn = [&c, lr, camera, viewport, in] {
+            static int n = 0;
+            if (n > 20000) return;
+            struct K { u32 lr, cam; float out; };
+            static K seen[64]; static int ns = 0;
+            const float out = float(c.f[1]);
+            for (int i = 0; i < ns; i++) if (seen[i].lr == lr && seen[i].cam == camera && seen[i].out == out) return;
+            if (ns < 64) seen[ns++] = {lr, camera, out}; else seen[n % 64] = {lr, camera, out};
+            n++;
+            logf("wdiag", "VA lr %08X cam %08X vp %08X in %.4f out %.4f vi %u", lr, camera, viewport, in, out, viXfbLines());
+        };
+    }
     s_r13 = c.r[13];
     noteScene(c);
     if (s_skip && !s_skipMovie) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
@@ -241,6 +259,20 @@ void hle_ViewportAspect(Ctx& c) {
 // keeps the game's (Aurora opens it).
 void hle_CullingVolume(Ctx& c) {
     const u32 camera = c.r[3];
+    if (static const bool diag = envFlag("R2_WIDE_DIAG"); diag) {
+        static int n = 0;
+        struct K { u32 lr, cam, a, tx, ty; };
+        static K seen[64]; static int ns = 0;
+        const K k{c.lr, camera, rd32(camera + 0x90), rd32(camera + 0x6C), rd32(camera + 0x70)};
+        bool found = false;
+        for (int i = 0; i < ns; i++) if (!memcmp(&seen[i], &k, sizeof k)) found = true;
+        if (!found && n < 20000) {
+            if (ns < 64) seen[ns++] = k; else seen[n % 64] = k;
+            n++;
+            float a, tx, ty; memcpy(&a, &k.a, 4); memcpy(&tx, &k.tx, 4); memcpy(&ty, &k.ty, 4);
+            logf("wdiag", "CV lr %08X cam %08X aspect %.4f tanX %.4f tanY %.4f (x/y %.4f) vi %u", c.lr, camera, a, tx, ty, tx / ty, viXfbLines());
+        }
+    }
     double open = 1.0;
     float aspect;
     const u32 bits = rd32(camera + 0x90);
