@@ -24,22 +24,28 @@ Playable from start to finish, with small QoL improvements to the original. The 
 sound, saves to a memory card, and runs missions at 60 fps, including two-player co-op.
 
 - **Widescreen** works (16:9 tested most), with the game drawing and culling the whole wide
-  view. HUD pieces move to the screen's edges, and targeting reticles stay on their targets.
+  view. Targeting reticles stay on their targets and HUD flashes stay on their HUD pieces.
 - **Hold B** for a second to skip a cutscene or movie, also ones the game itself won't let you
   skip yet, including the opening.
 - **Two-player split screen** (co-op and versus) in widescreen.
 - **Cheats tab**: every Rebel Strike passcode as an on/off switch, kept in the game's save as if
-  entered in Options > Passcodes.
+  entered in Options > Passcodes; they can be set in the launcher before the game starts.
 - **High resolution** up to 4K, with anti-aliasing and anisotropic filtering.
 
 Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
 - A few spots may still show gaps or flicker at the screen's edges on wide screens (the opening
-  behind Vader, a wall in Extraction from Ralltiir's opening, Dagobah's left edge); some of these
-  may be how the original game draws them.
+  behind Vader, a wall in Extraction from Ralltiir's opening, Dagobah's left edge).
+- On very wide screens, patches of distant ground can be missing (Yavin's lake at 21:9, the edge of
+  the versus Death Star map).
+- Deception at Destrillion: engine glows can float beside the landing ships, and the sky can show
+  rings of the scene.
+- Versus: a stormtrooper's targeting-computer highlight can lie on the ground beside him (Walker
+  Rampage); Vader's TIE can glow for a second at the start of a dogfight if player 2 opens the
+  targeting computer at once; an orange panel can show on the AT-ST cockpit's left wall.
+- The Naboo starfighter's cockpit view looks too wide.
 - The AT-ST's shots don't always land in the centre of its aiming reticle.
 - Frame rates above 60 are turned off for now.
-- In Speeder Bike Pursuit the forest's birds are louder than on a GameCube or in Dolphin.
 
 ## What you need
 
