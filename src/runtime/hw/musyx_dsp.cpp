@@ -267,6 +267,9 @@ struct VoiceStats {
     double sumSq = 0;
     u32 n = 0, flips = 0;
     s32 peak = 0, prev = 0;
+    double rawSq = 0;     // before the envelope (the sample as decoded and filtered)
+    double busSq[9] = {}; // what went into each bus
+    u32 lpfOn = 0;
 };
 std::unordered_map<u32, VoiceStats> s_voiceStats;
 bool voiceLogOn() {
@@ -274,10 +277,34 @@ bool voiceLogOn() {
     return on;
 }
 
+// (R2_VOICE_LOG) the list's own mixing steps: aux sends and returns, studio inputs (rms per second)
+struct StepStats {
+    double sq[2] = {};
+    u32 n = 0;
+    u32 a = 0, b = 0, c = 0;  // the step's volumes, as last seen
+};
+std::unordered_map<std::string, StepStats> s_stepStats;
+void stepStat(const char* what, u32 addr, const s32* x, const s32* y, u32 a = 0, u32 b = 0, u32 c = 0) {
+    char key[64];
+    snprintf(key, sizeof key, "%s %08X", what, addr);
+    StepStats& st = s_stepStats[key];
+    for (int i = 0; i < kN; i++) {
+        st.sq[0] += double(x[i]) * x[i];
+        st.sq[1] += double(y[i]) * y[i];
+    }
+    st.n += kN;
+    st.a = a, st.b = b, st.c = c;
+}
+
 void voiceLogFlush() {
     static u64 lastList = 0;
     if (s_lists - lastList < 200) return;  // 200 lists: one second
     lastList = s_lists;
+    for (auto& [key, st] : s_stepStats)
+        if (st.n)
+            logf("voice", "step %s: rms %6.0f / %6.0f (vols %04X %04X %04X)", key.c_str(), std::sqrt(st.sq[0] / st.n),
+                 std::sqrt(st.sq[1] / st.n), st.a, st.b, st.c);
+    s_stepStats.clear();
     static u32 lines = 0;
     for (auto& [addr, st] : s_voiceStats) {
         if (!st.n || lines >= 4000) continue;
@@ -293,6 +320,19 @@ void voiceLogFlush() {
              u32(w(PB_RATIO_HI)) << 16 | w(PB_RATIO_LO), u32(w(PB_CUR_HI)) << 16 | w(PB_CUR_LO),
              u32(w(PB_LOOP_HI)) << 16 | w(PB_LOOP_LO), u32(w(PB_END_HI)) << 16 | w(PB_END_LO), w(PB_LOOP_FLAG),
              w(PB_LOOP_TYPE), w(PB_PS), w(PB_GAIN), w(PB_VE_VOL), w(PB_MIXER_CTRL));
+        {  // the buses it fed (rms of what went in) and the volumes it ends the second with
+            auto br = [&](int b) { return std::sqrt(st.busSq[b] / st.n); };
+            logf("voice", "  PB %08X: raw %6.0f | into main L %5.0f R %5.0f S %5.0f | auxA L %5.0f R %5.0f S %5.0f | auxB L %5.0f R %5.0f S %5.0f"
+                          " | vol L %04X R %04X S %04X aL %04X aR %04X aS %04X bL %04X bR %04X bS %04X | ve %04X d %04X | lpf %u/%u a0 %04X b0 %04X",
+                 addr, std::sqrt(st.rawSq / st.n), br(0), br(1), br(2), br(3), br(4), br(5), br(6), br(7), br(8), w(PB_VL), w(PB_VR),
+                 w(PB_VS), w(PB_VAL), w(PB_VAR), w(PB_VAS), w(PB_VBL), w(PB_VBR), w(PB_VBS), w(PB_VE_VOL), w(PB_VE_DELTA),
+#if defined(R2_GAME_GLRE64)
+                 w(PB_LPF_ON), st.lpfOn, w(PB_LPF_A0), w(PB_LPF_B0)
+#else
+                 0u, 0u, 0u, 0u
+#endif
+            );
+        }
         if (zcr > 0.3 && lines < 4000) {  // the whole block, to compare with a clean voice
             std::string words;
             char b[8];
@@ -328,8 +368,45 @@ void processVoice(u32 pbAddr) {
     }
 
     // which buses this voice feeds (mixerCtrl, MusyX <= 2.0.0; see HandleDepopVoice)
-    const u16 mc = v.w[PB_MIXER_CTRL];
-    const bool useS = mc & 4, useA = mc & 1, useB = mc & 0x12;
+    // Which buses a voice feeds, and which of them ramp, from its mixer control word.
+    //  MusyX <= 2.0.0 (Rogue Leader; the old AX layout): 1 aux A, 2 aux B, 4 surround, 8 ramps,
+    //  0x10 aux B in a DPL2 studio (HandleDepopVoice); main L/R always.
+    //  MusyX >= 2.0.1 (Rebel Strike; the newer AX layout, as Dolphin's AX HLE and the MusyX
+    //  decomp's salBuildCommandList): main L 1, R 2, S 4, their ramp 8; aux A L 0x10, R 0x20,
+    //  ramp 0x40, S 0x80, its ramp 0x100; aux B L 0x200, R 0x400, ramp 0x800, S 0x1000, its ramp
+    //  0x2000; 0x4000 DPL2 (aux B from the surround input: the same sample without ITD).
+    //  Reading Rebel Strike's words the old way fed aux B (the Pro Logic II rear) only while bit 2
+    //  (main R) was set and ramped every bus whatever its ramp bit. MusyX never writes a
+    //  playing voice's volumes again, only ramps (sal_setup_dspvol: delta = (target - last) /
+    //  160, the CPU counting on the DSP to land on target): each skipped or extra ramp stayed in
+    //  the volume for good. The Endor forest's birds and insects - looping rear emitters whose
+    //  front comes and goes - drifted up to 0xB2C0 (1.4, past the most MusyX can ask for) in
+    //  Speeder Bike Pursuit, ~25 times the 0x0700 they started at (Sam: far louder than on a
+    //  GameCube; the split-screen race, without the rear, was right). R2_MUSYX_MIXCTRL=0: the
+    //  old reading.
+#if defined(R2_GAME_GLRE64)
+    static const bool newMixCtrl = [] {
+        const char* e = getenv("R2_MUSYX_MIXCTRL");
+        const bool on = !(e && *e == '0');
+        logf("dsp", "MusyX mixer control: %s layout%s", on ? "2.0.1" : "old", on ? "" : " (R2_MUSYX_MIXCTRL=0)");
+        return on;
+    }();
+#else
+    constexpr bool newMixCtrl = false;
+#endif
+    bool enabled[9], ramp[9];
+    auto decodeMix = [&](u16 m) {
+        if (newMixCtrl) {
+            const u16 en[9] = {0x1, 0x2, 0x4, 0x10, 0x20, 0x80, 0x200, 0x400, 0x1000};
+            const u16 rp[9] = {0x8, 0x8, 0x8, 0x40, 0x40, 0x100, 0x800, 0x800, 0x2000};
+            for (int b = 0; b < 9; b++) enabled[b] = m & en[b], ramp[b] = m & rp[b];
+        } else {
+            const bool s = m & 4, a = m & 1, bb = m & 0x12;
+            const bool e[9] = {true, true, s, a, a, a && (m & 0x14), bb, bb, bb && s};
+            for (int b = 0; b < 9; b++) enabled[b] = e[b], ramp[b] = true;
+        }
+    };
+    decodeMix(v.w[PB_MIXER_CTRL]);
     BusMix bus[9] = {
         {PB_VL, PB_DL, PB_DPOP_L, s_main[L]},     {PB_VR, PB_DR, PB_DPOP_R, s_main[R]},
         {PB_VS, PB_DS, PB_DPOP_S, s_main[S]},     {PB_VAL, PB_DAL, PB_DPOP_AL, s_auxA[L]},
@@ -337,7 +414,6 @@ void processVoice(u32 pbAddr) {
         {PB_VBL, PB_DBL, PB_DPOP_BL, s_auxB[L]},  {PB_VBR, PB_DBR, PB_DPOP_BR, s_auxB[R]},
         {PB_VBS, PB_DBS, PB_DPOP_BS, s_auxB[S]},
     };
-    const bool enabled[9] = {true, true, useS, useA, useA, useA && (mc & 0x14), useB, useB, useB && useS};
 
     u32 upd = u32(v.w[PB_UPD_HI]) << 16 | v.w[PB_UPD_LO];
     s32 last = 0;
@@ -350,6 +426,7 @@ void processVoice(u32 pbAddr) {
             const u16 off = be16(e), val = be16(e + 2);
             if (off < PB_WORDS) v.w[off] = val;
         }
+        decodeMix(v.w[PB_MIXER_CTRL]);  // (an update may change it)
         if (v.w[PB_STATE] != 1) continue;
         s32 smp[kSub];
         resample(v, smp);
@@ -361,6 +438,34 @@ void processVoice(u32 pbAddr) {
             v.w[PB_LPF_YN1] = u16(y);
         }
 #endif
+        if (voiceLogOn()) {
+            VoiceStats& st = s_voiceStats[pbAddr];
+            for (int i = 0; i < kSub; i++) st.rawSq += double(smp[i]) * smp[i];
+#if defined(R2_GAME_GLRE64)
+            if (v.w[PB_LPF_ON]) st.lpfOn++;
+#endif
+        }
+        // R2_VOICE_DUMP=<folder>: each sample's decoded sound (before volumes) to <folder>/<end>.s16 (32 kHz,
+        // up to 10 s per sample), for telling what a voice in the log is
+        static const char* vdump = getenv("R2_VOICE_DUMP");
+        if (vdump) {
+            static std::unordered_map<u32, std::pair<FILE*, u32>> files;
+            auto& f = files[v.end()];
+            if (!f.first && f.second == 0) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/%08X.s16", vdump, v.end());
+                f.first = fopen(path, "wb");
+                f.second = 1;
+            }
+            if (f.first && f.second < 32000 * 10) {
+                s16 o[kSub];
+                for (int i = 0; i < kSub; i++) o[i] = clamp16(smp[i]);
+                fwrite(o, 2, kSub, f.first);
+                f.second += kSub;
+                if (f.second >= 32000 * 10) { fclose(f.first); f.first = nullptr; }
+                else fflush(f.first);
+            }
+        }
         s32 vol = v.w[PB_VE_VOL];
         const s32 vdelta = s16(v.w[PB_VE_DELTA]);
         for (int i = 0; i < kSub; i++) {
@@ -389,13 +494,15 @@ void processVoice(u32 pbAddr) {
         const float gBack = std::sqrt(wBack), gSide = std::sqrt(1.f - wBack);
         for (int b = 0; b < 9; b++) {
             s32 mv = v.w[bus[b].vol];
-            const s32 md = s16(v.w[bus[b].delta]);
+            const s32 md = ramp[b] ? s16(v.w[bus[b].delta]) : 0;
             if (!enabled[b] || (mv == 0 && md == 0)) continue;
             s32* d = bus[b].dst + base;
             const int split = b == 6 ? 0 : b == 7 ? 1 : -1;  // aux B L/R
+            VoiceStats* vst = voiceLogOn() ? &s_voiceStats[pbAddr] : nullptr;
             for (int i = 0; i < kSub; i++) {
                 const s32 x = s32((s64(smp[i]) * mv) >> 15);
                 d[i] += x;
+                if (vst) vst->busSq[b] += double(x) * x;
                 if (split >= 0) {
                     s_auxBSide[split][base + i] += float(x) * gSide;
                     s_auxBBack[split][base + i] += float(x) * gBack;
@@ -447,6 +554,23 @@ void runList(u32 addr) {
         auto arg = [&](int i) { return be16(p + 2 + 2 * i); };
         auto arg32 = [&](int i) { return u32(arg(i)) << 16 | arg(i + 1); };
         if (s_log && s_lists < 4) logf("dsp", "cmd %u at %08X", cmd, addr);
+        if (voiceLogOn() && s_lists % 1000 == 0) {  // (R2_VOICE_LOG) the list's steps every 5 s
+            if (cmd == 2) {
+                std::string pbs;
+                char b[16];
+                for (u32 pb = arg32(0), n = 0; pb && n < 64; n++) {
+                    const u8* h = mem(pb, 16);
+                    if (!h) break;
+                    snprintf(b, sizeof b, " %08X/%04X", pb, be16(h + 2 * PB_MIXER_CTRL));
+                    pbs += b;
+                    pb = u32(be16(h)) << 16 | be16(h + 2);
+                }
+                logf("dsp", "list %llu: PB_ADDR%s", (unsigned long long)s_lists, pbs.c_str());
+            } else {
+                logf("dsp", "list %llu: cmd %u %04X %04X %04X %04X %04X %04X", (unsigned long long)s_lists, cmd, arg(0), arg(1),
+                     arg(2), arg(3), arg(4), arg(5));
+            }
+        }
         switch (cmd) {
         case 0: {  // SETUP: the studio's buses start from its depop ramps
             const u8* spb = mem(arg32(0), 0x36);
@@ -469,6 +593,7 @@ void runList(u32 addr) {
             const s32 vol = arg(2), volA = arg(3), volB = arg(4);
             s32 tmp[3][kN];
             readLRS(src, tmp, 0x8000, false);
+            if (voiceLogOn()) stepStat("studio in (L/R)", src, tmp[L], tmp[R], u32(vol), u32(volA), u32(volB));
             for (int c = 0; c < 3; c++)
                 for (int i = 0; i < kN; i++) {
                     s_main[c][i] += s32((s64(tmp[c][i]) * vol) >> 15);
@@ -508,6 +633,14 @@ void runList(u32 addr) {
         case 5: {  // MIX_AUXB
             s32(*aux)[kN] = cmd == 4 ? s_auxA : s_auxB;
             writeLRS(arg32(0), aux);
+            if (voiceLogOn()) {
+                stepStat(cmd == 4 ? "aux A send (L/R)" : "aux B send (L/R)", arg32(0), aux[L], aux[R]);
+                stepStat(cmd == 4 ? "aux A send (S/main L)" : "aux B send (S/main L)", arg32(0), aux[S], s_main[L]);
+                s32 ret[3][kN];
+                readLRS(arg32(2), ret, 0x8000, false);
+                stepStat(cmd == 4 ? "aux A return (L/R)" : "aux B return (L/R)", arg32(2), ret[L], ret[R]);
+                stepStat(cmd == 4 ? "aux A return (S)" : "aux B return (S)", arg32(2), ret[S], ret[S]);
+            }
             readLRS(arg32(2), s_main, 0x8000, true);
             addr += 2 * 5;
             break;
@@ -557,6 +690,10 @@ void runList(u32 addr) {
         case 6: {  // UPLOAD_LRS: the studio's main buses to main memory
             const u32 up = arg32(0);
             writeLRS(up, s_main);
+            if (voiceLogOn()) {
+                stepStat("studio out (L/R)", up, s_main[L], s_main[R]);
+                stepStat("studio out (S)", up, s_main[S], s_main[S]);
+            }
             if (s_studioHasRear) {  // (its rear goes along, for the final mix / other studios)
                 StudioRear* slot = nullptr;
                 for (StudioRear& sr : s_studioRears)
