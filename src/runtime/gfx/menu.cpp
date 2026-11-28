@@ -622,7 +622,22 @@ bool rowBegin(const char* text, const char* help) {
     ImGui::SetCursorScreenPos(ImVec2(p.x + 20.f * s_ui, p.y));
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text, sel ? vec(kGold) : vec(kText));
-    ImGui::TextUnformatted(text);
+    // a label longer than its column ends in "..." before the value (it ran into it); the
+    // whole text is in the description below
+    const float labelEnd = p.x + s_valueX - 16.f * s_ui;
+    const float room = labelEnd - ImGui::GetCursorScreenPos().x;
+    if (ImGui::CalcTextSize(text).x > room) {
+        std::string cut = text;
+        while (!cut.empty() && ImGui::CalcTextSize((cut + "...").c_str()).x > room) {
+            do cut.pop_back();
+            while (!cut.empty() && (u8(cut.back()) & 0xC0) == 0x80);  // (whole UTF-8 characters)
+            if (!cut.empty() && (u8(cut.back()) & 0xC0) == 0xC0) cut.pop_back();
+        }
+        while (!cut.empty() && cut.back() == ' ') cut.pop_back();
+        ImGui::TextUnformatted((cut + "...").c_str());
+    } else {
+        ImGui::TextUnformatted(text);
+    }
     ImGui::PopStyleColor();
     ImGui::SameLine(s_valueX);
     return sel;
@@ -1285,7 +1300,21 @@ void pageAudio(settings::Settings& s) {
 
 void infoRow(const char* text, const std::string& value, const char* help, ImU32 col);  // (below)
 
+// The value column moved right to fit the widest of `n` labels (the cheats' names are long),
+// leaving room for an ON/OFF switch; on a narrow window the longest labels end in "..." instead.
+void fitLabelColumn(int n, const char* (*label)(int)) {
+    float widest = 0.f;
+    for (int i = 0; i < n; i++) widest = std::max(widest, ImGui::CalcTextSize(gameText(label(i))).x);
+    const float want = 20.f * s_ui + widest + 48.f * s_ui;
+    const float room = ImGui::GetContentRegionAvail().x - 150.f * s_ui - 24.f * s_ui;
+    s_valueX = std::max(s_valueX, std::min(want, room));
+}
+
 void pageCheats(settings::Settings& s) {
+    // a little more air between the rows than the other pages: a long list of switches
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.f * s_ui, 16.f * s_ui));
+    struct PopSpacing { ~PopSpacing() { ImGui::PopStyleVar(); } } popSpacing;
+    if (unlocks::count() > 0) fitLabelColumn(unlocks::count(), unlocks::name);
     // Rogue Leader's own cheats (hle_game_gswe64.cpp); Rebel Strike has only its passcodes so far
     if constexpr (game::kRogueLeaderHooks) {
         heading("REBEL ALLIANCE CLEARANCE");
