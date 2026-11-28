@@ -24,7 +24,8 @@ Playable from start to finish, with small QoL improvements to the original. The 
 sound, saves to a memory card, and runs missions at 60 fps, including two-player co-op.
 
 - **Widescreen** works (16:9 tested most), with the game drawing and culling the whole wide
-  view. Targeting reticles stay on their targets and HUD flashes stay on their HUD pieces.
+  view. HUD pieces move to the screen's corners, targeting reticles stay on their targets and HUD
+  flashes stay on their HUD pieces.
 - **Hold B** for a second to skip a cutscene or movie, also ones the game itself won't let you
   skip yet, including the opening.
 - **Two-player split screen** (co-op and versus) in widescreen.
