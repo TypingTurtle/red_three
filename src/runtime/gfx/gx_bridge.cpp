@@ -1400,6 +1400,79 @@ void waterExperimentEnd() {
     s_waterRestore.clear();
 }
 
+// --- versus: targets tagged by the other player's targeting computer ----------------------
+// The targeting computer reads the scene's alpha: each target is drawn with a tag in its alpha
+// (konst K3's blue, 0x40 -> alpha 0x80, on a craft and the ground under it; or K2's alpha,
+// pulsing) and the frame's alpha copy is coloured through palettes. In a split-screen match the
+// game sets those tags for the whole frame, not per half, so while one player looks through his
+// targeting computer the other player's craft carries them in its own half too. That half's glow
+// pass copies the EFB's alpha, blurs it and adds it back: a white haze over player 1's TIE and the
+// ground under it while player 2 holds his targeting computer (Sam, frames 2845 and 11566;
+// headless at 1.896: alpha 0x80-0x96 on ~1700 pixels around the TIE before the glow copy, about
+// none with the targeting computer closed - the same draws, TEV and textures, only K3's blue
+// differs). Sam's call: hide it. In the half without the targeting computer (its tint,
+// paletteFrameCopyDraw, drawn in this frame or the one before in the other half's viewport), a
+// draw that writes alpha (no constant alpha) with an alpha stage reading K3's blue or K2's alpha
+// is drawn with that konst value at 0, as untagged - unless a colour stage reads the same konst
+// register. Left alone: the targeting computer's own half (its tint needs the tags), single
+// player (a full-height viewport), every other draw. R2_KEEP_TC_GLOW=1: as the game draws it.
+#if defined(R2_GAME_GLRE64)
+u32 s_konst[8] = {};          // BP E0-E7 as last written as konst registers (K0-K3)
+u64 s_tcTintFrame = ~0ull;    // frame of the last targeting computer (or binoculars) tint
+float s_tcTintOriginY = 0.f;  // the viewport it was drawn in: which half
+u32 s_tcTagRestore[2] = {};   // konst writes that put the game's values back after the draw
+u32 s_tcTagRestores = 0;
+bool tcTagsBegin() {
+    static const bool keep = envFlag("R2_KEEP_TC_GLOW");
+    if (keep || s_tcTintFrame == ~0ull || s_frames - s_tcTintFrame > 1 || s_bpMask != 0xFFFFFF || !s_vpKnown) return false;
+    if (!((s_bp[0x41] >> 4) & 1) || ((s_bp[0x42] >> 8) & 1)) return false;  // alpha writes, no constant alpha
+    const float w = 2.f * std::abs(asFloat(s_xfVp[0])), h = 2.f * std::abs(asFloat(s_xfVp[1]));
+    if (w < 400.f || h < 200.f || h > 240.f) return false;  // a split screen's half (512 x 224)
+    if (std::abs(asFloat(s_xfVp[4]) - s_tcTintOriginY) < 100.f) return false;  // the targeting computer's half
+    const u32 stages = ((s_bp[0x00] >> 10) & 0xF) + 1;
+    bool k3b = false, k2a = false, k3c = false, k2c = false;
+    for (u32 st = 0; st < stages; st++) {
+        const u32 ksel = s_bp[0xF6 + st / 2] >> ((st & 1) ? 10 : 0);
+        const u32 kcsel = (ksel >> 4) & 0x1F, kasel = (ksel >> 9) & 0x1F;
+        const u32 cc = s_bp[0xC0 + 2 * st], ac = s_bp[0xC1 + 2 * st];
+        bool cKonst = false, aKonst = false;
+        for (int b = 0; b < 16; b += 4) cKonst |= ((cc >> b) & 0xF) == 0xE;
+        for (int b = 4; b < 16; b += 3) aKonst |= ((ac >> b) & 7) == 6;
+        if (cKonst) {  // K3: 0x0F and 0x13 + 4n; K2: 0x0E and 0x12 + 4n
+            k3c |= kcsel == 0x0F || (kcsel >= 0x10 && (kcsel & 3) == 3);
+            k2c |= kcsel == 0x0E || (kcsel >= 0x10 && (kcsel & 3) == 2);
+        }
+        if (aKonst) {
+            k3b |= kasel == 0x1B;
+            k2a |= kasel == 0x1E;
+        }
+    }
+    s_tcTagRestores = 0;
+    if (k3b && !k3c && (s_konst[7] & 0x7FF)) {  // E7: K3's blue (bits 0-10), green (12-22)
+        s_tcTagRestore[s_tcTagRestores++] = 0xE7000000u | (s_konst[7] & 0xFFFFFF);
+        bpFull(0xE7000000u | (s_konst[7] & 0xFFF800));
+    }
+    if (k2a && !k2c && ((s_konst[4] >> 12) & 0x7FF)) {  // E4: K2's red (bits 0-10), alpha (12-22)
+        s_tcTagRestore[s_tcTagRestores++] = 0xE4000000u | (s_konst[4] & 0xFFFFFF);
+        bpFull(0xE4000000u | (s_konst[4] & 0x8007FF));
+    }
+    if (!s_tcTagRestores) return false;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        logf("gfx", "versus: targeting computer tags drawn untagged in the other player's half (R2_KEEP_TC_GLOW=1: as the game draws them)");
+    }
+    return true;
+}
+void tcTagsEnd() {
+    for (u32 i = 0; i < s_tcTagRestores; i++) bpFull(s_tcTagRestore[i]);
+    s_tcTagRestores = 0;
+}
+#else
+bool tcTagsBegin() { return false; }
+void tcTagsEnd() {}
+#endif
+
 // --- screen-space 2D ---------------------------------------------------------------------
 // The targeting computer (cockpit view, Y) draws its orange screen as a 2D quad in 640x480
 // screen units at corners the game projected from 3D with the camera's own projection, which
@@ -1537,7 +1610,12 @@ void screenSpace2D() {
     bool want = ortho && ((s_screenSpaceWindow && asFloat(s_xfProj[0]) != 1.f) || s_screenSpaceAllWindow);
 #if defined(R2_GAME_GLRE64)
     static const bool noOverlayFix = envFlag("R2_NO_PALETTE_OVERLAY_SS");  // A/B: the old 4:3 layout
-    if (ortho && !want && !noOverlayFix) want = paletteFrameCopyDraw();
+    const bool tint = ortho && paletteFrameCopyDraw();
+    if (tint) {  // (tcTagsBegin)
+        s_tcTintFrame = s_frames;
+        s_tcTintOriginY = asFloat(s_xfVp[4]);
+    }
+    if (!want && !noOverlayFix) want = tint;
 #endif
     if (want == s_screenSpaceSent) return;
     s_screenSpaceSent = want;
@@ -2238,8 +2316,10 @@ void onCommand(const u8* p, u32 len) {
 #if defined(R2_GAME_GLRE64)
         const bool tcOutline = targetingOutlineBegin();
 #endif
+        const bool tcTags = tcTagsBegin();
         fifo::write_data(p, len);
         fifo::finish_draw();
+        if (tcTags) tcTagsEnd();
         if (water) waterExperimentEnd();
 #if defined(R2_GAME_GLRE64)
         if (tcOutline) targetingOutlineEnd();
@@ -2334,6 +2414,9 @@ void onCommand(const u8* p, u32 len) {
         s_bpMask = 0xFFFFFF;
         s_bp[reg] = v;
         s_bpValid.set(reg);
+#if defined(R2_GAME_GLRE64)
+        if (reg >= 0xE0 && reg <= 0xE7 && ((v >> 23) & 1)) s_konst[reg - 0xE0] = v;  // (also color registers)
+#endif
         if ((reg >= 0x80 && reg <= 0x9B) || (reg >= 0xA0 && reg <= 0xBB)) {
             const u32 idx = reg & 0x1F;
             if (idx < 0x1C) s_tex[(idx & 3) + (reg >= 0xA0 ? 4 : 0)].dirty = true;
