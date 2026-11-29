@@ -48,8 +48,23 @@ void noteAccess(const char* dev, u32 a, bool write, u32 v) {
         const u32 k = ((a & 0xFFFE) << 1) | (write ? 1u : 0u);
         if (s_seenIo[k]) return;
         s_seenIo[k] = true;
-    } else if (!s_seen.insert((a & ~1u) | (write ? 1u : 0u)).second) {
-        return;
+    } else {
+        // EFB peeks (0xC8xxxxxx): the game checks a new screen spot for every lens flare and glow,
+        // thousands a mission; only the first few are worth a line (issue #7: ~100 lines a second
+        // on a Steam Deck). R2_LOG_ALL_EFB=1 logs them all again.
+        if ((a >> 24) == 0xC8) {
+            static const bool all = getenv("R2_LOG_ALL_EFB") && *getenv("R2_LOG_ALL_EFB") == '1';
+            static u32 efbLogged = 0;
+            constexpr u32 kEfbLines = 16;
+            if (!all) {
+                if (efbLogged > kEfbLines) return;
+                if (efbLogged++ == kEfbLines) {
+                    logf("io", "first EFB reads: %u logged, the rest not (R2_LOG_ALL_EFB=1 logs them all)", kEfbLines);
+                    return;
+                }
+            }
+        }
+        if (!s_seen.insert((a & ~1u) | (write ? 1u : 0u)).second) return;
     }
     logf("io", "first %s of %s reg %08X (%08X)", write ? "write" : "read", dev, a, v);
 }
