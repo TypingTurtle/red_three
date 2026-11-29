@@ -1699,18 +1699,32 @@ void projected2D() {
 // radar's ring, the weapon box, the shield ring, the wingman D-pad's highlight, drawn with a
 // position matrix in pixel units that Aurora took for projected sprites), with the side of
 // their element for HUD-edge anchoring (1 = Aurora decides by the piece's extent).
+// Not the HUD (5): HUD anchoring moved any 2D draw clearly on one side to that edge, and it
+// stays on while the game is paused (the panels' flag stays set: hle_game_glre64.cpp,
+// hudEdgesFrame). The pause screen's objectives are a 4:3 list centred on 320 whose left part
+// lies past the anchoring threshold (centre < -0.45 NDC): at 1.9:1 the bullets went to the left
+// edge apart from their lines (Sam's 4096x2160 screenshot), or, where the lines' first glyphs
+// lie past it too (a run of glyphs keeps the scales of its first), the whole list did (the
+// Death Star, gx_frame_18433). The HUD's pieces are drawn inside hle_HudPanels' and
+// hle_HudElementDraw's brackets; other 2D goes to Aurora as not HUD: kept centred with the 4:3
+// layout whatever its extent (projected and screen-position sprites as before).
+// R2_HUD_EXTENT_ANYWHERE=1: the old placement (A/B).
 u8 s_hud2DSent = 0;
 void hud2D(u8 op, u32 count) {
+    static const bool extentAnywhere = envFlag("R2_HUD_EXTENT_ANYWHERE");
     const bool ortho = s_projKnown && s_xfProj[6] != 0;
     u8 want = 0;
     if (ortho && !s_projected2DWindow && !s_screenSpaceWindow && !s_screenSpaceAllWindow) {
         if (s_hudPieceWindow) want = s_hudPieceSide ? u8(1 + s_hudPieceSide) : 1;
         else if (additiveHudQuad(op, count)) want = 1;
+#if defined(R2_GAME_GLRE64)
+        else if (!s_hudPanelsWindow && !extentAnywhere) want = 5;
+#endif
     }
     if (want == s_hud2DSent) return;
     s_hud2DSent = want;
     static bool logged = false;
-    if (want && !logged) {
+    if (want && want != 5 && !logged) {
         logged = true;
         logf("wide", "HUD pieces laid out with the 4:3 HUD, not as screen or projected sprites");
     }

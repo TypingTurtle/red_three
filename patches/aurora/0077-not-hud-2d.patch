@@ -1,0 +1,92 @@
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 21d6575..8324928 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -145,7 +145,10 @@ extern "C" {
+  * (kept around the middle at their 4:3 shape, or at a screen edge with HUD anchoring). Followed by:
+  *   u8 0 = off (the default); 1 = on; 2, 3, 4 = on, and with HUD anchoring the piece belongs to
+  *      an element at the left edge, the right edge, the middle (moved with it whatever its own
+- *      extent: every piece of an element by the same offset); 1: its own extent decides
++ *      extent: every piece of an element by the same offset); 1: its own extent decides;
++ *      5 = off, and the draws are not part of the HUD: HUD anchoring leaves them centred with the
++ *      rest of the 4:3 layout whatever their extent (e.g. a pause screen's list at the left of its
++ *      4:3 area)
+  */
+ #define GX_AURORA_SET_HUD_2D 0x0048
+ 
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index f18efad..7bb8102 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -546,6 +546,12 @@ ProjScale letterbox_picture_scale(float k, float v) noexcept {
+ // viewport width (backgrounds, fades, letterbox bars, render-to-texture passes), which stretches.
+ // A screen-position sprite keeps its 4:3 shape around its own center, and its center goes where
+ // the scene's projection was moved: x' = x / k + cx (sx - 1 / k), likewise y with v.
++// R2_ANCHOR_LOG (Red Three): 2D pieces that HUD anchoring places by their extent (the first few)
++bool hud_anchor_log() noexcept {
++  static const bool on = std::getenv("R2_ANCHOR_LOG") != nullptr;
++  return on;
++}
++
+ ProjScale ortho_scale(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize, GXPrimitive prim, float k,
+                       float v) noexcept {
+   if (g_gxState.screenSpace2D) {
+@@ -644,10 +650,26 @@ ProjScale ortho_scale(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize,
+          : side == 2 ? ProjScale{1.f / k, 1.f / v, 1.f, 1.f - 1.f / k}
+                      : ProjScale{1.f / k, 1.f / v};
+   }
+-  if (g_gxState.hudAnchoring && minX >= 0.f && center > HudAnchorCenter) {
++  // Outside the HUD (GX_AURORA_SET_HUD_2D 5: the game's other 2D, e.g. a pause screen's lists)
++  // its extent decides nothing: it stays centred with the rest of the 4:3 layout.
++  const bool right = g_gxState.hudAnchoring && minX >= 0.f && center > HudAnchorCenter;
++  const bool left = g_gxState.hudAnchoring && maxX <= 0.f && center < -HudAnchorCenter;
++  if ((right || left) && hud_anchor_log()) { // (each kind of piece once)
++    static std::array<std::array<int, 5>, 256> seen{};
++    static u32 count = 0;
++    const std::array<int, 5> key{static_cast<int>(std::lround(minX * 100)), static_cast<int>(std::lround(maxX * 100)),
++                                 static_cast<int>(std::lround(minY * 100)), static_cast<int>(std::lround(maxY * 100)),
++                                 g_gxState.notHud ? 1 : 0};
++    if (count < seen.size() && std::find(seen.begin(), seen.begin() + count, key) == seen.begin() + count) {
++      seen[count++] = key;
++      Log.info("HUD anchoring by extent: x {:.3f}..{:.3f} y {:.3f}..{:.3f}, {} vertices: {}", minX, maxX, minY, maxY,
++               vtxCount, g_gxState.notHud ? "not HUD, kept centred" : right ? "right edge" : "left edge");
++    }
++  }
++  if (right && !g_gxState.notHud) {
+     return {1.f / k, 1.f / v, 1.f, 1.f - 1.f / k};
+   }
+-  if (g_gxState.hudAnchoring && maxX <= 0.f && center < -HudAnchorCenter) {
++  if (left && !g_gxState.notHud) {
+     return {1.f / k, 1.f / v, 1.f, 1.f / k - 1.f};
+   }
+   return {1.f / k, 1.f / v};
+@@ -1586,11 +1608,13 @@ void handle_aurora(ByteReader& reader) noexcept {
+     }
+   } else if (subCmd == GX_AURORA_SET_HUD_2D) {
+     const u8 mode = reader.read<u8>();
+-    const bool on = mode != 0;
++    const bool notHud = mode == 5;
++    const bool on = mode != 0 && !notHud;
+     const u8 side = mode >= 2 && mode <= 4 ? mode - 1 : 0;
+-    if (on != g_gxState.hud2D || side != g_gxState.hud2DSide) {
++    if (on != g_gxState.hud2D || side != g_gxState.hud2DSide || notHud != g_gxState.notHud) {
+       g_gxState.hud2D = on;
+       g_gxState.hud2DSide = side;
++      g_gxState.notHud = notHud;
+       g_gxState.dirty |= DirtyUniform; // (the next draw decides its scales again)
+     }
+   } else if (subCmd == GX_AURORA_SET_WIDENED_ASPECTS) {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 44046c3..bb9d379 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -402,6 +402,9 @@ struct GXState {
+   // side of the element they belong to (0 their own extent decides, 1 left, 2 right, 3 middle)
+   bool hud2D = false;
+   u8 hud2DSide = 0;
++  // Widescreen: 2D that is not part of the HUD (GX_AURORA_SET_HUD_2D 5): HUD anchoring leaves it
++  // where plain 2D goes, whatever its extent.
++  bool notHud = false;
+   // GX_AURORA_SET_SCREEN_SPACE_2D: orthographic draws in the target's own screen space
+   bool screenSpace2D = false;
+   // GX_AURORA_SET_FILL_SCREEN: draws stretched out to the target's edges, and the NDC shift
