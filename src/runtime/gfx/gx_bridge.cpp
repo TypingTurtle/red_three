@@ -1501,6 +1501,9 @@ float s_projected2DXY[2] = {}, s_projected2DSentXY[2] = {};
 constexpr u32 kHudPieceMagic = 0x5C5240;
 bool s_hudPieceWindow = false;
 u8 s_hudPieceSide = 0;  // its element's side: 1 left, 2 right, 3 middle (0: not given)
+// hle_HudPanels' bracket (Rebel Strike's HUD panels and their flashes)
+constexpr u32 kHudPanelsMagic = 0x5C5250;
+bool s_hudPanelsWindow = false;
 
 #if defined(R2_GAME_GLRE64)
 // Rebel Strike's on-foot binoculars and targeting computer: the scene's silhouettes go into the
@@ -1655,13 +1658,17 @@ void widenedAspectsInOrder() {
 // centred where the game put them, i.e. not drawn toward the middle by 1 / k as the rest of the
 // HUD - at 1.9:1 the arc sat about 1.4 ring radii left of the ring (Sam's gx_frame_34285 draw
 // #4218: corners x -0.945..-0.727, drawn at -0.835 instead of -0.587 under the ring). In Rebel
-// Strike's frame dumps every such quad that is not full-width is one of these HUD pieces, so
-// they go to Aurora as HUD 2D (GX_AURORA_SET_HUD_2D): laid out with the HUD exactly as plain 2D,
-// and moved to a screen edge with it (hud_edges). R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
+// Strike these HUD pieces are drawn inside the HUD's panels (hle_HudPanels' bracket), so those
+// go to Aurora as HUD 2D (GX_AURORA_SET_HUD_2D): laid out with the HUD exactly as plain 2D, and
+// moved to a screen edge with it (hud_edges). Other craft's engine glows are such quads too, drawn
+// with the scene: they stay screen-position sprites (as 8720d6a sent them, every quad that was not
+// full-width, the wingmen's glows were drawn toward the middle, off their nozzles).
+// R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
 #if defined(R2_GAME_GLRE64)
 bool additiveHudQuad(u8 op, u32 count) {
     static const bool off = envFlag("R2_HUD_GLOWS_AS_SPRITES");
-    if (off || (op & 0xF8) != 0x80 || count != 4 || !s_projKnown || s_xfProj[6] == 0) return false;
+    if (off || !s_hudPanelsWindow || (op & 0xF8) != 0x80 || count != 4 || !s_projKnown || s_xfProj[6] == 0)
+        return false;
     if (asFloat(s_xfProj[0]) != 1.f || asFloat(s_xfProj[2]) != 1.f || std::abs(asFloat(s_xfProj[1])) > 0.05f ||
         std::abs(asFloat(s_xfProj[3])) > 0.05f)
         return false;
@@ -2509,6 +2516,10 @@ void onCommand(const u8* p, u32 len) {
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFF8) == kHudPieceMagic) {
             s_hudPieceWindow = raw & 1;  // hle_HudElementDraw's bracket (the HUD's 4:3 panels)
             s_hudPieceSide = u8((raw >> 1) & 3);
+            return;
+        }
+        if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kHudPanelsMagic) {
+            s_hudPanelsWindow = raw & 1;  // hle_HudPanels' bracket
             return;
         }
         if (reg == kScreenSpaceMarker && (raw & 0xFFFFFE) == kScreenSpaceMagic) {

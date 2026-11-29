@@ -474,6 +474,21 @@ void hle_HudElementDraw(Ctx& c) {
     f_7F59E2D4_orig(c);
     gatherBp(0x7E5C5230);
 }
+
+// The HUD's 4:3 panels (0x7F59DC2C: radar, weapon box, shield ring, wingman D-pad) draw their
+// flashes - over the ring, the weapon box and the radar, the D-pad's highlight - as additive
+// quads under the identity orthographic projection, laid out for 4:3 like the pieces under them.
+// Other craft's engine glows are additive identity-orthographic quads too, but drawn with the
+// scene at points the game projected with its widened camera, where Aurora's screen-position
+// sprites (0013) keep their centres. 8720d6a sent every such quad as HUD 2D, which drew the
+// wingmen's glows toward the middle at 1.9:1, off their nozzles (Sam's Yavin gx_frame_3845:
+// draws #6666-6681, one/one blending, x up to 1.30). The panels bracket their draws for the
+// bridge (gfx/gx_bridge.cpp, hud2D): only additive quads inside go to Aurora as HUD 2D.
+void hle_HudPanels(Ctx& c) {
+    gatherBp(0x7E5C5251);
+    f_7F59DC2C_orig(c);
+    gatherBp(0x7E5C5250);
+}
 // --- Passcodes ---------------------------------------------------------------------------------
 // Options > Passcodes (0x7F5DB1C8, the screen's update): the 8 characters, zero-padded to 1 KiB,
 // go through SHA-1 1000 times (0x7F3F1180; each digest written back into the buffer after the

@@ -45,3 +45,7 @@ hle     GXSetTexCoordGen2
 # Widescreen: the aim reticles stay where the game projected them with its widened camera, with
 # their 4:3 shape (hle_game_glre64.cpp, gfx/gx_bridge.cpp: projected2D)
 hle     HudElementDraw
+
+# Widescreen: the HUD panels' additive flashes stay with the HUD; other additive 2D quads (the
+# engine glows) stay screen-position sprites (hle_game_glre64.cpp, gfx/gx_bridge.cpp: hud2D)
+hle     HudPanels
