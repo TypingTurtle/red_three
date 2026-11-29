@@ -38,14 +38,16 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 - A few spots may still show gaps or flicker at the screen's edges on wide screens (the opening
   behind Vader, a wall in Extraction from Ralltiir's opening, Dagobah's left edge).
 - On very wide screens, patches of distant ground can be missing (Yavin's lake at 21:9, the edge of
-  the versus Death Star map).
+  the versus Death Star map), and flying low over Yavin's river can cut a band out of the far
+  hillside.
 - Deception at Destrillion: engine glows can float beside the landing ships, and the sky can show
   rings of the scene.
 - Versus: a stormtrooper's targeting-computer highlight can lie on the ground beside him (Walker
   Rampage); Vader's TIE can glow for a second at the start of a dogfight if player 2 opens the
   targeting computer at once; an orange panel can show on the AT-ST cockpit's left wall.
 - In two-player split screen, the Naboo starfighter's cockpit view looks too wide.
-- The AT-ST's shots don't always land in the centre of its aiming reticle.
+- The red damage arc on foot sometimes points the wrong way.
+- The AT-ST's shots don't always land in the center of its aiming reticle.
 - Frame rates above 60 are turned off for now.
 
 ## What you need
@@ -134,7 +136,7 @@ Settings are in the launcher and in the in-game menu (F1).
 - **Graphics:** internal resolution, anti-aliasing and anisotropic filtering are on the Display
   page. HD texture packs in Dolphin's format load from the Mods page.
 - **Stick response:** Controls → Stick response. "GameCube" is the game's own curve, as on a
-  GameCube or in Dolphin; "Smooth" and "Linear" are gentler near the centre.
+  GameCube or in Dolphin; "Smooth" and "Linear" are gentler near the center.
 - **Sound:** set to stereo with the game's surround mixed in by default. The game's own Sound
   Settings (Mono / Stereo / Pro Logic II) still apply on top.
 - **Keys:** F1 menu, F11 or Alt+Enter fullscreen, F5 save state, F8 load state, F6/F7 change
