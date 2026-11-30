@@ -384,9 +384,34 @@ void diagStart() {
 
 u64 diagLastPresentTb() { return s_lastPresent.load(std::memory_order_relaxed); }
 
+// Benchmark CSV (R2_BENCH_CSV=<file>, test only): one line a presented frame - retrace count,
+// host time since the previous frame, the game thread's busy part of it (not waiting for an
+// event), the time spent presenting, and draws. Summarize with tools/bench/summarize.py.
+static void benchCsv(u32 draws, u64 presentTb, u64 now) {
+    static FILE* f = [] {
+        const char* p = getenv("R2_BENCH_CSV");
+        FILE* fp = p && *p ? fopen(p, "w") : nullptr;
+        if (fp) fputs("retrace,host_s,frame_us,busy_us,present_us,draws\n", fp);
+        return fp;
+    }();
+    if (!f) return;
+    static u64 last = 0, lastIdle = 0, first = 0;
+    if (!first) first = now;
+    if (last) {
+        const double us = 1e6 / double(kTbClock);
+        const u64 frame = now - last, idle = g_idleTb - lastIdle;
+        fprintf(f, "%u,%.3f,%.0f,%.0f,%.0f,%u\n", viRetraceCount(), double(now - first) / double(kTbClock), double(frame) * us,
+                double(frame > idle ? frame - idle : 0) * us, double(presentTb) * us, draws);
+        static u32 n = 0;
+        if (++n % 120 == 0) fflush(f);
+    }
+    last = now, lastIdle = g_idleTb;
+}
+
 void diagFramePresented(u32 draws, u64 presentTb) {
     const u64 now = tbHostNow();
     s_lastPresent.store(now, std::memory_order_relaxed);
+    benchCsv(draws, presentTb, now);
     PerfWindow& w = s_perf;
     if (!w.start) {
         w.start = w.last = now;

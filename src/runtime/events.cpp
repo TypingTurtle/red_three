@@ -230,6 +230,20 @@ static bool idleSkip(u64 now) {
     // Skipping a cinematic other than a movie (hle_game_glre64.cpp): nothing is shown, so every
     // wait jumps to the next event. A cutscene runs to its end by the clock - its streamed speech and music - so
     // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.
+    // Benchmark (R2_BENCH_UNCAP=1, test only): the 60 cap lifted without changing what a frame
+    // simulates. The guest clock jumps over every wait, so each frame still advances the game by
+    // one 59.94 Hz retrace of guest time, but frames come as fast as the host can make them;
+    // sound is muted (it can't keep pace). Off by default; never in normal play.
+    static const bool benchUncap = getenv("R2_BENCH_UNCAP") && atoi(getenv("R2_BENCH_UNCAP"));
+    if (benchUncap) {
+        static bool once = false;
+        if (!once) once = true, setAudioSpeed(64.0, true), logf("bench", "uncapped: every wait jumps to the next event, sound muted");
+        const u64 e = s_earliest.load();
+        if (e == ~0ull || e <= now) return false;
+        g_warpTb += e - now;
+        s_warp.fetch_add(e - now, std::memory_order_relaxed);
+        return true;
+    }
     if (cinematicSkip() && secondsSinceMovieRead() > 2.0) {  // (not through a movie: it starved its stream)
         const u64 e = s_earliest.load();
         if (e == ~0ull || e <= now) return false;
