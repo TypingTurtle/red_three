@@ -29,3 +29,5 @@
 7f59e2d4 HudElementDraw          # (element r3, its pixel offset record r4, colour r5, matrix r6, alpha f1): one HUD piece with the 2D transform at 0x8009EEAC (x, y NDC, then the pixel scales; set by 0x7F59E200)
 7f59dc2c HudPanels               # the HUD's 4:3 panels (radar, weapon box, shield ring and figure, wingman D-pad) and their additive flashes; from 0x7F3A8FF0 with its state at 0x7F863F50, only while +0x10 is set and +0x12 clear
 7f5b4298 TargetingHud            # the aim reticles and target markers (mode at +4 of its state): each piece placed by 0x7F59E200 at a point projected with the scene's camera, drawn with HudElementDraw (calls from 0x7F5B4298-0x7F5B59AC)
+# Graphics (the boot crash of v0.3)
+7f3b7324 GfxFifoSetup            # (FIFO size r3): the front end's new GX FIFO; hands the boot FIFO's memory to the VM (0x80007754)
