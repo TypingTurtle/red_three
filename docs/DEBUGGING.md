@@ -22,7 +22,8 @@ structures that keep coming up. The agents in `.claude/agents/` point here.
 - Useful switches: `R2_DETERMINISTIC=1`, `R2_DVD_LOG=1` (every disc read and its file),
   `R2_AUDIO_DUMP=<wav>` with `R2_NO_AUDIO=0`, `R2_WATCH=<addr>[,len]` with `R2_WATCH_BT=<n>`
   (who stores there), `R2_GX_LOG=1`, `R2_FINISH_NOW=1` (draw-done interrupts at once, the old
-  timing), `R2_NO_HOLD_SKIP=1`.
+  timing), `R2_NO_HOLD_SKIP=1`, `R2_SKIP_DIAG=1` (a cutscene's pause events as they change),
+  `R2_SKIP_STALL_TEST=1` (every held-B skip stalls: tests the 3 s safety net).
 - Frame dumps: `gx_frame_<n>.png` is the game's picture as rendered, `_screen.png` the same
   stretched as the screen shows it, `_efb<i>.png` each whole EFB read back, `.txt` every command.
 

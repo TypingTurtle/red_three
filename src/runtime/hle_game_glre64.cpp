@@ -30,6 +30,7 @@ constexpr int kSkipHz = 600;
 constexpr double kHoldSeconds = 1.0;
 constexpr int kFullFrames = 30;
 constexpr double kMaxSkip = 180.0;
+constexpr double kStallSeconds = 3.0;  // a skip that makes no progress for this long is called off (hleFrame)
 static bool s_skip = false;
 static bool s_skipMovie = false;  // skipping while a movie plays (ended from hleFrame)
 static u32 s_r13 = 0;              // the game's small-data base (from its camera update)
@@ -109,8 +110,10 @@ void hleFrame() {
     }
     const bool b = (padState(0).buttons & 0x0200) != 0 && !gfx::menuOpen();  // PAD_BUTTON_B
     static double held = 0;
+    static bool waitRelease = false;  // (after a cancelled skip: B let go before a new hold counts)
     if (!s_skip) {
-        held = cinematic && b ? held + real : 0;
+        if (waitRelease) waitRelease = b;
+        held = cinematic && b && !waitRelease ? held + real : 0;
         s_holdProgress = float(std::min(held / kHoldSeconds, 1.0));
         if (held >= kHoldSeconds) {
             s_skip = true;
@@ -130,7 +133,8 @@ void hleFrame() {
     static u32 pulse = 0;
     // (not through movies: A doesn't end them, and taps running on past a movie's end reached the
     // menus that came after it)
-    g_injectButtons = cinematic && !movie && (pulse++ % 12) < 4 ? 0x0100 : 0;  // PAD_BUTTON_A
+    static const bool stallTest = envFlag("R2_SKIP_STALL_TEST");  // (no taps either: hle_ViewportAspect)
+    g_injectButtons = cinematic && !movie && !stallTest && (pulse++ % 12) < 4 ? 0x0100 : 0;  // PAD_BUTTON_A
     static int fullFrames = 0;
     static double skipping = 0, lastReport = 0;
     fullFrames = cinematic ? 0 : fullFrames + 1;
@@ -146,8 +150,36 @@ void hleFrame() {
              s_sceneSeen && (s_sceneSeenFlags & 0x20000000u) ? " (time frozen)" : "", s_sceneSeen ? t : 0.f,
              gfx::lastFrameDraws(), std::min(secondsSinceMovieRead(), 999.0));
     }
-    if (fullFrames >= kFullFrames || skipping > kMaxSkip) {
-        logf("skip", "back to play after %.1f s%s", skipping, skipping > kMaxSkip ? " (time limit)" : "");
+    // The safety net: a skip that gets nowhere is called off. Progress is anything the skip waits
+    // on moving: the scene's clock, another scene, the picture's height, a movie streaming or a
+    // frame that is no longer a cinematic's. Nothing for kStallSeconds (and as many retraces as
+    // 1 s at kSkipHz, so a slow machine's few frames are not taken for a stall): every setting the
+    // skip changed goes back and the game plays on from where it is, as if B had never been held.
+    static u32 progScene = 0, progTime = 0, progLines = 0, stallFrames = 0;
+    static bool progMovie = false;
+    static double stalled = 0;
+    const bool progress = !stallTest && (s_sceneSeen != progScene || s_sceneSeenTime != progTime || lines != progLines ||
+                          movie != progMovie || !cinematic || secondsSinceMovieRead() < 1.0);
+    progScene = s_sceneSeen, progTime = s_sceneSeenTime, progLines = lines, progMovie = movie;
+    if (progress) stalled = 0, stallFrames = 0;
+    else stalled += real, stallFrames++;
+    const bool stall = stalled >= kStallSeconds && stallFrames >= u32(kSkipHz);
+    if (stall) {
+        float t = 0.f;
+        memcpy(&t, &s_sceneSeenTime, 4);
+        logf("skip", "no progress for %.1f s (scene %08X%s at frame %.0f): skip called off, back to play",
+             stalled, s_sceneSeen, s_sceneSeen && (s_sceneSeenFlags & 0x20000000u) ? " (time frozen)" : "", t);
+        gfx::toast("THIS PART CAN'T BE SKIPPED");
+        waitRelease = true;
+    }
+    if (stall || fullFrames >= kFullFrames || skipping > kMaxSkip) {
+        if (!stall) logf("skip", "back to play after %.1f s%s", skipping, skipping > kMaxSkip ? " (time limit)" : "");
+        stalled = 0;
+        stallFrames = 0;
+        progScene = progTime = progLines = 0;
+        progMovie = false;
+        held = 0;
+        s_holdProgress = 0.f;
         s_skip = false;
         s_skipMovie = false;
         g_injectButtons = 0;
@@ -231,7 +263,10 @@ void hle_ViewportAspect(Ctx& c) {
     }
     s_r13 = c.r[13];
     noteScene(c);
-    if (s_skip && !s_skipMovie) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
+    // (R2_SKIP_STALL_TEST=1: a skip that gets nowhere, to test hleFrame's safety net: the scene is
+    // not moved to its end, no A taps, and every skip counts as stalled)
+    static const bool stallTest = envFlag("R2_SKIP_STALL_TEST");
+    if (s_skip && !s_skipMovie && !stallTest) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
     if (lr != kCameraUpdateRet && lr != kSceneCameraRet) return;
     // R2_WIDE_CULLING=1: the camera update only; 2: 0x7F5BC93C too (it builds small render-to-
     // texture views - the crash came right after a 96x96 one)
@@ -791,9 +826,60 @@ static void hle_StreamReadDone(Ctx& c) {
     if (early && rd32(stream + 0x40) == kOurStop) wr32(stream + 0x40, 0);
 }
 
+// A scene's pause events. A real-time cutscene can stop its own clock (+0x1154 bit 0x20000000,
+// SetScenePaused 0x7F380848) until something it started is over: a page of text (the event made by
+// 0x7F3835E0, updated by 0x7F383450: an object of class 9, 0x23C bytes, whose update 0x7F2732E4
+// sets +0x158 once its last page is done) or an object of 0x1BC bytes (0x7F3852D0 / 0x7F3854B0:
+// +0x164 set when it is over). Each event looks its object up by handle (+0x10) every frame, and
+// once the object is over it deletes it and lets the scene's clock run. A skip can't move such a
+// scene to its end (endSkippedCutscene leaves frozen scenes alone), so while skipping the object
+// is marked over, as it marks itself at its end: the event then ends it and the scene runs on to
+// be skipped. Issue #8: Revenge on Yavin's opening sat at frame 0 for 16 s of a skip on a Steam
+// Deck. Not reproduced here (the mission select's carousel would not reach Yavin headless), so
+// the safety net in hleFrame is what guarantees the game comes back.
+// R2_SKIP_DIAG=1 logs each event's state as it changes.
+static u32 pausedObject(Ctx& c, u32 handle) {  // the game's handle lookup (0x7F2FC4E0)
+    const u32 r3 = c.r[3], lr = c.lr;
+    c.r[3] = handle;
+    c.lr = 0;
+    f_7F2FC4E0(c);
+    const u32 obj = c.r[3];
+    c.r[3] = r3;
+    c.lr = lr;
+    return obj >= 0x7E000000u && obj < 0x81800000u ? obj : 0;
+}
+
+static void pauseEventDiag(const char* what, u32 ev, u32 obj, u32 state, u32 ret) {
+    static const bool diag = envFlag("R2_SKIP_DIAG");
+    if (!diag) return;
+    static u32 last[2][4];
+    u32* l = last[what[0] == 'o'];
+    if (l[0] == ev && l[1] == obj && l[2] == state && l[3] == ret) return;
+    l[0] = ev, l[1] = obj, l[2] = state, l[3] = ret;
+    logf("skip", "pause event %08X (%s): object %08X, state %08X, %s", ev, what, obj, state, ret ? "waiting" : "done");
+}
+
+template <u32 kDoneOffset, void (*Orig)(Ctx&)>
+static void pauseEventUpdate(Ctx& c, const char* what) {
+    const u32 ev = c.r[3];
+    const u32 handle = rd32(ev + 0x10);
+    u32 obj = handle != 0xFFFFFFFFu ? pausedObject(c, handle) : 0;
+    if (obj && s_skip && !s_skipMovie && rd32(obj + kDoneOffset) == 0) {
+        logf("skip", "the scene waits on its %s (%08X): marked over for the skip", what, obj);
+        wr32(obj + kDoneOffset, 1);
+    }
+    const u32 state = obj ? rd32(obj + kDoneOffset) : 0;
+    Orig(c);
+    pauseEventDiag(what, ev, obj, state, c.r[3]);
+}
+static void hle_TextPauseUpdate(Ctx& c) { pauseEventUpdate<0x158, f_7F383450>(c, "text"); }
+static void hle_ObjectPauseUpdate(Ctx& c) { pauseEventUpdate<0x164, f_7F3854B0>(c, "object"); }
+
 void hleInit() {
     replaceFn(0x7F3E80A0u, hle_StreamReadDone);
     replaceFn(0x7F316454u, hle_ProgressLoad);
+    replaceFn(0x7F383450u, hle_TextPauseUpdate);    // (the scene's pause events: indirect calls)
+    replaceFn(0x7F3854B0u, hle_ObjectPauseUpdate);
 }
 
 void hleSaveState(state::Writer& w) { w.section("HLE "); }
