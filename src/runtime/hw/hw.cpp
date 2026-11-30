@@ -231,6 +231,11 @@ void onVi() {
     if (late < kViPeriod / 4) lateEma = lateEma * 0.9 + double(late) * 0.1;
     const u64 early = std::min(u64(lateEma), kViPeriod / 8);
     s_viDueTb = s_viFrameStartTb + kViPeriod - early;
+    if (benchUncap()) {  // (test only) the retrace waits for the game: events.cpp idleSkip
+        g_benchViWanted = s_viDueTb;
+        schedule(EV_VI, s_viDueTb + 60 * kTbClock);
+        return;
+    }
     schedule(EV_VI, s_viDueTb);
 }
 

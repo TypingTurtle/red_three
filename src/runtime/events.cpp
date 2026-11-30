@@ -217,6 +217,14 @@ u64 g_idleWaits = 0;  // R2_GX_LOG statistics
 u64 tbHostNow() { return tbNow() - s_warp.load(std::memory_order_relaxed); }
 
 u64 g_warpTb = 0;  // total idle skip (R2_GX_LOG / the session log)
+u64 g_benchViWanted = 0;  // R2_BENCH_UNCAP: when the held retrace would be due (hw.cpp onVi)
+// R2_BENCH_UNCAP=<retrace>: uncapped from that retrace on (1: from the start). Start it after
+// the mission has loaded: frames outrunning the game's own loader crashed a menu load (a guest
+// race between its load fiber and the main loop that 60 Hz pacing never exposes).
+bool benchUncap() {
+    static const u32 from = getenv("R2_BENCH_UNCAP") ? u32(atoi(getenv("R2_BENCH_UNCAP"))) : 0;
+    return from && viRetraceCount() >= from;
+}
 
 // Idle skip: while the game shows nothing new - the VI is off (a video mode switch) or no frame
 // has come for a while (loading at a cut into a cutscene) - and it only waits for the next timed
@@ -231,17 +239,26 @@ static bool idleSkip(u64 now) {
     // wait jumps to the next event. A cutscene runs to its end by the clock - its streamed speech and music - so
     // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.
     // Benchmark (R2_BENCH_UNCAP=1, test only): the 60 cap lifted without changing what a frame
-    // simulates. The guest clock jumps over every wait, so each frame still advances the game by
+    // simulates. The guest clock jumps over the wait for the next retrace, so each frame still advances the game by
     // one 59.94 Hz retrace of guest time, but frames come as fast as the host can make them;
     // sound is muted (it can't keep pace). Off by default; never in normal play.
-    static const bool benchUncap = getenv("R2_BENCH_UNCAP") && atoi(getenv("R2_BENCH_UNCAP"));
-    if (benchUncap) {
+    if (benchUncap()) {
         static bool once = false;
-        if (!once) once = true, setAudioSpeed(64.0, true), logf("bench", "uncapped: every wait jumps to the next event, sound muted");
+        if (!once) once = true, setAudioSpeed(1.0, true), logf("bench", "uncapped: retraces on demand, one a frame; sound muted (normal speed)");
+        // The retrace is held (hw.cpp onVi schedules it far ahead): it comes only when the game
+        // waits for it, so each frame sees exactly one retrace however long it took (the game's
+        // time step stays 1/59.94 s, as at full speed). Disc, ARAM and DSP completions keep
+        // their host-time pace (jumping over those too crashed a menu load: a guest race).
+        const u64 w = g_benchViWanted;
+        if (!w) return false;
         const u64 e = s_earliest.load();
-        if (e == ~0ull || e <= now) return false;
-        g_warpTb += e - now;
-        s_warp.fetch_add(e - now, std::memory_order_relaxed);
+        if (e != ~0ull && e < w && s_due[EV_VI] != e) return false;  // another event first
+        if (w > now) {
+            g_warpTb += w - now;
+            s_warp.fetch_add(w - now, std::memory_order_relaxed);
+        }
+        g_benchViWanted = 0;
+        schedule(EV_VI, tbNow());
         return true;
     }
     if (cinematicSkip() && secondsSinceMovieRead() > 2.0) {  // (not through a movie: it starved its stream)

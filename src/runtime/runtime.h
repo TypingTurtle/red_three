@@ -142,6 +142,8 @@ bool viIsFramebuffer(u32 addr);  // hw.cpp: has the VI been told to scan out thi
 void viSetRate(int fps);   // hw.cpp: retrace rate (60 = 59.94 Hz NTSC, or 90/120/144)
 double viRate();           // current retrace rate in Hz
 u32 viRetraceCount();      // retraces so far
+bool benchUncap();         // events.cpp: R2_BENCH_UNCAP=<retrace> (test only), retraces on demand from then on
+extern u64 g_benchViWanted;  // events.cpp/hw.cpp: the held retrace's due time
 std::string hwState();    // PI interrupts and the retrace, one line (freeze captures)
 std::string eventsState(); // the event table (freeze captures)
 std::string peState();     // hw.cpp: the PE's interrupt flags and queues (freeze captures)
