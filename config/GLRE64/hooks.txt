@@ -49,3 +49,7 @@ hle     HudElementDraw
 # Widescreen: the HUD panels' additive flashes stay with the HUD; other additive 2D quads (the
 # engine glows) stay screen-position sprites (hle_game_glre64.cpp, gfx/gx_bridge.cpp: hud2D)
 hle     HudPanels
+
+# Boot crash (v0.3): the boot GX FIFO's memory goes to the VM only after the switch to the new
+# FIFO; the GPU wait in between wrote commands over the VM's frame records (hle_game_glre64.cpp)
+hle     GfxFifoSetup

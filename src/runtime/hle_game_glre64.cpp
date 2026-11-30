@@ -875,6 +875,69 @@ static void pauseEventUpdate(Ctx& c, const char* what) {
 static void hle_TextPauseUpdate(Ctx& c) { pauseEventUpdate<0x158, f_7F383450>(c, "text"); }
 static void hle_ObjectPauseUpdate(Ctx& c) { pauseEventUpdate<0x164, f_7F3854B0>(c, "object"); }
 
+// The front end's graphics FIFO switch (0x7F3B7324, FIFO size r3, from 0x7F313584 about 13 s
+// into the boot): the game hands the boot FIFO's memory (GXGetFifoBase(GXGetCPUFifo()), 0x10200
+// bytes) to its virtual memory as a fourth pool of frames (0x80007754, which writes the pool's
+// frame records into the last 0x1760 bytes of that memory) and only then moves the CPU and GP
+// to a new FIFO (0x7F3B7528). In between, 0x7F3B7528 waits for the GPU (0x80009E08: a draw done
+// and a flush through the old FIFO), and those commands land wherever the old FIFO's write
+// pointer is. When that is on the records (about half of Sam's boots at his window size, where the
+// write pointer sat 12 bytes into a burst; never in 11 boots with other offsets), a record's
+// frame became 0: the pager later mapped the loader's output page 0x7E549000 to physical page 0,
+// the inflate wrote 172.0 over OSCurrentContext (0x800000D4), and the next interrupt saved
+// the registers to 0x432C0000 ("guest write of unmapped address 432C0000", v0.3). The memory now
+// goes to the VM after the switch, when nothing writes there any more.
+void hle_GfxFifoSetup(Ctx& c) {
+    // the original's frame (stwu -0x10, r30 r31 at +8, LR at +0x14), for backtraces
+    const u32 lr = c.lr, sp = c.r[1];
+    c.r[1] = sp - 0x10;
+    wr32(c.r[1], sp);
+    wr32(c.r[1] + 8, c.r[30]);
+    wr32(c.r[1] + 0xC, c.r[31]);
+    wr32(sp + 4, lr);
+    u32 size = c.r[3];
+    c.lr = 0x7F3B7340u;
+    f_7F6360A0(c);  // GXGetCPUFifo
+    wr32(c.r[13] - 0x7AE0, c.r[3]);
+    c.lr = 0x7F3B734Cu;
+    f_7F635D44(c);  // GXGetFifoBase
+    const u32 oldBase = c.r[3];
+    constexpr u32 kFifoState = 0x7F840000u - 0x7ED4u;  // the new FIFO object
+    c.r[3] = kFifoState, c.r[4] = 0x80;
+    c.lr = 0x7F3B7364u;
+    f_8003D410(c);
+    c.r[3] = 0x7F840000u - 0x7E54u, c.r[4] = 0x80;
+    c.lr = 0x7F3B7374u;
+    f_8003D410(c);
+    size = (size + 0x1F) & ~0x1Fu;
+    c.r[3] = size + 0x40, c.r[4] = 0xE;
+    c.lr = 0x7F3B7388u;
+    f_80004330(c);  // the new FIFO's memory
+    const u32 mem = c.r[3];
+    wr32(c.r[13] - 0x7ADC, mem);
+    c.r[3] = kFifoState, c.r[4] = mem, c.r[5] = size;
+    c.lr = 0x7F3B73A0u;
+    f_7F6357F8(c);  // GXInitFifoBase
+    c.r[3] = kFifoState, c.r[4] = size - 0x4000, c.r[5] = size - 0x10000;
+    c.lr = 0x7F3B73B0u;
+    f_7F6358D4(c);  // watermarks
+    c.r[3] = kFifoState;
+    c.lr = 0x7F3B73B8u;
+    f_7F3B7528(c);  // waits for the GPU, then the CPU and GP use the new FIFO
+    // (moved here from before the FIFO setup)
+    static int logged = 0;
+    if (logged++ < 4) logf("game", "boot FIFO %08X+10200 goes to the VM after the switch to %08X", oldBase, mem);
+    c.r[3] = oldBase, c.r[4] = 0x10200;
+    c.lr = 0x7F3B7358u;
+    f_80007754(c);
+    wr32(c.r[13] - 0x7AD8, size);
+    wr32(c.r[13] - 0x7AD0, 1);
+    c.r[30] = rd32(c.r[1] + 8);
+    c.r[31] = rd32(c.r[1] + 0xC);
+    c.r[1] = sp;
+    c.lr = lr;
+}
+
 void hleInit() {
     replaceFn(0x7F3E80A0u, hle_StreamReadDone);
     replaceFn(0x7F316454u, hle_ProgressLoad);
