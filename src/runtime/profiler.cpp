@@ -387,11 +387,13 @@ u64 diagLastPresentTb() { return s_lastPresent.load(std::memory_order_relaxed); 
 // Benchmark CSV (R2_BENCH_CSV=<file>, test only): one line a presented frame - retrace count,
 // host time since the previous frame, the game thread's busy part of it (not waiting for an
 // event), the time spent presenting, and draws. Summarize with tools/bench/summarize.py.
+extern bool g_benchCsv;     // events.cpp: R2_BENCH_CSV set
+extern u64 g_idleByEv[];    // events.cpp: idle time by the event waited for
 static void benchCsv(u32 draws, u64 presentTb, u64 now) {
     static FILE* f = [] {
         const char* p = getenv("R2_BENCH_CSV");
         FILE* fp = p && *p ? fopen(p, "w") : nullptr;
-        if (fp) fputs("retrace,host_s,frame_us,busy_us,present_us,draws\n", fp);
+        if (fp) fputs("retrace,host_s,frame_us,busy_us,present_us,draws,idle_vi_us,idle_ai_us,idle_dsp_us,idle_di_us,idle_aram_us,idle_other_us\n", fp);
         return fp;
     }();
     if (!f) return;
@@ -400,8 +402,13 @@ static void benchCsv(u32 draws, u64 presentTb, u64 now) {
     if (last) {
         const double us = 1e6 / double(kTbClock);
         const u64 frame = now - last, idle = g_idleTb - lastIdle;
-        fprintf(f, "%u,%.3f,%.0f,%.0f,%.0f,%u\n", viRetraceCount(), double(now - first) / double(kTbClock), double(frame) * us,
-                double(frame > idle ? frame - idle : 0) * us, double(presentTb) * us, draws);
+        static u64 lastEv[EV_COUNT] = {};
+        u64 d[EV_COUNT];
+        for (int i = 0; i < EV_COUNT; i++) d[i] = g_idleByEv[i] - lastEv[i], lastEv[i] = g_idleByEv[i];
+        const u64 other = d[EV_DEC] + d[EV_SI] + d[EV_EXI0] + d[EV_EXI1] + d[EV_EXI2];
+        fprintf(f, "%u,%.3f,%.0f,%.0f,%.0f,%u,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f\n", viRetraceCount(), double(now - first) / double(kTbClock),
+                double(frame) * us, double(frame > idle ? frame - idle : 0) * us, double(presentTb) * us, draws, double(d[EV_VI]) * us,
+                double(d[EV_AI]) * us, double(d[EV_DSP]) * us, double(d[EV_DI]) * us, double(d[EV_ARAM]) * us, double(other) * us);
         static u32 n = 0;
         if (++n % 120 == 0) fflush(f);
     }

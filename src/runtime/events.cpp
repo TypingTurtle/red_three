@@ -218,6 +218,8 @@ u64 tbHostNow() { return tbNow() - s_warp.load(std::memory_order_relaxed); }
 
 u64 g_warpTb = 0;  // total idle skip (R2_GX_LOG / the session log)
 u64 g_benchViWanted = 0;  // R2_BENCH_UNCAP: when the held retrace would be due (hw.cpp onVi)
+bool g_benchCsv = getenv("R2_BENCH_CSV") && *getenv("R2_BENCH_CSV");
+u64 g_idleByEv[EV_COUNT] = {};  // (R2_BENCH_CSV) the game thread's waits by the event waited for
 // R2_BENCH_UNCAP=<retrace>: uncapped from that retrace on (1: from the start). Start it after
 // the mission has loaded: frames outrunning the game's own loader crashed a menu load (a guest
 // race between its load fiber and the main loop that 60 Hz pacing never exposes).
@@ -252,7 +254,15 @@ static bool idleSkip(u64 now) {
         const u64 w = g_benchViWanted;
         if (!w) return false;
         const u64 e = s_earliest.load();
-        if (e != ~0ull && e < w && s_due[EV_VI] != e) return false;  // another event first
+        if (e != ~0ull && e < w && s_due[EV_VI] != e) {  // another event first
+            // the audio interrupts (AI DMA blocks, the DSP's mixes) come every few ms of guest
+            // time: waiting for them at host pace held uncapped frames near 68 fps on Sam's PC.
+            // Sound is muted, so they jump too; disc, ARAM and the rest keep their pace.
+            if (e <= now || (s_due[EV_AI] != e && s_due[EV_DSP] != e)) return false;
+            g_warpTb += e - now;
+            s_warp.fetch_add(e - now, std::memory_order_relaxed);
+            return true;
+        }
         if (w > now) {
             g_warpTb += w - now;
             s_warp.fetch_add(w - now, std::memory_order_relaxed);
@@ -294,8 +304,16 @@ void idleWait(Ctx& c, u32 pc) {
         g_idleWaits++;
         // The timer thread signals when an event is due; the timeout only bounds a missed wake.
         const u64 t0 = tbNow();
+        int kind = -1;  // what the wait is for (the benchmark CSV's idle breakdown)
+        if (g_benchCsv) {
+            const u64 e = s_earliest.load();
+            for (int id = 0; id < EV_COUNT && e != ~0ull; id++)
+                if (s_due[id] == e) { kind = id; break; }
+        }
         waitGuest(4);
-        g_idleTb += tbNow() - t0;  // (the session log's "game thread busy")
+        const u64 dt = tbNow() - t0;
+        g_idleTb += dt;  // (the session log's "game thread busy")
+        if (kind >= 0) g_idleByEv[kind] += dt;
     }
     poll(c, pc);
 }

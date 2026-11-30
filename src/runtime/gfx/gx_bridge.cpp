@@ -1052,6 +1052,9 @@ void prepareCopy(u32 cp) {
 // build/gx_frame_<frame>.txt
 u64 s_dumpAtTb = 0;   // R2_GX_DUMP=t<seconds>[;t<seconds>...][,<count>]: frames after those times
 std::vector<u64> s_dumpTimes;
+// R2_GX_DUMP=r<retrace>[;r<retrace>...][,<count>]: the frames presented once that many retraces have
+// passed (the same game moment in every run and on every machine, also with R2_BENCH_UNCAP)
+bool s_dumpByRetrace = false;
 u64 s_dumpLast = ~0ull;
 // indexed XF loads seen in the dump: their memory is printed again when the dump closes, to
 // compare what the GP read with what the CPU had written by the end of the frame
@@ -2382,7 +2385,7 @@ namespace {
 void onCommand(const u8* p, u32 len) {
     if (!s_peekPending.empty()) [[unlikely]] flushPeeks();
     ensureFrame();
-    if (s_dumpAtTb && tbNow() >= s_dumpAtTb && !s_dump) [[unlikely]] {
+    if (s_dumpAtTb && (s_dumpByRetrace ? u64(viRetraceCount()) : tbNow()) >= s_dumpAtTb && !s_dump) [[unlikely]] {
         s_dumpAtTb = 0;
         if (!s_dumpTimes.empty()) {
             s_dumpAtTb = s_dumpTimes.front();
@@ -2885,7 +2888,16 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     s_testClear = envFlag("R2_GFX_TEST");
     if (const char* d = getenv("R2_GX_DUMP")) {
         char* end = nullptr;
-        if (*d == 't') {
+        if (*d == 'r') {
+            s_dumpByRetrace = true;
+            end = const_cast<char*>(d);
+            while (*end == 'r') {
+                s_dumpTimes.push_back(strtoull(end + 1, &end, 10));
+                if (*end == ';' || *end == '+') end++;
+            }
+            s_dumpAtTb = s_dumpTimes.front();
+            s_dumpTimes.erase(s_dumpTimes.begin());
+        } else if (*d == 't') {
             end = const_cast<char*>(d);
             while (*end == 't') {
                 s_dumpTimes.push_back(u64(strtod(end + 1, &end) * double(kTbClock)));
