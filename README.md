@@ -4,7 +4,7 @@
 
 Red Three runs **Star Wars: Rogue Squadron III – Rebel Strike** (GameCube, USA) natively on PC.
 It's a static recompilation: when you build it, the game's machine code is translated from your
-own disc into C++ and compiled into a Windows or Linux program.
+own disc into C++ and compiled into a Windows, Linux or macOS program.
 
 It isn't an emulator. This repository contains no game code or data; that all comes from your
 disc at build time.
@@ -57,7 +57,10 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 - Python 3.
 - **Windows:** Visual Studio 2022 Build Tools with the C++ workload and its Clang tools, CMake
   3.25 or newer, Ninja.
-- **Linux:** clang, lld, CMake 3.25 or newer, Ninja, and SDL3's build dependencies.
+- **Linux:** clang, lld, CMake 3.25 or newer, Ninja, and SDL3's build dependencies (with
+  `libusb-1.0-0-dev`, or GameCube controller adapters won't work).
+- **macOS (Apple Silicon only):** Xcode's command line tools, CMake 3.25 or newer, Ninja
+  (`brew install cmake ninja`).
 
 ## Building
 
@@ -92,14 +95,27 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
    tools/build_linux.sh --disc "<path to your disc image>" --build-dir build/rs -DR2_GAME=GLRE64 -DR2_EXTRA_CODE=<full path to rescode>
    ```
 
+   macOS:
+
+   ```bash
+   tools/build_macos.sh --disc "<path to your disc image>" --build-dir build/macos -DR2_GAME=GLRE64 -DR2_EXTRA_CODE=<full path to rescode>
+   ```
+
    The first build takes 30 minutes or more. Later builds only rebuild what changed.
 
-4. Run `build\rs\red_three.exe` (Windows) or `build/rs/red_three` (Linux). The launcher asks for
-   your disc image the first time.
+4. Run `build\rs\red_three.exe` (Windows), `build/rs/red_three` (Linux) or
+   `build/macos/Red Three.app` (macOS). The launcher asks for your disc image the first time.
 
 The C++ a build generates from your disc goes into `build/`. Don't commit or share it.
 
 Without `-DR2_GAME=GLRE64` you get Red Two for Rogue Leader instead.
+
+### macOS
+
+The macOS build is new and has had little testing. It needs an Apple Silicon Mac with macOS 13
+or newer; everything it uses is linked in, so nothing else has to be installed. Save states
+only load in the session that made them. Settings, saves and logs are in
+`~/Library/Application Support/Red Three/`.
 
 ### Steam Deck
 
@@ -128,6 +144,12 @@ Settings are in the launcher and in the in-game menu (F1).
 - **Controllers:** Xbox and PlayStation controllers and most others work. On an Xbox controller
   the face buttons match by letter (Xbox B is GameCube B). Buttons can be remapped on the
   Controls page.
+- **GameCube controller adapter:** Nintendo's adapter (WUP-028) and others in its mode work as
+  up to four controllers with real analog triggers. A GameCube controller has no Back button:
+  **Start + Z** opens and closes the menu, and L / R switch its tabs. On Windows the adapter
+  needs the WinUSB driver (installed with Zadig, as for Dolphin). On Linux without Steam's
+  udev rules, copy `res/linux/60-gamecube-adapter.rules` to `/etc/udev/rules.d/`. On macOS it
+  works next to GCAdapterDriver, the driver Dolphin users install.
 - **Keyboard:** WASD or the arrow keys fly, Space is A, Left Shift is B, E is X, Q is Y, R is Z,
   1 and 2 are the L and R triggers, Enter is Start, T/F/G/H are the D-pad and I/J/K/L the C-stick.
 - **Co-op and versus:** plug in a second controller and it plays player 2. To use the keyboard
@@ -150,7 +172,8 @@ Open an issue with:
 - what happened, and where in the game
 - a screenshot if it's a graphics problem
 - the session log from that run: `user\logs` next to `red_three.exe` on Windows,
-  `~/.local/share/Red Three/logs` on Linux
+  `~/.local/share/Red Three/logs` on Linux, `~/Library/Application Support/Red Three/logs` on
+  macOS
 
 ## Legal
 
@@ -178,10 +201,13 @@ authors, so please report Red Three problems here, not to them.
 
 Taken from other projects after Red Three forked, with thanks:
 
-- \* **[Red Two](https://github.com/gminustwo/red_two)** (gminustwo, rengar-91948):
+- \* **[Red Two](https://github.com/gminustwo/red_two)** (gminustwo, rengar-91948, mbousendorfer, marinohardin):
   - ARAM is 16 MiB, as on a GameCube; the SDK's size check no longer misreads it (Red Two issue
     #57, commit `e80431a`; the same rule as Dolphin's).
   - Renderer: texture matrices loaded at any row (`1dc6989`), unknown blend logic ops drawn as a
     copy instead of stopping (`db4d14f`), and ripple offsets in stages that sample no texture
     (water reflections, Red Two issue #60, `d88b057`).
-
+  - The macOS (Apple Silicon) port (Red Two pull request #35 by mbousendorfer, commits `8864a79`,
+    `dc70351`, `90d45ee`).
+  - GameCube controller adapter support on macOS and GameCube controllers in the menu (Red Two
+    pull request #76 by marinohardin).
