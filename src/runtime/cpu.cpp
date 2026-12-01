@@ -92,11 +92,12 @@ static u32 s_watchValLo = 0, s_watchValHi = 0;  // R2_WATCH_VALUE: 32-bit stores
 static double s_watchValFrom = 0;
 static u32 s_watchValMinAddr = 0;
 bool g_watch = false;
-// R2_PERF_S2D=1 (perf test switch, off by default): s2d's fast path (ctx.h). * Ported from Red Two
-// (fdee314, MIT, Copyright (c) 2026 fhclimited).
+// s2d's fast path (ctx.h), on by default since Dec 1: checked bit for bit against the careful path
+// for all 2^32 inputs (0 differences), and 17% of the game thread in Trials of a Jedi on Sam's PC.
+// R2_PERF_S2D=0 turns it off. * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited).
 bool g_perfS2d = [] {
     const char* v = getenv("R2_PERF_S2D");
-    return v && *v && strcmp(v, "0") != 0;
+    return !(v && *v && strcmp(v, "0") == 0);
 }();
 
 void debugInit() {
