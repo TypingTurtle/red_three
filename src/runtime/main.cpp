@@ -10,6 +10,7 @@
 #else
 #include <cxxabi.h>
 #include <dirent.h>
+#include <fcntl.h>
 #ifdef __ANDROID__
 // Android: SDL's Java activity loads libmain.so and calls SDL_main (main below, renamed)
 #include <android/log.h>
@@ -218,8 +219,11 @@ void restartGame(bool toLauncher) {
     fflush(stderr);
     // The new image would inherit every descriptor not marked close-on-exec: the window
     // system's socket (the old window would stay until the new process ends), the GPU's and
-    // input devices. Those close; pipes stay (an AppImage's runtime keeps its mount alive
-    // through one), and so do files (the log).
+    // input devices. Those are marked close-on-exec; pipes stay (an AppImage's runtime keeps its
+    // mount alive through one), and so do files (the log). Not closed here: Aurora's render
+    // worker may still be presenting the last frame, and with the GPU's descriptors closed under
+    // it the driver failed (Steam Deck: AcquireNextImage, VK_ERROR_OUT_OF_DEVICE_MEMORY, a fatal
+    // device loss instead of the restart). execv ends the other threads before it closes them.
     if (DIR* d = opendir("/proc/self/fd")) {
         std::vector<int> close;
         while (dirent* e = readdir(d)) {
@@ -232,7 +236,7 @@ void restartGame(bool toLauncher) {
             if (!strncmp(target, "socket:", 7) || !strncmp(target, "/dev/", 5)) close.push_back(fd);
         }
         closedir(d);
-        for (int fd : close) ::close(fd);
+        for (int fd : close) fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
     }
     if (s_argv && !s_restartProgram.empty()) {  // (an updated AppImage: the new file, not this mount)
         std::vector<char*> args;
