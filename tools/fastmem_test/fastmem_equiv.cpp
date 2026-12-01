@@ -25,15 +25,9 @@ u8* g_base = nullptr;
 volatile u32 g_irqPending = 0;
 bool g_watch = false;
 bool g_trace = false;
-#ifdef R2_FAST_MEM
-u8 g_gxPipe[64];
-u32 g_gxPipeLen = 0;
-u64 g_gxPipeBytes = 0;
-#else
 static u8 g_gxPipe[64];
 static u32 g_gxPipeLen = 0;
 static u64 g_gxPipeBytes = 0;
-#endif
 
 static Ctx s_ctx;
 static bool s_quiet = false;  // bench: no burst logs
@@ -81,12 +75,12 @@ u8* physPtr(u32 phys, u32 len) {
     printf("ioRead %08X/%d -> %08X\n", a, size, v);
     return v;
 }
-[[gnu::noinline]] static void gxFifoWrite(u32 v, int size);
+[[gnu::noinline]] void gxFifoWrite(u32 v, int size);
 [[gnu::noinline]] void ioWrite(u32 a, u32 v, int size) {  // (out of line, as hw.cpp is)
     if ((a & 0xFFFFFFF8u) == 0xCC008000u) return gxFifoWrite(v, size);
     printf("ioWrite %08X/%d = %08X\n", a, size, v);
 }
-[[gnu::noinline]] static void gxFifoWrite(u32 v, int size) {  // as gx_fifo.cpp
+[[gnu::noinline]] void gxFifoWrite(u32 v, int size) {  // as gx_fifo.cpp
     {
         g_gxPipeBytes += u32(size);
         u8* d = g_gxPipe + g_gxPipeLen;
