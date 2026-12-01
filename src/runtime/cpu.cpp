@@ -129,6 +129,9 @@ void debugInit() {
         if (end && *end == ',') s_watchValMinAddr = u32(strtoul(end + 1, nullptr, 16));
         g_watch = true;
     }
+#ifndef R2_STORE_WATCH
+    if (g_watch) logf("watch", "built with R2_NO_STORE_WATCH: guest stores are not watched, only DMA/HLE writes");
+#endif
 }
 
 // R2_WATCH_PTR (main.cpp): the watched range follows a pointer the game keeps

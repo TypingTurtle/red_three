@@ -39,10 +39,29 @@ void ioWrite(u32 a, u32 v, int size);
 
 // --- VM region (vm.cpp) --------------------------------------------------------------------
 constexpr u32 kVmStart = 0x7E000000u, kVmLen = 0x02000000u;
-extern u8* g_vmRead[kVmLen >> 12];   // host page for reads (null: walk the page table)
-extern u8* g_vmWrite[kVmLen >> 12];  // host page for writes (null: walk, set C, check PP)
 u8* vmMiss(u32 a, bool write);       // may run the game's page fault handler
 inline bool isVm(u32 a) { return a - kVmStart < kVmLen; }
+inline bool crossesPage(u32 a, u32 n) { return ((a & 0xFFF) + n) > 0x1000; }
+u32 rdSplit(u32 a, int n);   // VM access crossing a page: byte by byte
+void wrSplit(u32 a, u32 v, int n);
+
+// R2_STORE_WATCH (on unless R2_NO_STORE_WATCH): guest stores test g_watch for R2_WATCH,
+// R2_WATCH_VALUE and R2_WATCH_PTR. Without it those report DMA/HLE writes only.
+#ifndef R2_NO_STORE_WATCH
+#define R2_STORE_WATCH 1
+#endif
+#ifdef R2_STORE_WATCH
+#define R2_WATCH_STORE(a, v, n) \
+    do {                        \
+        if (g_watch) [[unlikely]] watchStore(a, v, n); \
+    } while (0)
+#else
+#define R2_WATCH_STORE(a, v, n) ((void)0)
+#endif
+
+#ifndef R2_FAST_MEM
+extern u8* g_vmRead[kVmLen >> 12];   // host page for reads (null: walk the page table)
+extern u8* g_vmWrite[kVmLen >> 12];  // host page for writes (null: walk, set C, check PP)
 inline u8* vmr(u32 a) {
     u8* p = g_vmRead[(a - kVmStart) >> 12];
     if (!p) [[unlikely]] p = vmMiss(a, false);
@@ -56,11 +75,13 @@ inline u8* vmw(u32 a) {
 // host pointer for an access of n bytes that does not cross a 4 KiB page
 inline u8* hpr(u32 a) { return isVm(a) ? vmr(a) : g_base + a; }
 inline u8* hpw(u32 a) { return isVm(a) ? vmw(a) : g_base + a; }
-inline bool crossesPage(u32 a, u32 n) { return ((a & 0xFFF) + n) > 0x1000; }
-u32 rdSplit(u32 a, int n);   // VM access crossing a page: byte by byte
-void wrSplit(u32 a, u32 v, int n);
 
 inline u8* hp(u32 a) { return g_base + a; }
+// the TLB's host address for VM address a, or null when the page is not cached (never faults)
+inline u8* vmCached(u32 a, bool write) {
+    u8* p = (write ? g_vmWrite : g_vmRead)[(a - kVmStart) >> 12];
+    return p ? p + (a & 0xFFF) : nullptr;
+}
 
 inline u32 rd8(u32 a) {
     if (isIo(a)) [[unlikely]] return ioRead(a, 1);
@@ -80,30 +101,192 @@ inline u32 rd32(u32 a) {
     memcpy(&v, hpr(a), 4);
     return __builtin_bswap32(v);
 }
-inline u64 rd64(u32 a) { return (u64(rd32(a)) << 32) | rd32(a + 4); }
 inline void wr8(u32 a, u32 v) {
-    if (g_watch) [[unlikely]] watchStore(a, v, 1);
+    R2_WATCH_STORE(a, v, 1);
     if (isIo(a)) [[unlikely]] return ioWrite(a, v & 0xFF, 1);
     *hpw(a) = u8(v);
 }
 inline void wr16(u32 a, u32 v) {
-    if (g_watch) [[unlikely]] watchStore(a, v, 2);
+    R2_WATCH_STORE(a, v, 2);
     if (isIo(a)) [[unlikely]] return ioWrite(a, v & 0xFFFF, 2);
     if (isVm(a) && crossesPage(a, 2)) [[unlikely]] return wrSplit(a, v, 2);
     u16 s = __builtin_bswap16(u16(v));
     memcpy(hpw(a), &s, 2);
 }
 inline void wr32(u32 a, u32 v) {
-    if (g_watch) [[unlikely]] watchStore(a, v, 4);
+    R2_WATCH_STORE(a, v, 4);
     if (isIo(a)) [[unlikely]] return ioWrite(a, v, 4);
     if (isVm(a) && crossesPage(a, 4)) [[unlikely]] return wrSplit(a, v, 4);
     v = __builtin_bswap32(v);
     memcpy(hpw(a), &v, 4);
 }
+#else
+// R2_FAST_MEM (CMake option, the same for the runtime and the generated code: the VM tables
+// below have other names than the default build's, so a mix does not link).
+//  - Guest memory sits at a fixed address (memory.cpp refuses to start anywhere else): a
+//    constant instead of a load of g_base, which the compiler must reload after every guest
+//    store (a store through a u8* may change any global).
+//  - The VM software TLB holds host-minus-guest deltas indexed by the guest page number over the
+//    whole 4 GiB (only the VM's 8192 entries are ever touched; the rest stays untouched .bss):
+//    a hit is shift, load, test, access at delta + a. 0 is "not cached" (a real delta never is:
+//    frames are at kGuestBase + 0x80000000 + frame, VM pages at 0x7E000000-0x7FFFFFFF).
+//  - Misses and page-crossing VM accesses go to one out-of-line function per size and
+//    direction (vm.cpp), which does exactly what the default build's inline code does.
+// The entries are filled and cleared by vm.cpp exactly as g_vmRead/g_vmWrite are (same
+// permissions, same C-bit rule: a write entry exists only once C is set and PP allows writes).
+constexpr u64 kGuestBase = 0x0000020000000000ull;
+#define R2_GMEM (reinterpret_cast<u8*>(::rt::kGuestBase))
+#define R2_VMP(d, a) reinterpret_cast<u8*>((d) + intptr_t(a))
+extern intptr_t g_vmReadDelta[1u << 20];   // by guest page (a >> 12); 0: walk the page table
+extern intptr_t g_vmWriteDelta[1u << 20];  // 0: walk, set C, check PP
+[[gnu::noinline]] u32 vmRdSlow(u32 a, int n);           // miss or page crossing
+[[gnu::noinline]] void vmWrSlow(u32 a, u32 v, int n);
+
+inline u8* vmr(u32 a) {
+    const intptr_t d = g_vmReadDelta[a >> 12];
+    if (!d) [[unlikely]] return vmMiss(a, false) + (a & 0xFFF);
+    return reinterpret_cast<u8*>(d + intptr_t(a));
+}
+inline u8* vmw(u32 a) {
+    const intptr_t d = g_vmWriteDelta[a >> 12];
+    if (!d) [[unlikely]] return vmMiss(a, true) + (a & 0xFFF);
+    return reinterpret_cast<u8*>(d + intptr_t(a));
+}
+inline u8* hpr(u32 a) { return isVm(a) ? vmr(a) : R2_GMEM + a; }
+inline u8* hpw(u32 a) { return isVm(a) ? vmw(a) : R2_GMEM + a; }
+inline u8* hp(u32 a) { return R2_GMEM + a; }
+inline u8* vmCached(u32 a, bool write) {
+    const intptr_t d = (write ? g_vmWriteDelta : g_vmReadDelta)[a >> 12];
+    return d ? R2_VMP(d, a) : nullptr;
+}
+
+// Stores to the GX write-gather pipe (0xCC008000-07, as ioWrite matches it) go straight to
+// gxFifoWrite, which is all ioWrite does with them (one call instead of two; appending to the
+// pipe inline measured slower than this and made the generated code about 3% bigger).
+void gxFifoWrite(u32 v, int size);
+template <int N>
+[[clang::always_inline]] inline void ioWr(u32 a, u32 v) {
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u) [[likely]] return gxFifoWrite(v, N);
+    ioWrite(a, v, N);
+}
+
+// VM fast path: true and the host-minus-guest delta when the n-byte access at a hits the TLB
+// and stays in its page (otherwise vmRdSlow/vmWrSlow)
+template <int N>
+[[clang::always_inline]] inline bool vmHit(const intptr_t* tlb, u32 a, intptr_t& d) {
+    d = tlb[a >> 12];
+    return d != 0 && !(N > 1 && crossesPage(a, N));
+}
+
+inline u32 rd8(u32 a) {
+    if (isVm(a)) {
+        intptr_t d;
+        if (!vmHit<1>(g_vmReadDelta, a, d)) [[unlikely]] return vmRdSlow(a, 1);
+        return *R2_VMP(d, a);
+    }
+    if (isIo(a)) [[unlikely]] return ioRead(a, 1);
+    return R2_GMEM[a];
+}
+inline u32 rd16(u32 a) {
+    u16 v;
+    if (isVm(a)) {
+        intptr_t d;
+        if (!vmHit<2>(g_vmReadDelta, a, d)) [[unlikely]] return vmRdSlow(a, 2);
+        memcpy(&v, R2_VMP(d, a), 2);
+    } else {
+        if (isIo(a)) [[unlikely]] return ioRead(a, 2);
+        memcpy(&v, R2_GMEM + a, 2);
+    }
+    return __builtin_bswap16(v);
+}
+inline u32 rd32(u32 a) {
+    u32 v;
+    if (isVm(a)) {
+        intptr_t d;
+        if (!vmHit<4>(g_vmReadDelta, a, d)) [[unlikely]] return vmRdSlow(a, 4);
+        memcpy(&v, R2_VMP(d, a), 4);
+    } else {
+        if (isIo(a)) [[unlikely]] return ioRead(a, 4);
+        memcpy(&v, R2_GMEM + a, 4);
+    }
+    return __builtin_bswap32(v);
+}
+inline void wr8(u32 a, u32 v) {
+    R2_WATCH_STORE(a, v, 1);
+    if (isVm(a)) {
+        intptr_t d;
+        if (!vmHit<1>(g_vmWriteDelta, a, d)) [[unlikely]] return vmWrSlow(a, v & 0xFF, 1);
+        *R2_VMP(d, a) = u8(v);
+        return;
+    }
+    if (isIo(a)) [[unlikely]] return ioWr<1>(a, v & 0xFF);
+    R2_GMEM[a] = u8(v);
+}
+inline void wr16(u32 a, u32 v) {
+    R2_WATCH_STORE(a, v, 2);
+    const u16 s = __builtin_bswap16(u16(v));
+    if (isVm(a)) {
+        intptr_t d;
+        if (!vmHit<2>(g_vmWriteDelta, a, d)) [[unlikely]] return vmWrSlow(a, v & 0xFFFF, 2);
+        memcpy(R2_VMP(d, a), &s, 2);
+        return;
+    }
+    if (isIo(a)) [[unlikely]] return ioWr<2>(a, v & 0xFFFF);
+    memcpy(R2_GMEM + a, &s, 2);
+}
+inline void wr32(u32 a, u32 v) {
+    R2_WATCH_STORE(a, v, 4);
+    const u32 s = __builtin_bswap32(v);
+    if (isVm(a)) {
+        intptr_t d;
+        if (!vmHit<4>(g_vmWriteDelta, a, d)) [[unlikely]] return vmWrSlow(a, v, 4);
+        memcpy(R2_VMP(d, a), &s, 4);
+        return;
+    }
+    if (isIo(a)) [[unlikely]] return ioWr<4>(a, v);
+    memcpy(R2_GMEM + a, &s, 4);
+}
+// 64-bit (lfd/stfd, psq pairs): one 8-byte access when it stays in a page (both words then
+// are in the same region and the same VM page); otherwise, for I/O, a TLB miss or with a
+// store watch active, the two 32-bit accesses of the default build, out of line.
+[[gnu::noinline]] u64 rd64Slow(u32 a);
+[[gnu::noinline]] void wr64Slow(u32 a, u64 v);
+[[clang::always_inline]] inline u64 rd64(u32 a) {
+    u64 v;
+    if (crossesPage(a, 8)) [[unlikely]] return rd64Slow(a);
+    if (isVm(a)) {
+        const intptr_t d = g_vmReadDelta[a >> 12];
+        if (!d) [[unlikely]] return rd64Slow(a);
+        memcpy(&v, R2_VMP(d, a), 8);
+    } else {
+        if (isIo(a)) [[unlikely]] return rd64Slow(a);
+        memcpy(&v, R2_GMEM + a, 8);
+    }
+    return __builtin_bswap64(v);
+}
+[[clang::always_inline]] inline void wr64(u32 a, u64 v) {
+#ifdef R2_STORE_WATCH
+    if (g_watch) [[unlikely]] return wr64Slow(a, v);
+#endif
+    if (crossesPage(a, 8)) [[unlikely]] return wr64Slow(a, v);
+    const u64 s = __builtin_bswap64(v);
+    if (isVm(a)) {
+        const intptr_t d = g_vmWriteDelta[a >> 12];
+        if (!d) [[unlikely]] return wr64Slow(a, v);
+        memcpy(R2_VMP(d, a), &s, 8);
+        return;
+    }
+    if (isIo(a)) [[unlikely]] return wr64Slow(a, v);
+    memcpy(R2_GMEM + a, &s, 8);
+}
+#endif
+#ifndef R2_FAST_MEM
+inline u64 rd64(u32 a) { return (u64(rd32(a)) << 32) | rd32(a + 4); }
 inline void wr64(u32 a, u64 v) {
     wr32(a, u32(v >> 32));
     wr32(a + 4, u32(v));
 }
+#endif
 // Byte-reversed forms (lwbrx & co): little-endian in guest memory.
 inline u32 rd16r(u32 a) { return __builtin_bswap16(u16(rd16(a))); }
 inline u32 rd32r(u32 a) { return __builtin_bswap32(rd32(a)); }
@@ -271,6 +454,14 @@ void psqLoadQ(Ctx& c, u32 fd, u32 addr, bool w, u32 gqr);
 void psqStoreQ(Ctx& c, u32 fs, u32 addr, bool w, u32 gqr);
 [[clang::always_inline]] inline void psqLoad(Ctx& c, u32 fd, u32 addr, bool w, u32 gqr) {
     if (((gqr >> 16) & 7) < 4) [[likely]] {
+#ifdef R2_FAST_MEM
+        if (!w) {  // a pair: one 8-byte access (rd64 falls back to the two words in order)
+            const u64 x = rd64(addr);
+            c.f[fd] = s2d(u32(x >> 32));
+            c.ps1[fd] = s2d(u32(x));
+            return;
+        }
+#endif
         const double p0 = s2d(rd32(addr));
         const double p1 = w ? 1.0 : s2d(rd32(addr + 4));
         c.f[fd] = p0;
@@ -281,6 +472,12 @@ void psqStoreQ(Ctx& c, u32 fs, u32 addr, bool w, u32 gqr);
 }
 [[clang::always_inline]] inline void psqStore(Ctx& c, u32 fs, u32 addr, bool w, u32 gqr) {
     if ((gqr & 7) < 4) [[likely]] {
+#ifdef R2_FAST_MEM
+        if (!w) {  // a pair: one 8-byte access (wr64 falls back to the two words in order)
+            wr64(addr, (u64(d2s(c.f[fs])) << 32) | d2s(c.ps1[fs]));
+            return;
+        }
+#endif
         wr32(addr, d2s(c.f[fs]));
         if (!w) wr32(addr + 4, d2s(c.ps1[fs]));
         return;
