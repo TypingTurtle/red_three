@@ -435,7 +435,10 @@ void buttonIconsUpdate() {
                     texdump::writePng(std::string(dir) + (style == Style::Xbox ? "/xbox_" : "/playstation_") + f.name + ".png",
                                       kSize, kSize, pixels(style, f).data());
     }
-    const bool on = settings::get().buttonPrompts != settings::ButtonPrompts::GameCube;
+    // (automatic with a GameCube controller on port 1: the game's own prompts)
+    const auto prompts = settings::get().buttonPrompts;
+    const bool on = prompts != settings::ButtonPrompts::GameCube &&
+                    !(prompts == settings::ButtonPrompts::Auto && input::port1GameCube());
     const Style style = on ? currentStyle() : Style::Xbox;
     std::array<SDL_GamepadButton, 4> want{};
     if (on)

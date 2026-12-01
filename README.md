@@ -57,7 +57,8 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 - Python 3.
 - **Windows:** Visual Studio 2022 Build Tools with the C++ workload and its Clang tools, CMake
   3.25 or newer, Ninja.
-- **Linux:** clang, lld, CMake 3.25 or newer, Ninja, and SDL3's build dependencies.
+- **Linux:** clang, lld, CMake 3.25 or newer, Ninja, and SDL3's build dependencies (with
+  `libusb-1.0-0-dev`, or GameCube controller adapters won't work).
 - **macOS (Apple Silicon only):** Xcode's command line tools, CMake 3.25 or newer, Ninja
   (`brew install cmake ninja`).
 
@@ -143,6 +144,12 @@ Settings are in the launcher and in the in-game menu (F1).
 - **Controllers:** Xbox and PlayStation controllers and most others work. On an Xbox controller
   the face buttons match by letter (Xbox B is GameCube B). Buttons can be remapped on the
   Controls page.
+- **GameCube controller adapter:** Nintendo's adapter (WUP-028) and others in its mode work as
+  up to four controllers with real analog triggers. A GameCube controller has no Back button:
+  **Start + Z** opens and closes the menu, and L / R switch its tabs. On Windows the adapter
+  needs the WinUSB driver (installed with Zadig, as for Dolphin). On Linux without Steam's
+  udev rules, copy `res/linux/60-gamecube-adapter.rules` to `/etc/udev/rules.d/`. On macOS it
+  works next to GCAdapterDriver, the driver Dolphin users install.
 - **Keyboard:** WASD or the arrow keys fly, Space is A, Left Shift is B, E is X, Q is Y, R is Z,
   1 and 2 are the L and R triggers, Enter is Start, T/F/G/H are the D-pad and I/J/K/L the C-stick.
 - **Co-op and versus:** plug in a second controller and it plays player 2. To use the keyboard
@@ -194,7 +201,7 @@ authors, so please report Red Three problems here, not to them.
 
 Taken from other projects after Red Three forked, with thanks:
 
-- \* **[Red Two](https://github.com/gminustwo/red_two)** (gminustwo, rengar-91948, mbousendorfer):
+- \* **[Red Two](https://github.com/gminustwo/red_two)** (gminustwo, rengar-91948, mbousendorfer, marinohardin):
   - ARAM is 16 MiB, as on a GameCube; the SDK's size check no longer misreads it (Red Two issue
     #57, commit `e80431a`; the same rule as Dolphin's).
   - Renderer: texture matrices loaded at any row (`1dc6989`), unknown blend logic ops drawn as a
@@ -202,3 +209,5 @@ Taken from other projects after Red Three forked, with thanks:
     (water reflections, Red Two issue #60, `d88b057`).
   - The macOS (Apple Silicon) port (Red Two pull request #35 by mbousendorfer, commits `8864a79`,
     `dc70351`, `90d45ee`).
+  - GameCube controller adapter support on macOS and GameCube controllers in the menu (Red Two
+    pull request #76 by marinohardin).
