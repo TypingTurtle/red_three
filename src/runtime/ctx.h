@@ -159,6 +159,16 @@ inline u8* vmCached(u32 a, bool write) {
     return d ? R2_VMP(d, a) : nullptr;
 }
 
+// Stores to the GX write-gather pipe (0xCC008000-07, as ioWrite matches it) go straight to
+// gxFifoWrite, which is all ioWrite does with them (one call instead of two; appending to the
+// pipe inline measured slower than this and made the generated code about 3% bigger).
+void gxFifoWrite(u32 v, int size);
+template <int N>
+[[clang::always_inline]] inline void ioWr(u32 a, u32 v) {
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u) [[likely]] return gxFifoWrite(v, N);
+    ioWrite(a, v, N);
+}
+
 // VM fast path: true and the host-minus-guest delta when the n-byte access at a hits the TLB
 // and stays in its page (otherwise vmRdSlow/vmWrSlow)
 template <int N>
@@ -208,7 +218,7 @@ inline void wr8(u32 a, u32 v) {
         *R2_VMP(d, a) = u8(v);
         return;
     }
-    if (isIo(a)) [[unlikely]] return ioWrite(a, v & 0xFF, 1);
+    if (isIo(a)) [[unlikely]] return ioWr<1>(a, v & 0xFF);
     R2_GMEM[a] = u8(v);
 }
 inline void wr16(u32 a, u32 v) {
@@ -220,7 +230,7 @@ inline void wr16(u32 a, u32 v) {
         memcpy(R2_VMP(d, a), &s, 2);
         return;
     }
-    if (isIo(a)) [[unlikely]] return ioWrite(a, v & 0xFFFF, 2);
+    if (isIo(a)) [[unlikely]] return ioWr<2>(a, v & 0xFFFF);
     memcpy(R2_GMEM + a, &s, 2);
 }
 inline void wr32(u32 a, u32 v) {
@@ -232,7 +242,7 @@ inline void wr32(u32 a, u32 v) {
         memcpy(R2_VMP(d, a), &s, 4);
         return;
     }
-    if (isIo(a)) [[unlikely]] return ioWrite(a, v, 4);
+    if (isIo(a)) [[unlikely]] return ioWr<4>(a, v);
     memcpy(R2_GMEM + a, &s, 4);
 }
 // 64-bit (lfd/stfd, psq pairs): one 8-byte access when it stays in a page (both words then
