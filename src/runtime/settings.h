@@ -80,6 +80,10 @@ struct Settings {
     // gx_bridge.cpp precompileShaders). Off: the game starts at once and they compile while it
     // runs (objects whose shader is not ready yet are skipped for a few frames: pop-in).
     bool precompileShaders = true;
+    // SteamOS: the CPU governor "performance" while the game runs, the one found at start again
+    // when it quits (cpu_speed.cpp; a Steam Deck otherwise held the cores at 2.4 GHz). * Red Two
+    // fdee314. Off by default on the perf branch (Red Two: on) until it is tested on a Deck.
+    bool fullCpuSpeed = false;
     // audio
     int volume = 100;            // master volume, 0..100 (output gain (volume/100)^2)
     bool backgroundAudio = true;  // keep playing while the window is in the background

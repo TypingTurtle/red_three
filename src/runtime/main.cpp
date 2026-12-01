@@ -50,6 +50,7 @@
 #include "hw/gx_fifo.h"
 #include "mods.h"
 #include "achievements.h"
+#include "cpu_speed.h"
 #include "runtime.h"
 #include "game.h"
 #include "update.h"
@@ -104,6 +105,7 @@ void fatal(const char* fmt, ...) {
 void quit(int code) {
     if (code == 0) gfx::markSessionClean();  // (a normal end: the shader caches are fine)
     fflush(stdout);
+    rt::cpuspeed::restore(false);  // (SteamOS: the CPU governor found at start) * Red Two fdee314
     fflush(stderr);
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), UINT(code));
@@ -234,6 +236,7 @@ void restartGame(bool toLauncher) {
         closedir(d);
         for (int fd : close) ::close(fd);
     }
+    rt::cpuspeed::restore(true);  // (the new image gives the CPU governor back when it quits) * Red Two fdee314
     if (s_argv && !s_restartProgram.empty()) {  // (an updated AppImage: the new file, not this mount)
         std::vector<char*> args;
         args.push_back(const_cast<char*>(s_restartProgram.c_str()));
@@ -1098,6 +1101,7 @@ int main(int argc, char** argv) {
     }
     mods::codesInit();  // cheat codes (codes.ini), applied every retrace
     rt::update::init();  // a newer release on GitHub? (setting check_updates; a worker thread)
+    rt::cpuspeed::init();  // SteamOS: full CPU speed while the game runs (setting full_cpu_speed) * Red Two fdee314
     viSetRate(settings::get().fps);
     profilerStart();
     diagStart();  // stall reports and perf lines in the log (profiler.cpp)
