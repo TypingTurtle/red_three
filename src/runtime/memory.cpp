@@ -40,6 +40,16 @@ static u8* s_stacks = nullptr;
 
 constexpr u64 kFixedGuestBase = 0x0000020000000000ull;  // 2 TiB: free in practice
 constexpr u64 kFixedStacks = 0x0000021000000000ull;
+#ifdef R2_FAST_MEM
+// R2_FAST_MEM (ctx.h): the generated code has the guest base built in; anywhere else is fatal.
+static_assert(kFixedGuestBase == kGuestBase, "ctx.h kGuestBase and memory.cpp disagree");
+static bool fastMemBaseOk(const u8* base) {
+    if (u64(base) == kFixedGuestBase) return true;
+    fprintf(stderr, "R2_FAST_MEM build: guest memory could not be reserved at %p (got %p); this build needs that address\n",
+            reinterpret_cast<void*>(kFixedGuestBase), static_cast<const void*>(base));
+    return false;
+}
+#endif
 
 // R2_FAULT_DUMP="<spec>[;<spec>...]": on a guest access fault, log guest memory reached from the
 // registers. A spec is r<n> followed by steps, +<hex> (add) or * (load the word there), and
@@ -225,6 +235,9 @@ bool memInit() {
     s_mem1 = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kMem1Mapped, nullptr);
     if (!s_mem1) return false;
     bool ok = mapAt(reinterpret_cast<u8*>(kFixedGuestBase));
+#ifdef R2_FAST_MEM
+    if (!ok) return fastMemBaseOk(nullptr);
+#endif
     for (int attempt = 0; !ok && attempt < 32; attempt++) {
         u8* base = static_cast<u8*>(VirtualAlloc(nullptr, 0x100000000ull, MEM_RESERVE, PAGE_NOACCESS));
         if (!base) return false;
@@ -269,6 +282,9 @@ bool memInit() {
 #endif
     u8* base = reserve(kFixedGuestBase, 0x100000000ull);
     if (!base) return false;
+#ifdef R2_FAST_MEM
+    if (!fastMemBaseOk(base)) return false;
+#endif
     for (u32 at : {0x80000000u, 0xC0000000u})
         if (mmap(base + at, kMem1Mapped, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s_mem1, 0) == MAP_FAILED) return false;
     // (0x7E000000-0x7FFFFFFF is translated by vm.cpp and never touched at g_base + a.)

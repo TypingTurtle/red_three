@@ -581,9 +581,8 @@ bool discIsMovie(u64 off) {
 u32 peekGuest32(u32 a) {
     u8* p;
     if (isVm(a)) {
-        p = g_vmRead[(a - kVmStart) >> 12];
+        p = vmCached(a, false);
         if (!p) return 0;
-        p += a & 0xFFF;
     } else if (isMem1(a)) {
         p = hp(a);
     } else {

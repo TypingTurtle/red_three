@@ -33,10 +33,7 @@ std::vector<Code> s_codes;
 // ---------------------------------------------------------------------------------------
 u8* memPtr(u32 a, bool write) {
     if (isMem1(a)) return hp(a);
-    if (isVm(a)) {
-        u8* p = (write ? g_vmWrite : g_vmRead)[(a - kVmStart) >> 12];
-        return p ? p + (a & 0xFFF) : nullptr;
-    }
+    if (isVm(a)) return vmCached(a, write);
     return nullptr;
 }
 u32 read8(u32 a) {
