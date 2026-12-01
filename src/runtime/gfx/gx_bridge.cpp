@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <bitset>
 #include <cstdio>
 #include <cstdlib>
@@ -2913,9 +2914,23 @@ void workerLoop() {
     for (;;) {
         u64 h = s_ringHead.load(std::memory_order_acquire);
         if (t == h) {
-            for (int i = 0; i < 1000 && t == h; i++) {  // (some microseconds before sleeping)
-                cpuRelax();
-                h = s_ringHead.load(std::memory_order_acquire);
+            // Some microseconds before sleeping; R2_PERF_GXWORKER_SPIN=<microseconds> spins longer
+            // (Red Three: on Sam's PC a sleeping worker took ~90 us to answer each of the game
+            // thread's ~19 waits a frame; on a machine with cores to spare it should stay awake
+            // through the gaps in a frame. Default: 1000 pauses, as Red Two.)
+            static const int spinUs = getenv("R2_PERF_GXWORKER_SPIN") ? atoi(getenv("R2_PERF_GXWORKER_SPIN")) : 0;
+            if (spinUs > 0) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spinUs);
+                for (u32 i = 0; t == h; i++) {
+                    cpuRelax();
+                    h = s_ringHead.load(std::memory_order_acquire);
+                    if ((i & 63) == 63 && std::chrono::steady_clock::now() >= until) break;
+                }
+            } else {
+                for (int i = 0; i < 1000 && t == h; i++) {
+                    cpuRelax();
+                    h = s_ringHead.load(std::memory_order_acquire);
+                }
             }
             if (t == h) {
                 // The game thread publishes a command with a plain store and wakes the worker if it
