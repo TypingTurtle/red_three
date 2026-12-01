@@ -328,6 +328,7 @@ bool s_gxThread = false;
 void workerDrain();
 u64 s_workerWaits = 0, s_workerWaitTb = 0;  // those waits (R2_FRAME_LOG) *
 bool s_workerOn = false;
+bool s_workerCopies = false;  // R2_PERF_GXWORKER=2: texture copies on the worker too
 thread_local bool t_onWorker = false;
 bool s_recordSkip = false;  // (on the worker) cinematicSkip() as it was when the command was handed over
 std::string s_workerToast;  // a toast from the worker, shown by the game thread at the end of the frame
@@ -3034,6 +3035,17 @@ void workerPush(const u8* p, u32 len, u32 flags) {
 bool gameThreadCommand(const u8* p, u32 len) {
     if (p[0] != 0x61 || len < 5) return false;
     const u8 reg = p[1];
+    // R2_PERF_GXWORKER=2 (Red Three): texture copies stay on the worker, in order with the draws
+    // around them. Rebel Strike makes ~16 EFB copies a frame (shadows, glow, the targeting
+    // computer) and the game thread waited for the worker at each: on Sam's PC those waits (14% of
+    // the game thread in Trials of a Jedi) cost more than the worker saved. A texture copy only
+    // changes the bridge's own state and Aurora's stream, both the worker's; display copies (bit
+    // 14: the VI's state, the end of the frame) stay on the game thread.
+    // (A BP mask (0xFE) before the copy: its bits come from the worker's shadow, so that one runs here.)
+    static bool s_maskNext = false;  // (game thread only)
+    const bool masked = s_maskNext;
+    s_maskNext = reg == 0xFE;
+    if (reg == 0x52 && s_workerCopies && !masked) return (p[3] & 0x40) != 0;
     return reg == 0x52 || reg == 0x45 || reg == 0x47 || reg == 0x48;
 }
 
@@ -3060,6 +3072,7 @@ void workerStart() {
     }
     s_ring = new u8[kRingBytes];
     s_workerOn = true;
+    s_workerCopies = atoi(env) >= 2;
     std::thread([] {
 #if defined(__linux__)
         pthread_setname_np(pthread_self(), "GX worker");
