@@ -311,6 +311,15 @@ void vmWrSlow(u32 a, u32 v, int n) {
         memcpy(p, &s, 4);
     }
 }
+// rd64/wr64 that are not one access in one page: the default build's two 32-bit accesses
+u64 rd64Slow(u32 a) {
+    const u64 hi = rd32(a);
+    return (hi << 32) | rd32(a + 4);
+}
+void wr64Slow(u32 a, u64 v) {
+    wr32(a, u32(v >> 32));
+    wr32(a + 4, u32(v));
+}
 #endif
 
 }  // namespace rt

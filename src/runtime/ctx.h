@@ -235,12 +235,47 @@ inline void wr32(u32 a, u32 v) {
     if (isIo(a)) [[unlikely]] return ioWrite(a, v, 4);
     memcpy(R2_GMEM + a, &s, 4);
 }
+// 64-bit (lfd/stfd, psq pairs): one 8-byte access when it stays in a page (both words then
+// are in the same region and the same VM page); otherwise, for I/O, a TLB miss or with a
+// store watch active, the two 32-bit accesses of the default build, out of line.
+[[gnu::noinline]] u64 rd64Slow(u32 a);
+[[gnu::noinline]] void wr64Slow(u32 a, u64 v);
+[[clang::always_inline]] inline u64 rd64(u32 a) {
+    u64 v;
+    if (crossesPage(a, 8)) [[unlikely]] return rd64Slow(a);
+    if (isVm(a)) {
+        const intptr_t d = g_vmReadDelta[a >> 12];
+        if (!d) [[unlikely]] return rd64Slow(a);
+        memcpy(&v, R2_VMP(d, a), 8);
+    } else {
+        if (isIo(a)) [[unlikely]] return rd64Slow(a);
+        memcpy(&v, R2_GMEM + a, 8);
+    }
+    return __builtin_bswap64(v);
+}
+[[clang::always_inline]] inline void wr64(u32 a, u64 v) {
+#ifdef R2_STORE_WATCH
+    if (g_watch) [[unlikely]] return wr64Slow(a, v);
 #endif
+    if (crossesPage(a, 8)) [[unlikely]] return wr64Slow(a, v);
+    const u64 s = __builtin_bswap64(v);
+    if (isVm(a)) {
+        const intptr_t d = g_vmWriteDelta[a >> 12];
+        if (!d) [[unlikely]] return wr64Slow(a, v);
+        memcpy(R2_VMP(d, a), &s, 8);
+        return;
+    }
+    if (isIo(a)) [[unlikely]] return wr64Slow(a, v);
+    memcpy(R2_GMEM + a, &s, 8);
+}
+#endif
+#ifndef R2_FAST_MEM
 inline u64 rd64(u32 a) { return (u64(rd32(a)) << 32) | rd32(a + 4); }
 inline void wr64(u32 a, u64 v) {
     wr32(a, u32(v >> 32));
     wr32(a + 4, u32(v));
 }
+#endif
 // Byte-reversed forms (lwbrx & co): little-endian in guest memory.
 inline u32 rd16r(u32 a) { return __builtin_bswap16(u16(rd16(a))); }
 inline u32 rd32r(u32 a) { return __builtin_bswap32(rd32(a)); }
