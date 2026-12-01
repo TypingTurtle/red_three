@@ -5,6 +5,7 @@
 #include "runtime.h"
 #include "savestate.h"
 #include "settings.h"
+#include "hle_perf.h"
 #include "hw/gx_fifo.h"
 
 #include <algorithm>
@@ -1058,7 +1059,37 @@ void hle_GfxFifoSetup(Ctx& c) {
     c.lr = lr;
 }
 
+// R2_PERF_HLE=1 (perf trial, off by default): the SDK's PSMTXConcat and PSMTXMultVec and the
+// game's Mtx43ToMtxScaled, three of the hottest translated functions, as native SSE code with
+// the same bits out (hle_perf.h; proof: tools/hle_test). They are leaves called directly from
+// the translated code, hence the hooks.
+static bool s_perfHle = false;
+void hle_PSMTXConcat(Ctx& c) {
+#ifdef R2_PERF_HLE_NATIVE
+    if (s_perfHle && perfMtxConcat(c)) return;
+#endif
+    f_8003EBA8_orig(c);
+}
+void hle_PSMTXMultVec(Ctx& c) {
+#ifdef R2_PERF_HLE_NATIVE
+    if (s_perfHle && perfMtxMultVec(c)) return;
+#endif
+    f_8003E7A0_orig(c);
+}
+void hle_Mtx43ToMtxScaled(Ctx& c) {
+#ifdef R2_PERF_HLE_NATIVE
+    if (s_perfHle && perfMtx43Scaled(c)) return;
+#endif
+    f_8004136C_orig(c);
+}
+
 void hleInit() {
+    s_perfHle = envFlag("R2_PERF_HLE");
+#ifdef R2_PERF_HLE_NATIVE
+    if (s_perfHle) logf("perf", "R2_PERF_HLE: native PSMTXConcat, PSMTXMultVec, Mtx43ToMtxScaled");
+#else
+    if (s_perfHle) logf("perf", "R2_PERF_HLE: not in this build (no FMA/SSSE3 target)");
+#endif
     replaceFn(0x7F3E80A0u, hle_StreamReadDone);
     replaceFn(0x7F316454u, hle_ProgressLoad);
     replaceFn(0x7F383450u, hle_TextPauseUpdate);    // (the scene's pause events: indirect calls)

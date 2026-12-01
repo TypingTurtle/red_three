@@ -58,3 +58,9 @@ hle     GfxFifoSetup
 # past the map's last row in versus Death Star Rampage and a byte past the map was read as a tile
 # type (hle_game_glre64.cpp)
 hle     TileCellNext
+
+# R2_PERF_HLE (perf trial, off by default): the SDK matrix leaves at the top of the profile as
+# native code with the same bits out (src/runtime/hle_perf.h, tools/hle_test)
+hle     PSMTXConcat
+hle     PSMTXMultVec
+hle     Mtx43ToMtxScaled

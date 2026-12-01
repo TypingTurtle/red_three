@@ -13,6 +13,9 @@
 # pager kept at 0x800A1C28 as pager(2, frame) (game.h: pagerPtr), rfi
 8003d190 VMFaultEntry
 80026c9c OSGetTick               # mftb r3; blr
+8003eba8 PSMTXConcat             # (a r4, b r5, ab r3): paired singles, (0, 1) at 0x8005F604; the hottest translated function (perf, R2_PERF_HLE)
+8003e7a0 PSMTXMultVec            # (m r4, src r5, dst r3)
+8004136c Mtx43ToMtxScaled        # (src r3: 4 rows of 3 singles, scale at +0x40; dst r4): dst = the transpose (3x4), times the scale when it is not 1
 80031e00 AIInitDMA               # AI DMA start/length registers (0xCC005030..)
 # MusyX, linked into the VM text (Rogue Leader has it in main.dol). r13 = 0x800A88A0.
 7f65a6e0 salCallback             # AI DMA callback: AIInitDMA(next of 4 x 0x280 blocks at r13-24764), salLastTick r13-24780,
