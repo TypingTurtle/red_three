@@ -1,0 +1,35 @@
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index edadbe1..4a302ab 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -901,6 +901,17 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+         }
+         requiredFeatures.push_back(feature);
+       }
++#ifdef WEBGPU_DAWN
++      // Aurora uses the device from several threads at once: the GX FIFO worker creates bind
++      // groups, textures and samplers while the render worker encodes and submits (its passes
++      // create bind groups of their own, and command buffers it drops release them) and pipeline
++      // workers compile. Dawn locks its device around such calls only with this feature: without
++      // it the backends' device-wide state races (D3D12's sampler heap cache was found corrupt
++      // in a CreateBindGroup on the FIFO worker).
++      if (feature == wgpu::FeatureName::ImplicitDeviceSynchronization) {
++        requiredFeatures.push_back(feature);
++      }
++#endif
+ #ifdef TRACY_ENABLE
+       if (feature == wgpu::FeatureName::TimestampQuery) {
+         requiredFeatures.push_back(feature);
+@@ -910,6 +921,12 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+     std::string featureList;
+     for (auto featureName : requiredFeatures) {
+       featureList += "\n  ";
++#ifdef WEBGPU_DAWN
++      if (featureName == wgpu::FeatureName::ImplicitDeviceSynchronization) {
++        featureList += "ImplicitDeviceSynchronization"; // (past magic_enum's range)
++        continue;
++      }
++#endif
+       featureList += magic_enum::enum_name(featureName);
+     }
+     Log.info("Enabling features: {}", featureList);
