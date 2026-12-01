@@ -2323,7 +2323,7 @@ void setMenuTiling(bool on) {
 // late, as Aurora's readback is, and found again by the peek's place in the frame's sequence
 // (the same glows are tested in the same order each frame). The peeks of one burst (no GX
 // command between them: the EFB is the same) go in one capture, sent before the next command.
-// The setting glow_occlusion (off by default since v0.3.1, issue #7) turns the reads on;
+// The setting glow_occlusion (on by default; off is the speed suggestion for the Deck, issue #7) turns the reads on;
 // R2_NO_EFB_PEEKS=1 / =0 forces them off / on whatever the setting says (A/B).
 namespace {
 constexpr u32 kPeekBursts = 8;
