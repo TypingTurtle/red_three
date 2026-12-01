@@ -2420,7 +2420,7 @@ void onCommand(const u8* p, u32 len) {
     ensureFrame();
     // (the game thread's view of the time: with the GX worker on, commandSink sends the command at
     // which a timed dump becomes due here on the game thread, so it starts at the same frame)
-    if (!t_onWorker && dumpDue()) [[unlikely]] {
+    if (dumpDue() && !t_onWorker) [[unlikely]] {  // (the cheap test first: the switch off costs nothing)
         s_dumpAtTb = 0;
         if (!s_dumpTimes.empty()) {
             s_dumpAtTb = s_dumpTimes.front();
@@ -2474,7 +2474,7 @@ void onCommand(const u8* p, u32 len) {
         // skip's last 30 frames: after a held-B skip the level stayed black but for a few lights.
         const bool pass = s_vpKnown && 2.f * std::abs(asFloat(s_xfVp[0])) < 400.f;
         // (on the GX worker: the skip as it was when the game issued the draw)
-        if ((t_onWorker ? s_recordSkip : cinematicSkip()) && !pass) {
+        if ((s_workerOn && t_onWorker ? s_recordSkip : cinematicSkip()) && !pass) {
             s_skipFrame = s_frames;
             s_frameDraws++;  // (counted all the same: the skip ends when frames are no longer a movie's)
             return;
@@ -3210,7 +3210,7 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     precompileShaders();
     s_enabled = true;
     workerStart();  // (R2_PERF_GXWORKER) *
-    gxSetSink(commandSink);
+    gxSetSink(s_workerOn ? commandSink : onCommand);  // (off: the bridge straight, as before the worker)
     gxSetSyncHook(gpSync);
     return true;
 }
