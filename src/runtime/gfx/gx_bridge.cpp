@@ -118,11 +118,21 @@ Array s_arrays[16];
 struct TexMap {
     bool dirty = true;
     u64 frame = ~0ull;  // frame the map was last sent
+    // R2_PERF_TLUT: a palette texture's Aurora palette slot and its object, as sent *
+    u32 tlutSlot = ~0u, tlutId = 0;
 };
 TexMap s_tex[8];
 
 struct TlutLoad {
     u32 addr = 0, entries = 0;
+    // R2_PERF_TLUT: the palette's contents, hashed once after the load (bindTlut) *, and a copy of
+    // them: hashed again only if the memory changed since. (Red Two keeps the load-time hash, as the
+    // hardware's TMEM copy would; Rebel Strike rewrites a palette between draws after loading it,
+    // ~70 draws a frame for a moment of Battlefield Hoth, and following memory keeps the picture
+    // exactly as it was.)
+    u64 hash = 0;
+    bool hashed = false;
+    std::vector<u8> copy;
 };
 std::unordered_map<u32, TlutLoad> s_tlutLoads;  // TMEM offset -> last load
 struct TlutSlot {
@@ -689,16 +699,34 @@ u64 hashBytes(const u8* p, u32 n) {
     return h;
 }
 
+// R2_PERF_TLUT=1 (perf test switch, off by default): a palette is hashed once per load instead of
+// at every bind (and again only if its memory changed), and a palette texture is sent again within a
+// frame only when its registers or its bound palette changed (before, every draw redid all of
+// prepareTextures for it). * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited);
+// the memory check is Red Three's.
+const bool s_perfTlut = envFlag("R2_PERF_TLUT");
+
 // Bind the palette the texture names (TX_SETTLUT: TMEM offset + format) to an Aurora slot.
 u32 bindTlut(u32 tlutReg) {
     const u32 tmem = tlutReg & 0x3FF, fmt = (tlutReg >> 10) & 3;
     auto it = s_tlutLoads.find(tmem);
     if (it == s_tlutLoads.end()) return 0;
-    const TlutLoad& ld = it->second;
+    TlutLoad& ld = it->second;
     const u32 bytes = ld.entries * 2;
     const u8* src = physPtr(ld.addr, bytes);
     if (!src) return 0;
-    const u64 key = hashBytes(src, bytes) ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
+    u64 contents;
+    if (s_perfTlut) {  // (once a load, unless the memory changed; see TlutLoad) *
+        if (!ld.hashed || memcmp(src, ld.copy.data(), bytes) != 0) {
+            ld.hash = XXH3_64bits(src, bytes);
+            ld.hashed = true;
+            ld.copy.assign(src, src + bytes);
+        }
+        contents = ld.hash;
+    } else {
+        contents = hashBytes(src, bytes);
+    }
+    const u64 key = contents ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
     u32& id = s_tlutIds[key];
     if (!id) id = s_nextTlutId++;
     u32 slot = 0;
@@ -811,14 +839,24 @@ void prepareTextures() {
         const u32 image0 = s_bp[base + 0x08];
         const u32 fmt = (image0 >> 20) & 0xF;
         // re-sent when the registers change, once a frame (contents may change behind
-        // unchanged registers: movies, render targets), and for palettes
-        if (!t.dirty && t.frame == s_frames && !isPalette(fmt)) continue;
+        // unchanged registers: movies, render targets), and for palettes (R2_PERF_TLUT: only when the
+        // palette bound to them changed, a new load or its Aurora slot taken by another's *)
+        const bool pal = isPalette(fmt);
+        if (!t.dirty && t.frame == s_frames && !pal) continue;
+        const u32 addr = (image3 & 0x1FFFFF) << 5;
+        u8* host = addr ? physPtr(addr, 32) : nullptr;
+        u32 tlut = 0;
+        if (s_perfTlut) {
+            // (bound only for a texture there: binding takes one of Aurora's 16 palette slots)
+            tlut = pal && host ? bindTlut(tlutReg) : 0;
+            if (!t.dirty && t.frame == s_frames && tlut == t.tlutSlot && s_tlutSlots[tlut].id == t.tlutId) continue;
+            t.tlutSlot = tlut;
+            t.tlutId = pal && host ? s_tlutSlots[tlut].id : 0;
+        }
         t.dirty = false;
         t.frame = s_frames;
-        const u32 addr = (image3 & 0x1FFFFF) << 5;
         if (!addr) continue;
         const u32 w = (image0 & 0x3FF) + 1, h = ((image0 >> 10) & 0x3FF) + 1;
-        u8* host = physPtr(addr, 32);
         if (!host) continue;
         if (const auto it = s_copyDests.find(addr); it != s_copyDests.end() && it->second.checked != s_frames) {
             it->second.checked = s_frames;
@@ -843,7 +881,7 @@ void prepareTextures() {
         const u32 mode0 = s_bp[base + 0x00], mode1 = s_bp[base + 0x04];
         const u32 minFilter = (mode0 >> 5) & 7;
         const bool mips = (minFilter == 1 || minFilter == 2 || minFilter == 5 || minFilter == 6) && ((mode1 >> 8) & 0xFF) > 0;
-        const u32 tlut = isPalette(fmt) ? bindTlut(tlutReg) : 0;
+        if (!s_perfTlut && pal) tlut = bindTlut(tlutReg);
         static const bool logTex = envFlag("R2_TEX_LOG");
         if (logTex) {
             // with Dolphin's replacement name (tex1_<w>x<h>[_m]_<XXH64 of level 0>[_<palette>]_<fmt>)
