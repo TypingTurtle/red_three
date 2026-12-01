@@ -29,6 +29,7 @@ using s64 = int64_t;
 extern u8* g_base;
 extern volatile u32 g_irqPending;  // nonzero when an interrupt/event wants service
 extern bool g_watch;               // R2_WATCH: report guest stores to an address range
+extern bool g_perfS2d;             // R2_PERF_S2D: s2d's fast path for normal numbers (cpu.cpp) *
 void watchStore(u32 a, u32 v, int size);
 void watchHost(u32 phys, u32 len, const char* who);  // DMA/HLE writes (call after writing)
 
@@ -117,6 +118,14 @@ inline float bflt(u32 v) { return __builtin_bit_cast(float, v); }
 // Exact single->double conversion as the PowerPC load path does it (keeps SNaN payloads:
 // compilers copy integer data through lfs/stfs).
 inline double s2d(u32 x) {
+    // R2_PERF_S2D=1 (perf test switch, off by default): normal numbers and zeros take the hardware
+    // conversion, which is exact and gives the same bits (in Red Two the careful path below was ~20%
+    // of the game code's time on a Steam Deck: every lfs / psq_l). NaNs (payloads kept, signaling
+    // ones not quieted), infinities and denormals take that path. * Ported from Red Two (fdee314,
+    // MIT, Copyright (c) 2026 fhclimited).
+    const u32 e = x & 0x7F800000u;
+    if (g_perfS2d && e != 0x7F800000u && (e != 0 || (x & 0x7FFFFFu) == 0)) [[likely]]
+        return double(bflt(x));
     const u64 v = x;
     const u32 exp = (x >> 23) & 0xFF;
     const u32 frac = x & 0x7FFFFF;

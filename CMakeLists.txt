@@ -226,7 +226,8 @@ set(R2_RUNTIME_SOURCES
     src/runtime/hotkeys.cpp
     src/runtime/achievements.cpp
     src/runtime/http.cpp
-    src/runtime/update.cpp)
+    src/runtime/update.cpp
+    src/runtime/cpu_speed.cpp)
 if(ANDROID)
     add_library(red_two SHARED ${R2_RUNTIME_SOURCES})
     set_target_properties(red_two PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads
