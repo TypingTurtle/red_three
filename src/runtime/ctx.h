@@ -435,6 +435,14 @@ void psqLoadQ(Ctx& c, u32 fd, u32 addr, bool w, u32 gqr);
 void psqStoreQ(Ctx& c, u32 fs, u32 addr, bool w, u32 gqr);
 [[clang::always_inline]] inline void psqLoad(Ctx& c, u32 fd, u32 addr, bool w, u32 gqr) {
     if (((gqr >> 16) & 7) < 4) [[likely]] {
+#ifdef R2_FAST_MEM
+        if (!w) {  // a pair: one 8-byte access (rd64 falls back to the two words in order)
+            const u64 x = rd64(addr);
+            c.f[fd] = s2d(u32(x >> 32));
+            c.ps1[fd] = s2d(u32(x));
+            return;
+        }
+#endif
         const double p0 = s2d(rd32(addr));
         const double p1 = w ? 1.0 : s2d(rd32(addr + 4));
         c.f[fd] = p0;
@@ -445,6 +453,12 @@ void psqStoreQ(Ctx& c, u32 fs, u32 addr, bool w, u32 gqr);
 }
 [[clang::always_inline]] inline void psqStore(Ctx& c, u32 fs, u32 addr, bool w, u32 gqr) {
     if ((gqr & 7) < 4) [[likely]] {
+#ifdef R2_FAST_MEM
+        if (!w) {  // a pair: one 8-byte access (wr64 falls back to the two words in order)
+            wr64(addr, (u64(d2s(c.f[fs])) << 32) | d2s(c.ps1[fs]));
+            return;
+        }
+#endif
         wr32(addr, d2s(c.f[fs]));
         if (!w) wr32(addr + 4, d2s(c.ps1[fs]));
         return;
