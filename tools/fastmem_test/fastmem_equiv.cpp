@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <ctime>
 
 #include "runtime.h"
 #include "game.h"
@@ -35,6 +36,7 @@ static u64 g_gxPipeBytes = 0;
 #endif
 
 static Ctx s_ctx;
+static bool s_quiet = false;  // bench: no burst logs
 static u64 s_rng = 0;
 static u32 rnd() {  // xorshift64*
     s_rng ^= s_rng >> 12;
@@ -74,13 +76,18 @@ u8* physPtr(u32 phys, u32 len) {
 }
 
 // --- I/O, as hw.cpp/gx_fifo.cpp would see it ---------------------------------------------
-u32 ioRead(u32 a, int size) {
+[[gnu::noinline]] u32 ioRead(u32 a, int size) {
     const u32 v = rnd();
     printf("ioRead %08X/%d -> %08X\n", a, size, v);
     return v;
 }
-void ioWrite(u32 a, u32 v, int size) {
-    if ((a & 0xFFFFFFF8u) == 0xCC008000u) {  // gxFifoWrite
+[[gnu::noinline]] static void gxFifoWrite(u32 v, int size);
+[[gnu::noinline]] void ioWrite(u32 a, u32 v, int size) {  // (out of line, as hw.cpp is)
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u) return gxFifoWrite(v, size);
+    printf("ioWrite %08X/%d = %08X\n", a, size, v);
+}
+[[gnu::noinline]] static void gxFifoWrite(u32 v, int size) {  // as gx_fifo.cpp
+    {
         g_gxPipeBytes += u32(size);
         u8* d = g_gxPipe + g_gxPipeLen;
         if (size == 4) {
@@ -94,15 +101,17 @@ void ioWrite(u32 a, u32 v, int size) {
         }
         g_gxPipeLen += u32(size);
         if (g_gxPipeLen >= 32) {
+            if (s_quiet) {
+                g_gxPipeLen -= 32;
+                return;
+            }
             printf("burst");
             for (int i = 0; i < 32; i++) printf(" %02X", g_gxPipe[i]);
             printf(" (total %llu)\n", (unsigned long long)g_gxPipeBytes);
             g_gxPipeLen -= 32;
             if (g_gxPipeLen) memcpy(g_gxPipe, g_gxPipe + 32, g_gxPipeLen);
         }
-        return;
     }
-    printf("ioWrite %08X/%d = %08X\n", a, size, v);
 }
 void watchStore(u32 a, u32 v, int size) { printf("watch %08X/%d = %08X\n", a, size, v); }
 
@@ -212,6 +221,81 @@ static u32 randAddr(int size) {
 
 using namespace rt;
 
+// bench: generated-code-like blocks (registers in Ctx, as the recompiler emits them)
+[[gnu::noinline]] static void blkLoad(Ctx& c) {
+    for (u32 i = 0; i < 1024; i++) {
+        c.r[3] = rd32(c.r[4] + 0x10);
+        c.r[5] += c.r[3];
+        c.r[4] += 4;
+    }
+}
+[[gnu::noinline]] static void blkLoad4(Ctx& c) {  // a struct read: four fields off one base
+    for (u32 i = 0; i < 256; i++) {
+        c.r[3] = rd32(c.r[4] + 0x10);
+        c.r[5] = rd32(c.r[4] + 0x14);
+        c.r[6] = rd32(c.r[4] + 0x18);
+        c.r[7] = rd32(c.r[4] + 0x1C);
+        c.r[8] += c.r[3] ^ c.r[5] ^ c.r[6] ^ c.r[7];
+        c.r[4] += 16;
+    }
+}
+[[gnu::noinline]] static void blkStore4(Ctx& c) {  // a struct write: the base is reloaded after each store
+    for (u32 i = 0; i < 256; i++) {
+        wr32(c.r[4] + 0x10, c.r[3]);
+        wr32(c.r[4] + 0x14, c.r[5]);
+        wr32(c.r[4] + 0x18, c.r[6]);
+        wr32(c.r[4] + 0x1C, c.r[7]);
+        c.r[4] += 16;
+    }
+}
+[[gnu::noinline]] static void blkStore(Ctx& c) {
+    for (u32 i = 0; i < 1024; i++) {
+        wr32(c.r[4] + 0x10, c.r[5]);
+        c.r[5] += 3;
+        c.r[4] += 4;
+    }
+}
+[[gnu::noinline]] static void blkLfd(Ctx& c) {
+    for (u32 i = 0; i < 512; i++) {
+        c.f[1] += bdbl(rd64(c.r[4] + 0x10));
+        c.r[4] += 8;
+    }
+}
+[[gnu::noinline]] static void blkPipe(Ctx& c) {
+    for (u32 i = 0; i < 1024; i++) wr32(0xCC008000u, c.r[5] + i);
+}
+static double nowNs() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e9 + t.tv_nsec;
+}
+static void bench() {
+    // every test page mapped writable with C set (one write each), then timed loops
+    for (u32 i = 0; i < 40; i++) wr32(pageVa(i), 0);
+    s_quiet = true;
+    struct { const char* name; void (*fn)(Ctx&); u32 base; u32 n; } cases[] = {
+        {"rd32 MEM1", blkLoad, 0x80100000u, 1024},   {"rd32 VM hit", blkLoad, 0x7F000000u, 1024},
+        {"wr32 MEM1", blkStore, 0x80100000u, 1024},  {"wr32 VM hit", blkStore, 0x7F000000u, 1024},
+        {"rd64 MEM1", blkLfd, 0x80100000u, 512},     {"rd64 VM hit", blkLfd, 0x7F000000u, 512},
+        {"rd32x4 MEM1", blkLoad4, 0x80100000u, 1024}, {"rd32x4 VM hit", blkLoad4, 0x7F000000u, 1024},
+        {"wr32x4 MEM1", blkStore4, 0x80100000u, 1024}, {"wr32x4 VM hit", blkStore4, 0x7F000000u, 1024},
+        {"wr32 GX pipe", blkPipe, 0, 1024},
+    };
+    for (auto& k : cases) {
+        double best = 1e30;
+        for (int rep = 0; rep < 7; rep++) {
+            const double t0 = nowNs();
+            for (int it = 0; it < 2000; it++) {
+                s_ctx.r[4] = k.base;
+                k.fn(s_ctx);
+            }
+            const double ns = (nowNs() - t0) / (2000.0 * k.n);
+            if (ns < best) best = ns;
+        }
+        fprintf(stderr, "%-14s %.3f ns/access\n", k.name, best);
+    }
+}
+
 int main(int argc, char** argv) {
     s_rng = argc > 1 ? strtoull(argv[1], nullptr, 0) : 1;
     const long steps = argc > 2 ? atol(argv[2]) : 200000;
@@ -236,6 +320,10 @@ int main(int argc, char** argv) {
     s_ctx.r[1] = 0x80300000u;
     for (int i = 0; i < 8; i++) s_ctx.gqr[i] = 0;
 
+    if (argc > 3 && !strcmp(argv[3], "bench")) {
+        bench();
+        return 0;
+    }
     for (long step = 0; step < steps; step++) {
         if (rnd() % 8 == 0) pagerChurn();
         const u32 op = rnd() % 16;
