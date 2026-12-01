@@ -1227,6 +1227,10 @@ void pageDisplay(settings::Settings& s) {
                   "can be missing, as the game only draws what a 4:3 screen would show)."))
         s_changed = true;
 #endif
+    if (toggleRow("Hide glows behind objects", s.glowOcclusion,
+                  "Engine glows and lights hide behind ships and walls. Off: faster on the Steam Deck and some "
+                  "AMD cards, but glows show through what is in front of them."))
+        s_changed = true;
     if (toggleRow("Fill menu backgrounds", s.tileMenus,
                   "Widescreen: the menus' panel backgrounds repeat into the sides of the screen."))
         s_changed = true;

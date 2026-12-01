@@ -2323,7 +2323,8 @@ void setMenuTiling(bool on) {
 // late, as Aurora's readback is, and found again by the peek's place in the frame's sequence
 // (the same glows are tested in the same order each frame). The peeks of one burst (no GX
 // command between them: the EFB is the same) go in one capture, sent before the next command.
-// R2_NO_EFB_PEEKS=1: EFB depth reads give 0 again (A/B).
+// The setting glow_occlusion (off by default since v0.3.1, issue #7) turns the reads on;
+// R2_NO_EFB_PEEKS=1 / =0 forces them off / on whatever the setting says (A/B).
 namespace {
 constexpr u32 kPeekBursts = 8;
 std::vector<AuroraReadbackPeekRequest> s_peekPending;
@@ -2348,11 +2349,11 @@ void flushPeeks() {
 }  // namespace
 
 u32 efbPeekZ(u32 x, u32 y) {
-    static const bool off = [] {
+    static const int forced = [] {
         const char* e = getenv("R2_NO_EFB_PEEKS");
-        return e && *e && *e != '0';
+        return e && *e ? (*e != '0' ? 0 : 1) : -1;  // 0 off, 1 on, -1 the setting
     }();
-    if (off) return 0;
+    if (forced == 0 || (forced < 0 && !settings::get().glowOcclusion)) return 0;
     if (s_peekFrame != s_frames) {
         flushPeeks();
         s_peekFrame = s_frames;
