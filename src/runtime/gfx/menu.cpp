@@ -1251,7 +1251,8 @@ void pageDisplay(settings::Settings& s) {
                   "A shader seen for the first time is drawn with a generic one while it compiles: no pop-in, but more "
                   "GPU work."))
         s_changed = s_display = true;
-    if (cpuspeed::available()) {  // (SteamOS) * Red Two fdee314
+    // Full CPU speed (SteamOS only) * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited)
+    if (cpuspeed::available()) {
         const std::string help = "SteamOS keeps the CPU near its base clock unless a game asks for more, and the busiest "
                                  "missions then drop below 60 fps on a Steam Deck. On: the CPU at full speed while the game "
                                  "runs, as it was when the game quits. Uses more battery. Now: " +

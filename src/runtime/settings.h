@@ -81,8 +81,9 @@ struct Settings {
     // runs (objects whose shader is not ready yet are skipped for a few frames: pop-in).
     bool precompileShaders = true;
     // SteamOS: the CPU governor "performance" while the game runs, the one found at start again
-    // when it quits (cpu_speed.cpp; a Steam Deck otherwise held the cores at 2.4 GHz). * Red Two
-    // fdee314. Off by default on the perf branch (Red Two: on) until it is tested on a Deck.
+    // when it quits (cpu_speed.cpp; a Steam Deck otherwise held the cores at 2.4 GHz). * Ported from
+    // Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited). Off by default on the perf branch (Red
+    // Two: on) until it is tested on a Deck.
     bool fullCpuSpeed = false;
     // audio
     int volume = 100;            // master volume, 0..100 (output gain (volume/100)^2)

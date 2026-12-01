@@ -69,7 +69,7 @@ void set(const std::string& key, const std::string& value) {
     else if (key == "show_fps") s.showFps = parseBool(value);
     else if (key == "ubershaders") s.ubershaders = parseBool(value);
     else if (key == "precompile_shaders") s.precompileShaders = parseBool(value);
-    else if (key == "full_cpu_speed") s.fullCpuSpeed = parseBool(value);
+    else if (key == "full_cpu_speed") s.fullCpuSpeed = parseBool(value);  // * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited)
     else if (key == "hud_edges") s.hudEdges = parseBool(value);
     else if (key == "wide_culling") s.wideCulling = parseBool(value);
     else if (key == "tile_menus") s.tileMenus = parseBool(value);
