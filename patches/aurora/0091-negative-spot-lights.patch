@@ -1,0 +1,62 @@
+From 1230017fb6aecc92d53c7c87413f3d00bd4f7354 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 13:03:52 -0600
+Subject: [PATCH] Spot lights: the angle term is clamped, not the quotient (a
+ negative distance attenuation subtracts)
+
+---
+ lib/gx/shader.cpp | 20 ++++++++++++++++++--
+ lib/gx/uber.cpp   |  3 ++-
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+index 812c433..a288aa2 100644
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -811,11 +811,27 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8
+   if (cc.attnFn == GX_AF_NONE) {
+     lightAttnFn = "attn = 1.0;"s;
+   } else if (cc.attnFn == GX_AF_SPOT) {
+-    lightAttnFn = fmt::format(R"""(
++    // R2_OLD_SPOT_ATTN=1 (a test): the quotient clamped as before (no negative lights)
++    static const bool oldSpot = [] {
++      const char* e = std::getenv("R2_OLD_SPOT_ATTN");
++      return e && *e == '1';
++    }();
++    if (oldSpot) {
++      lightAttnFn = R"""(
++          var cosine = max(0.0, dot(ldir, light.dir));
++          var cos_attn = dot(light.cos_att, vec3f(1.0, cosine, cosine * cosine));
++          var dist_attn = dot(light.dist_att, vec3f(1.0, dist, dist2));
++          attn = max(0.0, cos_attn / dist_attn);)""";
++    } else {
++      lightAttnFn = R"""(
+           var cosine = max(0.0, dot(ldir, light.dir));
+           var cos_attn = dot(light.cos_att, vec3f(1.0, cosine, cosine * cosine));
+           var dist_attn = dot(light.dist_att, vec3f(1.0, dist, dist2));
+-          attn = max(0.0, cos_attn / dist_attn);)""");
++          // The hardware clamps the angle term, not the quotient: a light with a negative distance
++          // attenuation subtracts (Rebel Strike's sky scattering pairs such lights to encode the
++          // angle to the sun in COLOR0, then reads its haze tables with that color)
++          attn = select(max(0.0, cos_attn / dist_attn), max(0.0, cos_attn) / dist_attn, dist_attn < 0.0);)""";
++    }
+   } else if (cc.attnFn == GX_AF_SPEC) {
+     std::string dist_attn = diffFn != GX_DF_NONE
+                                 ? "max(0.0, dot(normalize(light.dist_att), vec3f(1.0, attn, attn * attn)));"
+diff --git a/lib/gx/uber.cpp b/lib/gx/uber.cpp
+index 6d6f3c4..56fec3f 100644
+--- a/lib/gx/uber.cpp
++++ b/lib/gx/uber.cpp
+@@ -325,7 +325,8 @@ fn channel(c: u32, vtx: vec4f, mv_pos: vec3f, mv_nrm: vec3f) -> vec4f {
+             let cosine = max(0.0, dot(ldir, light.dir));
+             let cos_attn = dot(light.cos_att, vec3f(1.0, cosine, cosine * cosine));
+             let dist_attn = dot(light.dist_att, vec3f(1.0, dist, dist2));
+-            attn = max(0.0, cos_attn / dist_attn);
++            // The angle term is clamped, not the quotient: a negative distance attenuation subtracts
++            attn = select(max(0.0, cos_attn / dist_attn), max(0.0, cos_attn) / dist_attn, dist_attn < 0.0);
+         } else if (attn_fn == 0u) {
+             attn = select(0.0, max(0.0, dot(mv_nrm, light.dir)), dot(mv_nrm, ldir) >= 0.0);
+             let cos_attn = dot(light.cos_att, vec3f(1.0, attn, attn * attn));
+-- 
+2.43.0
+
