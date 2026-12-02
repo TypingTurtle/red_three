@@ -1255,7 +1255,7 @@ void pageDisplay(settings::Settings& s) {
     if (cpuspeed::available()) {
         const std::string help = "SteamOS keeps the CPU near its base clock unless a game asks for more, and the busiest "
                                  "missions then drop below 60 fps on a Steam Deck. On: the CPU at full speed while the game "
-                                 "runs, as it was when the game quits. Uses more battery. Now: " +
+                                 "runs, as it was when the game quits. Uses more battery and runs warmer: turn off to save battery. Now: " +
                                  cpuspeed::statusText() + ".";
         if (toggleRow("Full CPU speed", s.fullCpuSpeed, help.c_str())) {
             cpuspeed::apply(s.fullCpuSpeed);
