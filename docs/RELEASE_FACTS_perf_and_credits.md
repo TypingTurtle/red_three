@@ -32,7 +32,7 @@ They will be re-measured on the final release-candidate build overnight; update 
 - \* Full CPU speed on SteamOS: Red Two, commit fdee314. MIT, Copyright (c) 2026 fhclimited.
 - \* Due events run at the next safepoint: Red Two, commit fee44ce, which took it from ZeDctr's
   Red Two Plus (github.com/ZeDctr/red_two_plus). Ships switched off (test switch R2_PERF_EVNOW=1
-  only). Same choice as the palette code.
+  only). Credit it if the code ships, or ask Claude to remove it.
 - Not included and not credited: Red Two's GX worker (1590509) and palette hashing (fdee314's
   palette part): tried, no gain with Rebel Strike, removed.
 
