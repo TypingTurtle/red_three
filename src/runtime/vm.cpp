@@ -12,8 +12,34 @@
 
 namespace rt {
 
+#ifndef R2_FAST_MEM
 u8* g_vmRead[kVmLen >> 12];
 u8* g_vmWrite[kVmLen >> 12];
+// the software TLB: page `a` (VM region) reads/writes at host page r/w (null: not cached)
+static inline void tlbSet(u32 a, u8* r, u8* w) {
+    const u32 i = (a - kVmStart) >> 12;
+    g_vmRead[i] = r;
+    g_vmWrite[i] = w;
+}
+static inline void tlbClearAll() {
+    memset(g_vmRead, 0, sizeof g_vmRead);
+    memset(g_vmWrite, 0, sizeof g_vmWrite);
+}
+#else
+// R2_FAST_MEM (ctx.h): the same TLB as host-minus-guest deltas by guest page; only the VM's
+// entries are ever written.
+alignas(64) intptr_t g_vmReadDelta[1u << 20];
+alignas(64) intptr_t g_vmWriteDelta[1u << 20];
+static inline intptr_t tlbDelta(u32 a, u8* host) { return host ? intptr_t(host) - intptr_t(a & ~0xFFFu) : 0; }
+static inline void tlbSet(u32 a, u8* r, u8* w) {
+    g_vmReadDelta[a >> 12] = tlbDelta(a, r);
+    g_vmWriteDelta[a >> 12] = tlbDelta(a, w);
+}
+static inline void tlbClearAll() {
+    memset(&g_vmReadDelta[kVmStart >> 12], 0, (kVmLen >> 12) * sizeof(intptr_t));
+    memset(&g_vmWriteDelta[kVmStart >> 12], 0, (kVmLen >> 12) * sizeof(intptr_t));
+}
+#endif
 
 namespace {
 u32 s_sr[16];
@@ -162,10 +188,7 @@ void vmAramReport() {
          byState[0xC], byState[0x8], byState[0xF], byState[0x4], mib.c_str(), diff.empty() ? " none" : diff.c_str());
 }
 
-void vmFlushAll() {
-    memset(g_vmRead, 0, sizeof g_vmRead);
-    memset(g_vmWrite, 0, sizeof g_vmWrite);
-}
+void vmFlushAll() { tlbClearAll(); }
 
 void vmSetSdr1(u32 v) {
     s_sdr1 = v;
@@ -181,11 +204,7 @@ void mtsr(Ctx&, u32 n, u32 v) {
 u32 mfsr(Ctx&, u32 n) { return s_sr[n & 15]; }
 
 void tlbie(Ctx&, u32 ea) {
-    if (isVm(ea)) {
-        const u32 i = (ea - kVmStart) >> 12;
-        g_vmRead[i] = nullptr;
-        g_vmWrite[i] = nullptr;
-    }
+    if (isVm(ea)) tlbSet(ea, nullptr, nullptr);
 }
 
 // R2_RWATCH=<addr>,<len> (hex, VM region): log guest reads of that range, by function (with
@@ -211,7 +230,6 @@ static void rwatchNote(u32 a) {
 bool vmMapped(u32 a) { return isVm(a) && walk(a).found; }
 
 u8* vmMiss(u32 a, bool write) {
-    const u32 idx = (a - kVmStart) >> 12;
     static const bool rwInit = [] {
         if (const char* s = getenv("R2_RWATCH")) {
             char* end;
@@ -235,9 +253,9 @@ u8* vmMiss(u32 a, bool write) {
                 const u32 frame = w1 & 0xFFFFF000u;
                 u8* host = physPtr(frame, 0x1000);
                 if (!host) fatal("VM page %08X maps to frame %08X outside MEM1", a & ~0xFFFu, frame);
-                g_vmRead[idx] = rwatchPage(a) ? nullptr : host;
                 // writes go straight through once C is set and the page is writable
-                g_vmWrite[idx] = ((w1 & 0x80) && ppAllows(s_sr[a >> 28], pp, true)) ? host : nullptr;
+                tlbSet(a, rwatchPage(a) ? nullptr : host,
+                       ((w1 & 0x80) && ppAllows(s_sr[a >> 28], pp, true)) ? host : nullptr);
                 return host;
             }
             dsisr = 0x08000000u | 0x02000000u;  // protection violation on a store
@@ -263,6 +281,46 @@ u32 rdSplit(u32 a, int n) {
 void wrSplit(u32 a, u32 v, int n) {
     for (int i = 0; i < n; i++) *vmw(a + u32(i)) = u8(v >> (8 * (n - 1 - i)));
 }
+
+#ifdef R2_FAST_MEM
+// The VM accesses ctx.h's inline fast path does not finish (TLB miss or page crossing), as the
+// default build's inline code does them.
+u32 vmRdSlow(u32 a, int n) {
+    if (n > 1 && crossesPage(a, u32(n))) return rdSplit(a, n);
+    const u8* p = vmr(a);
+    if (n == 1) return *p;
+    if (n == 2) {
+        u16 v;
+        memcpy(&v, p, 2);
+        return __builtin_bswap16(v);
+    }
+    u32 v;
+    memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+}
+void vmWrSlow(u32 a, u32 v, int n) {
+    if (n > 1 && crossesPage(a, u32(n))) return wrSplit(a, v, n);
+    u8* p = vmw(a);
+    if (n == 1) {
+        *p = u8(v);
+    } else if (n == 2) {
+        const u16 s = __builtin_bswap16(u16(v));
+        memcpy(p, &s, 2);
+    } else {
+        const u32 s = __builtin_bswap32(v);
+        memcpy(p, &s, 4);
+    }
+}
+// rd64/wr64 that are not one access in one page: the default build's two 32-bit accesses
+u64 rd64Slow(u32 a) {
+    const u64 hi = rd32(a);
+    return (hi << 32) | rd32(a + 4);
+}
+void wr64Slow(u32 a, u64 v) {
+    wr32(a, u32(v >> 32));
+    wr32(a + 4, u32(v));
+}
+#endif
 
 }  // namespace rt
 

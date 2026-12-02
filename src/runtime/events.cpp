@@ -193,13 +193,24 @@ void eventsInit() {
 }
 #endif
 
+// R2_PERF_EVNOW=1 (perf test switch, off by default): an event scheduled for a time that has
+// already passed is raised at once, so the guest's next safepoint runs it instead of waiting up to
+// 0.2 ms for the timer thread's next pass. * Ported from Red Two (fee44ce, MIT, Copyright (c) 2026
+// fhclimited), which took it from ZeDctr's fork Red Two Plus.
+static const bool s_evNow = getenv("R2_PERF_EVNOW") && atoi(getenv("R2_PERF_EVNOW")) != 0;
+
 void schedule(int id, u64 at) {
     if (!at) at = 1;
-    std::lock_guard lk(s_mu);
-    s_due[id] = at;
-    const u64 before = s_earliest.load();
-    recomputeEarliest();
-    if (s_earliest.load() < before) wakeTimer();
+    bool dueNow = false;
+    {
+        std::lock_guard lk(s_mu);
+        s_due[id] = at;
+        const u64 before = s_earliest.load();
+        recomputeEarliest();
+        if (s_earliest.load() < before) wakeTimer();
+        if (s_evNow) dueNow = at <= tbNow();
+    }
+    if (dueNow) raisePending();
 }
 
 void unschedule(int id) {
@@ -217,6 +228,16 @@ u64 g_idleWaits = 0;  // R2_GX_LOG statistics
 u64 tbHostNow() { return tbNow() - s_warp.load(std::memory_order_relaxed); }
 
 u64 g_warpTb = 0;  // total idle skip (R2_GX_LOG / the session log)
+u64 g_benchViWanted = 0;  // R2_BENCH_UNCAP: when the held retrace would be due (hw.cpp onVi)
+bool g_benchCsv = getenv("R2_BENCH_CSV") && *getenv("R2_BENCH_CSV");
+u64 g_idleByEv[EV_COUNT] = {};  // (R2_BENCH_CSV) the game thread's waits by the event waited for
+// R2_BENCH_UNCAP=<retrace>: uncapped from that retrace on (1: from the start). Start it after
+// the mission has loaded: frames outrunning the game's own loader crashed a menu load (a guest
+// race between its load fiber and the main loop that 60 Hz pacing never exposes).
+bool benchUncap() {
+    static const u32 from = getenv("R2_BENCH_UNCAP") ? u32(atoi(getenv("R2_BENCH_UNCAP"))) : 0;
+    return from && viRetraceCount() >= from;
+}
 
 // Idle skip: while the game shows nothing new - the VI is off (a video mode switch) or no frame
 // has come for a while (loading at a cut into a cutscene) - and it only waits for the next timed
@@ -230,6 +251,37 @@ static bool idleSkip(u64 now) {
     // Skipping a cinematic other than a movie (hle_game_glre64.cpp): nothing is shown, so every
     // wait jumps to the next event. A cutscene runs to its end by the clock - its streamed speech and music - so
     // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.
+    // Benchmark (R2_BENCH_UNCAP=1, test only): the 60 cap lifted without changing what a frame
+    // simulates. The guest clock jumps over the wait for the next retrace, so each frame still advances the game by
+    // one 59.94 Hz retrace of guest time, but frames come as fast as the host can make them;
+    // sound is muted (it can't keep pace). Off by default; never in normal play.
+    if (benchUncap()) {
+        static bool once = false;
+        if (!once) once = true, setAudioSpeed(1.0, true), logf("bench", "uncapped: retraces on demand, one a frame; sound muted (normal speed)");
+        // The retrace is held (hw.cpp onVi schedules it far ahead): it comes only when the game
+        // waits for it, so each frame sees exactly one retrace however long it took (the game's
+        // time step stays 1/59.94 s, as at full speed). Disc, ARAM and DSP completions keep
+        // their host-time pace (jumping over those too crashed a menu load: a guest race).
+        const u64 w = g_benchViWanted;
+        if (!w) return false;
+        const u64 e = s_earliest.load();
+        if (e != ~0ull && e < w && s_due[EV_VI] != e) {  // another event first
+            // the audio interrupts (AI DMA blocks, the DSP's mixes) come every few ms of guest
+            // time: waiting for them at host pace held uncapped frames near 68 fps on Sam's PC.
+            // Sound is muted, so they jump too; disc, ARAM and the rest keep their pace.
+            if (e <= now || (s_due[EV_AI] != e && s_due[EV_DSP] != e)) return false;
+            g_warpTb += e - now;
+            s_warp.fetch_add(e - now, std::memory_order_relaxed);
+            return true;
+        }
+        if (w > now) {
+            g_warpTb += w - now;
+            s_warp.fetch_add(w - now, std::memory_order_relaxed);
+        }
+        g_benchViWanted = 0;
+        schedule(EV_VI, tbNow());
+        return true;
+    }
     if (cinematicSkip() && secondsSinceMovieRead() > 2.0) {  // (not through a movie: it starved its stream)
         const u64 e = s_earliest.load();
         if (e == ~0ull || e <= now) return false;
@@ -263,8 +315,16 @@ void idleWait(Ctx& c, u32 pc) {
         g_idleWaits++;
         // The timer thread signals when an event is due; the timeout only bounds a missed wake.
         const u64 t0 = tbNow();
+        int kind = -1;  // what the wait is for (the benchmark CSV's idle breakdown)
+        if (g_benchCsv) {
+            const u64 e = s_earliest.load();
+            for (int id = 0; id < EV_COUNT && e != ~0ull; id++)
+                if (s_due[id] == e) { kind = id; break; }
+        }
         waitGuest(4);
-        g_idleTb += tbNow() - t0;  // (the session log's "game thread busy")
+        const u64 dt = tbNow() - t0;
+        g_idleTb += dt;  // (the session log's "game thread busy")
+        if (kind >= 0) g_idleByEv[kind] += dt;
     }
     poll(c, pc);
 }

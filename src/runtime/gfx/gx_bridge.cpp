@@ -31,6 +31,8 @@
 #include <dolphin/gx/GXCommandList.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <bitset>
 #include <cstdio>
 #include <cstdlib>
@@ -118,11 +120,21 @@ Array s_arrays[16];
 struct TexMap {
     bool dirty = true;
     u64 frame = ~0ull;  // frame the map was last sent
+    // R2_PERF_TLUT: a palette texture's Aurora palette slot and its object, as sent *
+    u32 tlutSlot = ~0u, tlutId = 0;
 };
 TexMap s_tex[8];
 
 struct TlutLoad {
     u32 addr = 0, entries = 0;
+    // R2_PERF_TLUT: the palette's contents, hashed once after the load (bindTlut) *, and a copy of
+    // them: hashed again only if the memory changed since. (Red Two keeps the load-time hash, as the
+    // hardware's TMEM copy would; Rebel Strike rewrites a palette between draws after loading it,
+    // ~70 draws a frame for a moment of Battlefield Hoth, and following memory keeps the picture
+    // exactly as it was.)
+    u64 hash = 0;
+    bool hashed = false;
+    std::vector<u8> copy;
 };
 std::unordered_map<u32, TlutLoad> s_tlutLoads;  // TMEM offset -> last load
 struct TlutSlot {
@@ -311,7 +323,18 @@ bool s_copyLog = false;  // R2_COPY_LOG: every display copy and where it lands
 // sync tokens and the CP's status and pointers: syncing there keeps memory the game reuses
 // afterwards (vertex arrays, textures) from being read late. R2_GX_THREAD=0 renders inline.
 bool s_gxThread = false;
+// The GX worker (R2_PERF_GXWORKER, after onCommand): the bridge's work for most commands on a
+// thread of its own. workerDrain: the game thread waits until it has handled every command
+// handed over so far. *
+void workerDrain();
+u64 s_workerWaits = 0, s_workerWaitTb = 0;  // those waits (R2_FRAME_LOG) *
+bool s_workerOn = false;
+bool s_workerCopies = false;  // R2_PERF_GXWORKER=2: texture copies on the worker too
+thread_local bool t_onWorker = false;
+bool s_recordSkip = false;  // (on the worker) cinematicSkip() as it was when the command was handed over
+std::string s_workerToast;  // a toast from the worker, shown by the game thread at the end of the frame
 void gpSync() {
+    workerDrain();  // (the bridge first: commands it still holds have not reached Aurora) *
     if (s_gxThread && s_inFrame) fifo::drain();
 }
 
@@ -411,6 +434,10 @@ void frameLog(u64 endStart, u64 endDone) {
              (unsigned long long)over, ms(maxInterval), ms(endSum) / double(frames), ms(endMax),
              (unsigned long long)(drawsSum / frames), (unsigned long long)drawsMax, vertMax >> 10, idxMax >> 10,
              uniMax >> 10, storMax >> 10);
+        if (s_workerOn)  // the game thread's waits on the GX worker *
+            logf("frame", "waits on the GX worker a frame: %.1f, %.2f ms", double(s_workerWaits) / double(frames),
+                 ms(s_workerWaitTb) / double(frames));
+        s_workerWaits = s_workerWaitTb = 0;
         windowStart = endDone;
         frames = over = maxInterval = endSum = endMax = drawsSum = drawsMax = 0;
         vertMax = idxMax = uniMax = storMax = 0;
@@ -560,6 +587,10 @@ void savePicture(Picture pic) {
 
 void endFrame() {
     if (!s_inFrame) return;
+    if (!s_workerToast.empty()) [[unlikely]] {  // (the worker is idle here: endFrame runs at a display copy)
+        toast(s_workerToast);
+        s_workerToast.clear();
+    }
     menuDraw();
     touchDraw();
     const u64 endStart = tbNow();
@@ -689,16 +720,34 @@ u64 hashBytes(const u8* p, u32 n) {
     return h;
 }
 
+// R2_PERF_TLUT=1 (perf test switch, off by default): a palette is hashed once per load instead of
+// at every bind (and again only if its memory changed), and a palette texture is sent again within a
+// frame only when its registers or its bound palette changed (before, every draw redid all of
+// prepareTextures for it). * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited);
+// the memory check is Red Three's.
+const bool s_perfTlut = envFlag("R2_PERF_TLUT");
+
 // Bind the palette the texture names (TX_SETTLUT: TMEM offset + format) to an Aurora slot.
 u32 bindTlut(u32 tlutReg) {
     const u32 tmem = tlutReg & 0x3FF, fmt = (tlutReg >> 10) & 3;
     auto it = s_tlutLoads.find(tmem);
     if (it == s_tlutLoads.end()) return 0;
-    const TlutLoad& ld = it->second;
+    TlutLoad& ld = it->second;
     const u32 bytes = ld.entries * 2;
     const u8* src = physPtr(ld.addr, bytes);
     if (!src) return 0;
-    const u64 key = hashBytes(src, bytes) ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
+    u64 contents;
+    if (s_perfTlut) {  // (once a load, unless the memory changed; see TlutLoad) *
+        if (!ld.hashed || memcmp(src, ld.copy.data(), bytes) != 0) {
+            ld.hash = XXH3_64bits(src, bytes);
+            ld.hashed = true;
+            ld.copy.assign(src, src + bytes);
+        }
+        contents = ld.hash;
+    } else {
+        contents = hashBytes(src, bytes);
+    }
+    const u64 key = contents ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
     u32& id = s_tlutIds[key];
     if (!id) id = s_nextTlutId++;
     u32 slot = 0;
@@ -811,14 +860,24 @@ void prepareTextures() {
         const u32 image0 = s_bp[base + 0x08];
         const u32 fmt = (image0 >> 20) & 0xF;
         // re-sent when the registers change, once a frame (contents may change behind
-        // unchanged registers: movies, render targets), and for palettes
-        if (!t.dirty && t.frame == s_frames && !isPalette(fmt)) continue;
+        // unchanged registers: movies, render targets), and for palettes (R2_PERF_TLUT: only when the
+        // palette bound to them changed, a new load or its Aurora slot taken by another's *)
+        const bool pal = isPalette(fmt);
+        if (!t.dirty && t.frame == s_frames && !pal) continue;
+        const u32 addr = (image3 & 0x1FFFFF) << 5;
+        u8* host = addr ? physPtr(addr, 32) : nullptr;
+        u32 tlut = 0;
+        if (s_perfTlut) {
+            // (bound only for a texture there: binding takes one of Aurora's 16 palette slots)
+            tlut = pal && host ? bindTlut(tlutReg) : 0;
+            if (!t.dirty && t.frame == s_frames && tlut == t.tlutSlot && s_tlutSlots[tlut].id == t.tlutId) continue;
+            t.tlutSlot = tlut;
+            t.tlutId = pal && host ? s_tlutSlots[tlut].id : 0;
+        }
         t.dirty = false;
         t.frame = s_frames;
-        const u32 addr = (image3 & 0x1FFFFF) << 5;
         if (!addr) continue;
         const u32 w = (image0 & 0x3FF) + 1, h = ((image0 >> 10) & 0x3FF) + 1;
-        u8* host = physPtr(addr, 32);
         if (!host) continue;
         if (const auto it = s_copyDests.find(addr); it != s_copyDests.end() && it->second.checked != s_frames) {
             it->second.checked = s_frames;
@@ -843,7 +902,7 @@ void prepareTextures() {
         const u32 mode0 = s_bp[base + 0x00], mode1 = s_bp[base + 0x04];
         const u32 minFilter = (mode0 >> 5) & 7;
         const bool mips = (minFilter == 1 || minFilter == 2 || minFilter == 5 || minFilter == 6) && ((mode1 >> 8) & 0xFF) > 0;
-        const u32 tlut = isPalette(fmt) ? bindTlut(tlutReg) : 0;
+        if (!s_perfTlut && pal) tlut = bindTlut(tlutReg);
         static const bool logTex = envFlag("R2_TEX_LOG");
         if (logTex) {
             // with Dolphin's replacement name (tex1_<w>x<h>[_m]_<XXH64 of level 0>[_<palette>]_<fmt>)
@@ -1052,6 +1111,9 @@ void prepareCopy(u32 cp) {
 // build/gx_frame_<frame>.txt
 u64 s_dumpAtTb = 0;   // R2_GX_DUMP=t<seconds>[;t<seconds>...][,<count>]: frames after those times
 std::vector<u64> s_dumpTimes;
+// R2_GX_DUMP=r<retrace>[;r<retrace>...][,<count>]: the frames presented once that many retraces have
+// passed (the same game moment in every run and on every machine, also with R2_BENCH_UNCAP)
+bool s_dumpByRetrace = false;
 u64 s_dumpLast = ~0ull;
 // indexed XF loads seen in the dump: their memory is printed again when the dump closes, to
 // compare what the GP read with what the CPU had written by the end of the frame
@@ -1059,6 +1121,10 @@ struct DumpedLoad {
     u32 addr, words;
 };
 std::vector<DumpedLoad> s_dumpLoads;
+
+// a timed dump's (t / r) time has come (game thread only: see commandSink)
+bool dumpTimeCome() { return s_dumpAtTb && (s_dumpByRetrace ? u64(viRetraceCount()) : tbNow()) >= s_dumpAtTb; }
+bool dumpDue() { return dumpTimeCome() && !s_dump; }
 
 void dumpCommand(const u8* p, u32 len) {
     const u8 op = p[0];
@@ -2291,6 +2357,7 @@ void tileFrameEnd() {
 // F10 or its controller hotkey (hotkeys.cpp): dump the next two frames' GX commands to the user
 // folder's logs (gx_frame_<n>.txt) with their pictures, for a picture that comes out wrong
 void requestFrameDump() {
+    workerDrain();  // (from a hotkey mid-frame: the worker reads these) *
     if (s_dump || s_dumpFrame != ~0ull) return;  // (one at a time)
     s_dumpFrame = s_frames + 1;
     s_dumpCount = 2;
@@ -2300,8 +2367,13 @@ void requestFrameDump() {
 
 void markSessionClean() { sessionClean(); }
 
+// Before a direct call into Aurora from the game thread mid-frame (menu.cpp): the GX worker
+// writes Aurora's FIFO, and those calls drain it or change state its draws are recorded with. *
+void gxWorkerSync() { workerDrain(); }
+
 void setMenuTiling(bool on) {
     if (on == s_menuTiling) return;
+    workerDrain();  // (its draws read these) *
     s_menuTiling = on;
     s_tileTex.clear();
     s_tileRun.clear();
@@ -2354,6 +2426,10 @@ u32 efbPeekZ(u32 x, u32 y) {
         return e && *e ? (*e != '0' ? 0 : 1) : -1;  // 0 off, 1 on, -1 the setting
     }();
     if (forced == 0 || (forced < 0 && !settings::get().glowOcclusion)) return 0;
+    // With the GX worker on: the peek waits until the worker has sent every command before it, as
+    // before (its capture goes to Aurora in order with them, and the worker's onCommand flushes the
+    // pending peeks). The peeks of a burst come with no command between them: only the first waits.
+    workerDrain();
     if (s_peekFrame != s_frames) {
         flushPeeks();
         s_peekFrame = s_frames;
@@ -2383,7 +2459,9 @@ namespace {
 void onCommand(const u8* p, u32 len) {
     if (!s_peekPending.empty()) [[unlikely]] flushPeeks();
     ensureFrame();
-    if (s_dumpAtTb && tbNow() >= s_dumpAtTb && !s_dump) [[unlikely]] {
+    // (the game thread's view of the time: with the GX worker on, commandSink sends the command at
+    // which a timed dump becomes due here on the game thread, so it starts at the same frame)
+    if (dumpDue() && !t_onWorker) [[unlikely]] {  // (the cheap test first: the switch off costs nothing)
         s_dumpAtTb = 0;
         if (!s_dumpTimes.empty()) {
             s_dumpAtTb = s_dumpTimes.front();
@@ -2421,7 +2499,9 @@ void onCommand(const u8* p, u32 len) {
         fclose(s_dump);
         s_dump = nullptr;
         // on screen too, so a capture is known to have worked without opening the folder
-        toast("Frame captured: gx_frame_" + std::to_string(s_dumpFrame) + ".txt");
+        // (from the GX worker: shown by the game thread at the end of the frame)
+        if (t_onWorker) s_workerToast = "Frame captured: gx_frame_" + std::to_string(s_dumpFrame) + ".txt";
+        else toast("Frame captured: gx_frame_" + std::to_string(s_dumpFrame) + ".txt");
         s_dumpFrame = ~0ull;
         logf("gfx", "frames dumped to the logs folder (gx_frame_*.txt)");
     }
@@ -2434,7 +2514,8 @@ void onCommand(const u8* p, u32 len) {
         // Rebel Strike's Death Star renders its lights' textures as play starts, within the
         // skip's last 30 frames: after a held-B skip the level stayed black but for a few lights.
         const bool pass = s_vpKnown && 2.f * std::abs(asFloat(s_xfVp[0])) < 400.f;
-        if (cinematicSkip() && !pass) {
+        // (on the GX worker: the skip as it was when the game issued the draw)
+        if ((s_workerOn && t_onWorker ? s_recordSkip : cinematicSkip()) && !pass) {
             s_skipFrame = s_frames;
             s_frameDraws++;  // (counted all the same: the skip ends when frames are no longer a movie's)
             return;
@@ -2826,6 +2907,197 @@ void onCommand(const u8* p, u32 len) {
     }
 }
 
+// --- the GX worker (R2_PERF_GXWORKER) -------------------------------------------------------
+// * Ported from Red Two (MIT, Copyright (c) 2026 fhclimited), commit 1590509 ("GX worker: the
+// bridge's per-command work on a thread of its own"); adapted to Red Three's bridge.
+// onCommand for most commands on a thread of its own: the bridge's per-command work (register
+// shadows, a draw's arrays and textures, writing Aurora's FIFO) moves off the game thread. The
+// game thread keeps the CP model (gx_fifo.cpp) and copies each command into a ring; the worker
+// takes them in order. Aurora's FIFO has one writer at a time: the worker while it has commands,
+// the game thread only once the worker has handled everything before (workerDrain). That runs:
+// - the first command of a frame (ensureFrame: Aurora's frame, SDL's events),
+// - EFB copies (presentation, the VI, the menu, the frame dump pictures at the end of a frame),
+// - draw done and draw sync tokens (the game may reuse the memory behind earlier draws),
+// - commands too long for the ring, and the command at which a timed frame dump becomes due.
+// gpSync drains it too (CP reads, save states), as do the calls into the bridge and into Aurora
+// from outside that change what the worker reads or write Aurora's FIFO themselves (Red Three's:
+// EFB peeks, setMenuTiling, the frame dump hotkey, HUD anchoring, widened camera aspects, save
+// states, vblank's event polling). A cinematic skip's flag goes along with each command (the
+// record's second word), as it was when the game issued it. Guest memory the worker reads
+// (textures, palettes, indexed loads) it reads a little later than the game issued the command,
+// as the GPU did; the game waits for the GPU through the points above before reusing it.
+// R2_PERF_GXWORKER=1: on (with Aurora's own FIFO thread and 4 or more hardware threads, as Red
+// Two); =force: on with fewer hardware threads too (testing). Off by default and with R2_GX_SKIP.
+constexpr u64 kRingBytes = 16ull << 20;
+constexpr u32 kRingWrap = 0xFFFFFFFFu;  // a record's length: the rest of the ring is padding
+constexpr u32 kRecSkip = 1;             // a record's flags: cinematicSkip() when it was handed over
+u8* s_ring = nullptr;
+// Each on a cache line of its own: the game thread writes the head for every command, the worker
+// the done count for every command (sharing a line, they bounced between the cores each time).
+alignas(64) std::atomic<u64> s_ringHead{0};  // bytes the game thread has written (records: u32 length, u32 flags, bytes)
+alignas(64) std::atomic<u64> s_ringDone{0};  // bytes the worker has handled
+alignas(64) std::atomic<bool> s_workerAsleep{false};
+alignas(64) u64 s_doneSeen = 0;  // (game thread) the done count as last read: room known without reading it
+
+inline void cpuRelax() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+void workerLoop() {
+    t_onWorker = true;
+    u64 t = 0;
+    for (;;) {
+        u64 h = s_ringHead.load(std::memory_order_acquire);
+        if (t == h) {
+            // Some microseconds before sleeping; R2_PERF_GXWORKER_SPIN=<microseconds> spins longer
+            // (Red Three: on Sam's PC a sleeping worker took ~90 us to answer each of the game
+            // thread's ~19 waits a frame; on a machine with cores to spare it should stay awake
+            // through the gaps in a frame. Default: 1000 pauses, as Red Two.)
+            static const int spinUs = getenv("R2_PERF_GXWORKER_SPIN") ? atoi(getenv("R2_PERF_GXWORKER_SPIN")) : 0;
+            if (spinUs > 0) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spinUs);
+                for (u32 i = 0; t == h; i++) {
+                    cpuRelax();
+                    h = s_ringHead.load(std::memory_order_acquire);
+                    if ((i & 63) == 63 && std::chrono::steady_clock::now() >= until) break;
+                }
+            } else {
+                for (int i = 0; i < 1000 && t == h; i++) {
+                    cpuRelax();
+                    h = s_ringHead.load(std::memory_order_acquire);
+                }
+            }
+            if (t == h) {
+                // The game thread publishes a command with a plain store and wakes the worker if it
+                // sees it asleep; a command published as it fell asleep waits for the next one or
+                // for workerDrain, which wakes it (nothing needs a command handled before a drain).
+                s_workerAsleep.store(true);
+                if (s_ringHead.load() == t) s_ringHead.wait(t);
+                s_workerAsleep.store(false, std::memory_order_relaxed);
+                continue;
+            }
+        }
+        while (t != h) {
+            const u64 off = t % kRingBytes;
+            u32 head[2];
+            memcpy(head, s_ring + off, 8);
+            if (head[0] == kRingWrap) {
+                t += kRingBytes - off;
+            } else {
+                s_recordSkip = (head[1] & kRecSkip) != 0;
+                onCommand(s_ring + off + 8, head[0]);
+                t += (8 + u64(head[0]) + 7) & ~7ull;
+            }
+            s_ringDone.store(t, std::memory_order_release);
+        }
+    }
+}
+
+// Waits until the worker has handled every command handed over (it never sleeps with any left).
+// Short: a few per frame, at the end of what the game issued since the last.
+void workerDrain() {
+    if (!s_workerOn || t_onWorker) return;
+    const u64 h = s_ringHead.load(std::memory_order_relaxed);
+    if (s_ringDone.load(std::memory_order_acquire) == h) return;
+    const u64 t0 = tbNow();
+    s_ringHead.notify_one();  // (it may have fallen asleep as the last command came)
+    for (u32 i = 0; s_ringDone.load(std::memory_order_acquire) != h; i++) {
+        if (i < 4000) {
+            cpuRelax();
+        } else {
+            if ((i & 63) == 0) s_ringHead.notify_one();
+            std::this_thread::yield();
+        }
+    }
+    s_doneSeen = h;
+    s_workerWaits++;
+    s_workerWaitTb += tbNow() - t0;
+}
+
+void workerPush(const u8* p, u32 len, u32 flags) {
+    const u64 rec = (8 + u64(len) + 7) & ~7ull;
+    u64 h = s_ringHead.load(std::memory_order_relaxed);
+    const u64 off = h % kRingBytes;
+    const u64 pad = off + rec > kRingBytes ? kRingBytes - off : 0;
+    // room: the worker's handled bytes are free again (a full ring waits for it); its done count is
+    // read only when the last one read leaves too little
+    if (h + pad + rec - s_doneSeen > kRingBytes) {
+        for (u32 i = 0; h + pad + rec - (s_doneSeen = s_ringDone.load(std::memory_order_acquire)) > kRingBytes; i++) {
+            if (i < 4000) {
+                cpuRelax();
+            } else {
+                if ((i & 63) == 0) s_ringHead.notify_one();
+                std::this_thread::yield();
+            }
+        }
+    }
+    u64 at = off;
+    if (pad) {
+        memcpy(s_ring + off, &kRingWrap, 4);
+        at = 0;
+    }
+    const u32 head[2] = {len, flags};
+    memcpy(s_ring + at, head, 8);
+    memcpy(s_ring + at + 8, p, len);
+    s_ringHead.store(h + pad + rec, std::memory_order_release);
+    if (s_workerAsleep.load(std::memory_order_relaxed)) s_ringHead.notify_one();
+}
+
+// What must run on the game thread (see above): EFB copies, draw done, draw sync tokens
+bool gameThreadCommand(const u8* p, u32 len) {
+    if (p[0] != 0x61 || len < 5) return false;
+    const u8 reg = p[1];
+    // R2_PERF_GXWORKER=2 (Red Three): texture copies stay on the worker, in order with the draws
+    // around them. Rebel Strike makes ~16 EFB copies a frame (shadows, glow, the targeting
+    // computer) and the game thread waited for the worker at each: on Sam's PC those waits (14% of
+    // the game thread in Trials of a Jedi) cost more than the worker saved. A texture copy only
+    // changes the bridge's own state and Aurora's stream, both the worker's; display copies (bit
+    // 14: the VI's state, the end of the frame) stay on the game thread.
+    // (A BP mask (0xFE) before the copy: its bits come from the worker's shadow, so that one runs here.)
+    static bool s_maskNext = false;  // (game thread only)
+    const bool masked = s_maskNext;
+    s_maskNext = reg == 0xFE;
+    if (reg == 0x52 && s_workerCopies && !masked) return (p[3] & 0x40) != 0;
+    return reg == 0x52 || reg == 0x45 || reg == 0x47 || reg == 0x48;
+}
+
+// gx_fifo.cpp's sink: each command the CP model takes from the FIFO or a display list
+void commandSink(const u8* p, u32 len) {
+    if (!s_workerOn || !s_inFrame || len > kRingBytes / 4 || gameThreadCommand(p, len) || dumpTimeCome()) {
+        workerDrain();
+        onCommand(p, len);
+        return;
+    }
+    workerPush(p, len, p[0] >= 0x80 && p[0] < 0xC0 && cinematicSkip() ? kRecSkip : 0);
+}
+
+void workerStart() {
+    const char* env = getenv("R2_PERF_GXWORKER");
+    if (!env || !*env || *env == '0') return;  // (off by default)
+    const bool force = !strcmp(env, "force");
+    const unsigned threads = std::thread::hardware_concurrency();
+    if (!s_gxThread || (threads < 4 && !force) || getenv("R2_GX_SKIP")) {
+        logf("gfx", "GX worker off (%s)",
+             !s_gxThread ? "Aurora renders inline" : getenv("R2_GX_SKIP") ? "R2_GX_SKIP: its windows count on the game thread"
+                                                    : "fewer than 4 hardware threads; R2_PERF_GXWORKER=force overrides");
+        return;
+    }
+    s_ring = new u8[kRingBytes];
+    s_workerOn = true;
+    s_workerCopies = atoi(env) >= 2;
+    std::thread([] {
+#if defined(__linux__)
+        pthread_setname_np(pthread_self(), "GX worker");
+#endif
+        workerLoop();
+    }).detach();
+    logf("gfx", "GX worker on (R2_PERF_GXWORKER): the bridge's work for most commands on a thread of its own");
+}
+
 #ifdef _WIN32
 void sendToBack(void* hwnd) {
     constexpr unsigned SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
@@ -2886,7 +3158,16 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     s_testClear = envFlag("R2_GFX_TEST");
     if (const char* d = getenv("R2_GX_DUMP")) {
         char* end = nullptr;
-        if (*d == 't') {
+        if (*d == 'r') {
+            s_dumpByRetrace = true;
+            end = const_cast<char*>(d);
+            while (*end == 'r') {
+                s_dumpTimes.push_back(strtoull(end + 1, &end, 10));
+                if (*end == ';' || *end == '+') end++;
+            }
+            s_dumpAtTb = s_dumpTimes.front();
+            s_dumpTimes.erase(s_dumpTimes.begin());
+        } else if (*d == 't') {
             end = const_cast<char*>(d);
             while (*end == 't') {
                 s_dumpTimes.push_back(u64(strtod(end + 1, &end) * double(kTbClock)));
@@ -2995,7 +3276,8 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     }
     precompileShaders();
     s_enabled = true;
-    gxSetSink(onCommand);
+    workerStart();  // (R2_PERF_GXWORKER) *
+    gxSetSink(s_workerOn ? commandSink : onCommand);  // (off: the bridge straight, as before the worker)
     gxSetSyncHook(gpSync);
     return true;
 }
@@ -3039,13 +3321,18 @@ void vblank() {
     hotkeys::tick();  // (before the game's input: a hotkey's buttons are muted for it)
     input::poll();
     // Keep the window responsive (and closable) while the game is not presenting: loading
-    // screens, or a frame that never ends. Polling only reads SDL events, so it is safe mid-frame.
-    if (tbNow() - s_lastPollTb > kTbClock / 10) pollEvents();
+    // screens, or a frame that never ends. Polling only reads SDL events, so it is safe mid-frame
+    // (with the GX worker idle: a resize reaches Aurora, the menu calls into it). *
+    if (tbNow() - s_lastPollTb > kTbClock / 10) {
+        workerDrain();
+        pollEvents();
+    }
 }
 
 u64 frames() { return s_frames; }
 
 std::string stats() {
+    workerDrain();  // (its counters) *
     const AuroraStats* st = aurora_get_stats();
     if (!st) return {};
     char b[320];
@@ -3101,6 +3388,7 @@ u32 lastFrameDraws() { return s_lastFrameDraws.load(std::memory_order_relaxed); 
 bool saveCopiesReady() {
     static const bool off = envFlag("R2_NO_SAVE_COPIES");
     if (off || !s_enabled) return true;
+    workerDrain();  // (s_copyDests; the capture goes to Aurora's FIFO) *
     static AuroraReadbackStream stream = 0;
     static int tries = 0;
     static std::vector<u32> addrs;
@@ -3154,6 +3442,7 @@ bool saveCopiesReady() {
 }
 
 void bridgeSaveState(state::Writer& w) {
+    workerDrain();  // (the shadows as the commands so far left them) *
     w.section("GFX ");
     w.pod(s_bp);
     w.pod(s_bpValid);
@@ -3170,6 +3459,7 @@ void bridgeSaveState(state::Writer& w) {
 }
 
 void bridgeLoadState(state::Reader& r) {
+    workerDrain();  // *
     r.section("GFX ");
     r.pod(s_bp);
     r.pod(s_bpValid);
@@ -3188,6 +3478,7 @@ void bridgeLoadState(state::Reader& r) {
 
 void bridgeAfterLoad() {
     if (!s_enabled) return;
+    workerDrain();  // (the replay below runs here, on the game thread) *
     const u32 mask = s_bpMask;
     std::vector<u8> cmd;
     auto put32 = [&](u32 v) {

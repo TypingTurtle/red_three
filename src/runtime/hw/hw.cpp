@@ -231,10 +231,28 @@ void onVi() {
     if (late < kViPeriod / 4) lateEma = lateEma * 0.9 + double(late) * 0.1;
     const u64 early = std::min(u64(lateEma), kViPeriod / 8);
     s_viDueTb = s_viFrameStartTb + kViPeriod - early;
+    if (benchUncap()) {  // (test only) the retrace waits for the game: events.cpp idleSkip
+        g_benchViWanted = s_viDueTb;
+        // held until the game idles for it (events.cpp idleSkip) or spins on VCOUNT (viRead);
+        // at most a quarter second, should it wait some other way
+        schedule(EV_VI, s_viDueTb + kTbClock / 4);
+        return;
+    }
     schedule(EV_VI, s_viDueTb);
 }
 
 u16 viRead(u32 off) {
+    // R2_BENCH_UNCAP: a game spinning on VCOUNT for the retrace (not idling) gets the held one
+    // after a few hundred reads (one 60 s hold at a mode switch in Dubrillion was such a spin)
+    if (off == 0x2C && g_benchViWanted) {
+        static u32 spins = 0;
+        static u32 at = 0;
+        if (at != s_viFrames) at = s_viFrames, spins = 0;
+        if (++spins == 256 && benchUncap()) {
+            g_benchViWanted = 0;
+            schedule(EV_VI, tbNow());
+        }
+    }
     if (off == 0x2C) {  // VCOUNT
         const u64 ph = tbNow() - s_viFrameStartTb;
         return u16(1 + (ph * 263 / kViPeriod) % 263);

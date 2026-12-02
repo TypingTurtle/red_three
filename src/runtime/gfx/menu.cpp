@@ -49,6 +49,7 @@
 #include "../hw/musyx_dsp.h"
 #include "../mods.h"
 #include "../achievements.h"
+#include "../cpu_speed.h"
 #include "../update.h"
 #include "../gyro.h"
 #include "../runtime.h"
@@ -1254,6 +1255,17 @@ void pageDisplay(settings::Settings& s) {
                   "A shader seen for the first time is drawn with a generic one while it compiles: no pop-in, but more "
                   "GPU work."))
         s_changed = s_display = true;
+    // Full CPU speed (SteamOS only) * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited)
+    if (cpuspeed::available()) {
+        const std::string help = "SteamOS keeps the CPU near its base clock unless a game asks for more, and the busiest "
+                                 "missions then drop below 60 fps on a Steam Deck. On: the CPU at full speed while the game "
+                                 "runs, as it was when the game quits. Uses more battery and runs warmer: turn off to save battery. Now: " +
+                                 cpuspeed::statusText() + ".";
+        if (toggleRow("Full CPU speed", s.fullCpuSpeed, help.c_str())) {
+            cpuspeed::apply(s.fullCpuSpeed);
+            s_changed = true;
+        }
+    }
 }
 
 void pageGameplay(settings::Settings& s) {
@@ -2962,7 +2974,9 @@ bool launcherFrame() {
 
 void setHudAnchoring(bool on) {
     static bool last = false;
-    if (on != last) AuroraSetHudAnchoring(last = on);
+    if (on == last) return;
+    gxWorkerSync();  // (the GX worker's commands before the change first: R2_PERF_GXWORKER) *
+    AuroraSetHudAnchoring(last = on);
 }
 
 // Perspective aspects the game's cameras were widened to (hle_CameraSetup): Aurora shows those
@@ -2991,6 +3005,13 @@ void noteWidenedAspect(float aspect, bool deferred) {
         std::lock_guard lock(s_widenedMutex);
         for (u32 i = 0; i < s_widenedCount; i++)
             if (std::abs(s_widenedList[i] - aspect) < 0.0005f) return;
+    }
+    // A new one: the GX worker (R2_PERF_GXWORKER) first sends the draws issued before it, which
+    // must not see the new list (outside the lock: the worker takes it; only this thread changes
+    // the list, so it is still new). *
+    gxWorkerSync();
+    {
+        std::lock_guard lock(s_widenedMutex);
         s_widenedList[s_widenedNext] = aspect;
         s_widenedNext = (s_widenedNext + 1) % 8;
         s_widenedCount = std::min<u32>(s_widenedCount + 1, 8);

@@ -8,6 +8,19 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(R2_DEFS _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+# R2_FAST_MEM: shorter guest memory accesses in the generated code (src/runtime/ctx.h): guest
+# memory at a fixed address built into the code (start fails if it cannot be reserved there)
+# and a VM page lookup of host-minus-guest deltas. Same game behavior; changes every generated file.
+option(R2_FAST_MEM "faster guest memory access (fixed guest base, delta VM TLB)" ON)
+# R2_NO_STORE_WATCH: guest stores skip the g_watch test; R2_WATCH, R2_WATCH_VALUE and
+# R2_WATCH_PTR then report DMA/HLE writes only (a debugging aid lost; game behavior the same).
+option(R2_NO_STORE_WATCH "guest stores do not test R2_WATCH (debug aid off)" ON)
+if(R2_FAST_MEM)
+    list(APPEND R2_DEFS R2_FAST_MEM=1)
+endif()
+if(R2_NO_STORE_WATCH)
+    list(APPEND R2_DEFS R2_NO_STORE_WATCH=1)
+endif()
 # CMake's RelWithDebInfo for MSVC-style compilers inlines only functions marked inline (/Ob1):
 # the bridge's small helpers (vertexSize, isPalette, cmdLength, ...) and Aurora's stayed calls
 # on paths taken for every draw. Full inlining, as in Release.
@@ -226,7 +239,8 @@ set(R2_RUNTIME_SOURCES
     src/runtime/hotkeys.cpp
     src/runtime/achievements.cpp
     src/runtime/http.cpp
-    src/runtime/update.cpp)
+    src/runtime/update.cpp
+    src/runtime/cpu_speed.cpp)
 if(ANDROID)
     add_library(red_two SHARED ${R2_RUNTIME_SOURCES})
     set_target_properties(red_two PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads

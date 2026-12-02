@@ -92,6 +92,13 @@ static u32 s_watchValLo = 0, s_watchValHi = 0;  // R2_WATCH_VALUE: 32-bit stores
 static double s_watchValFrom = 0;
 static u32 s_watchValMinAddr = 0;
 bool g_watch = false;
+// s2d's fast path (ctx.h), on by default since Dec 1: checked bit for bit against the careful path
+// for all 2^32 inputs (0 differences), and 17% of the game thread in Trials of a Jedi on Sam's PC.
+// R2_PERF_S2D=0 turns it off. * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited).
+bool g_perfS2d = [] {
+    const char* v = getenv("R2_PERF_S2D");
+    return !(v && *v && strcmp(v, "0") == 0);
+}();
 
 void debugInit() {
     if (const char* v = getenv("R2_LOGFN")) {  // addr[@lr],...: @lr logs only calls returning there
@@ -123,6 +130,9 @@ void debugInit() {
         if (end && *end == ',') s_watchValMinAddr = u32(strtoul(end + 1, nullptr, 16));
         g_watch = true;
     }
+#ifndef R2_STORE_WATCH
+    if (g_watch) logf("watch", "built with R2_NO_STORE_WATCH: guest stores are not watched, only DMA/HLE writes");
+#endif
 }
 
 // R2_WATCH_PTR (main.cpp): the watched range follows a pointer the game keeps
