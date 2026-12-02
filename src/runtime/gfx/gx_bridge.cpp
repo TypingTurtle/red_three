@@ -2332,7 +2332,13 @@ namespace {
 constexpr u32 kPeekBursts = 8;
 std::vector<AuroraReadbackPeekRequest> s_peekPending;
 AuroraReadbackStream s_peekStreams[kPeekBursts] = {};
-std::unordered_map<u64, u32> s_peekLast;  // key (burst << 16 | index in the frame) -> depth
+// Answers arrive a frame or more late and are keyed by the peek's place in the frame (burst << 16 |
+// index), so an answer is only used for a peek at about the same spot: when glows come and go (split
+// screen versus, where both players' glows are peeked in one frame) the Nth peek can be a different
+// glow, and taking its answer let a glow shine through what was in front of it for a moment.
+struct PeekAnswer { u32 z; u16 x, y; u64 frame; };
+std::unordered_map<u64, PeekAnswer> s_peekLast;
+std::unordered_map<u64, std::pair<u16, u16>> s_peekAt;  // key -> where the pending peek was taken
 u64 s_peekFrame = ~0ull;
 u32 s_peekBurst = 0, s_peekIndex = 0;
 bool s_peekFailed = false;
@@ -2368,10 +2374,30 @@ u32 efbPeekZ(u32 x, u32 y) {
     u32 z = 0;
     if (s_peekStreams[b]) {
         AuroraReadbackDest d{key, &z, sizeof z, GX_FALSE};
-        if (AuroraReadbackGet(s_peekStreams[b], &d, 1) && d.found) s_peekLast[key] = z;
+        const auto at = s_peekAt.find(key);
+        if (at != s_peekAt.end() && AuroraReadbackGet(s_peekStreams[b], &d, 1) && d.found)
+            s_peekLast[key] = {z, at->second.first, at->second.second, s_frames};
     }
-    const auto it = s_peekLast.find(key);
-    z = it != s_peekLast.end() ? it->second : 0;
+    // The answer for this peek's place if it was taken near here; otherwise the nearest recent answer
+    // near here; otherwise 0 (in front of everything: the glow stays hidden for that frame).
+    constexpr int kNear = 12;     // EFB pixels
+    constexpr u64 kRecent = 4;    // frames
+    const auto near = [&](const PeekAnswer& a) {
+        return s_frames - a.frame <= kRecent && std::abs(int(a.x) - int(x)) <= kNear &&
+               std::abs(int(a.y) - int(y)) <= kNear;
+    };
+    z = 0;
+    if (const auto it = s_peekLast.find(key); it != s_peekLast.end() && near(it->second)) {
+        z = it->second.z;
+    } else {
+        int best = INT32_MAX;
+        for (const auto& [k, a] : s_peekLast) {
+            if (!near(a)) continue;
+            const int d = std::abs(int(a.x) - int(x)) + std::abs(int(a.y) - int(y));
+            if (d < best) best = d, z = a.z;
+        }
+    }
+    s_peekAt[key] = {u16(x), u16(y)};
     s_peekPending.push_back({key, AURORA_READBACK_PEEK_Z, u16(x), u16(y)});
     static int logged = 0;
     if (logged < 4 && z) {
