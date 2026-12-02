@@ -22,8 +22,4 @@ If you still see it on the Deck, please reopen with the log.
 
 ## #9 Crash to desktop during "Triumph of the Rebellion"
 
-[If the fix made it in:]
-Thanks for the log. This was a bug in Red Three, not your setup: [one line on the cause from the fix]. I could reproduce it on my own PC too, and it's fixed in v0.3.1: [link]. If it happens again, please send the new log.
-
-[If it didn't:]
-Thanks for the log. I can reproduce this on my own PC too (Windows, NVIDIA), so it isn't your Arc card or Linux: the game reads from a bad memory address at the same point. It's not fixed in v0.3.1 yet; I'm working on it for the next update. Until then, [saving right before / workaround if one is found].
+Thanks for the report and the log. We found the cause and fixed it in v0.3.1: [link]. In the heavy AT-ST part of Triumph of the Rebellion, the wider widescreen view makes the game draw a lot more. One of its rendering buffers then ran past its end and damaged a neighboring block of the game's memory, and the game crashed the next time it checked that memory. It wasn't your PC, GPU or OS: I reproduced it on Windows with an NVIDIA card too. Red Three now stops that write at the buffer's end. If you still see a crash there, please send the new log.

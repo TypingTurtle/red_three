@@ -39,6 +39,15 @@ They will be re-measured on the final release-candidate build overnight; update 
 - Not included and not credited: Red Two's GX worker (1590509): tried, no gain with Rebel
   Strike, removed.
 
+## Crash fix (issue #9)
+- Fixed: crash to desktop in Triumph of the Rebellion (the heavy AT-ST part), on any PC or GPU,
+  with "Draw the whole wide view" on. With the wider view the game draws much more, and one of its
+  rendering buffers ran past its end into a neighboring block of the game's memory; the game
+  crashed the next time it checked its memory. Red Three now stops that write at the buffer's end.
+  Verified on Sam's PC: two 15-minute runs that crashed every time before ran clean through the
+  same stretch (20,000-23,000 draws a frame), with the fix trimming the write 1-2 times per run.
+  Red Three's own fix (no credit needed).
+
 ## Not in this release
 - Versus: engine glow through the other player's dash for a moment (fix written, on its own branch).
 - Faster matrix functions (~2%), and the bigger graphics-thread work: later.
