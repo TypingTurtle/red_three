@@ -65,7 +65,92 @@ static void hudEdgesFrame() {
                          !(lines > 0 && lines < 400));
 }
 
+
+// Issue #9 (crash in Triumph of the Rebellion, wide view): the renderer's matrix streams (the
+// stream objects of 0x7F3A93B4: a master reserved from the GPU ring buffer, sub-streams carved
+// out of it in fixed slots) fill a 4 KiB half of the locked cache and DMA it out whole
+// (0x7F3A9570: LCStoreBlocks of 128 lines). When the ring is nearly full the master's
+// reservation is cut to the space left, but the sub-streams' slots are not, so in a heavy frame
+// a slot can lie past the reservation; when that reservation is the last one before the ring's
+// end, the next 4 KiB store runs past the ring (a 0x177000-byte heap block, 0x81576CE0 in
+// Endor) into the next heap block's header, and the game's per-frame heap walk (mallinfo,
+// 0x80005DA8) then followed a matrix float as a pointer. With the game's own 4:3 culling the
+// ring rarely gets that full; the wide view draws ~20,000 draws a frame there. A locked cache
+// DMA store that starts inside the ring is cut at the ring's end (what lies past it is the
+// heap's, never the stream's): the ring itself keeps the game's behavior. The ring object is the
+// game's (r13 - 0x7FE0, made by 0x8000AAB0): +0x34 base, +0x44 size.
+// R2_NO_RING_CLAMP=1 turns the cut off (tests: R2_TEST_RING_CLAMP below).
+// (The object lives in the VM heap: read only when its page is mapped, which never runs the
+// game's pager; otherwise the bounds last read, taken again at every retrace.)
+static constexpr u32 kRingObjPtr = 0x800A88A0u - 0x7FE0u;
+static u32 s_ringLo = 0, s_ringHi = 0;
+
+static bool ringBounds(u32& lo, u32& hi) {
+    const u32 ring = rd32(kRingObjPtr);
+    bool ok = false;
+    if (ring && ((ring - 0x80000000u < kMem1Size - 0x48u) || (isVm(ring) && vmMapped(ring) && vmMapped(ring + 0x47)))) {
+        const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44);
+        if (base - 0x80000000u < kMem1Size && !(base & 0x1F) && size && !(size & 0x7FF) && size <= kMem1Size) {
+            s_ringLo = base & 0x01FFFFFFu, s_ringHi = s_ringLo + size;
+            ok = true;
+        }
+    } else if (!ring) {
+        s_ringLo = s_ringHi = 0;
+    }
+    lo = s_ringLo, hi = s_ringHi;
+    return ok || s_ringHi;
+}
+
+u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
+    static const bool off = envFlag("R2_NO_RING_CLAMP");
+    if (off) return bytes;
+    u32 lo, hi;
+    if (!ringBounds(lo, hi)) return bytes;
+    const u32 p = mem & 0x01FFFFFFu;
+    if (p < lo || p >= hi || p + bytes <= hi) return bytes;
+    static int n = 0;
+    if (n++ < 5)
+        logf("ring", "locked cache DMA store to %08X (%X bytes) cut at the GPU ring's end %08X (%X bytes past it dropped)",
+             mem, bytes, hi, p + bytes - hi);
+    return hi - p;
+}
+
+// R2_TEST_RING_CLAMP=1 (tests): once the ring exists, a 128-line locked cache store is issued to
+// 0x20 bytes before its end (as the game's 0x7F3A9570 does), with the ring's last 0x20 bytes and
+// the 0x1000 bytes after it saved and put back; logs "ring clamp test: PASS" when the memory
+// past the ring's end is unchanged (with R2_NO_RING_CLAMP=1 the same test shows the overrun).
+static void ringClampTestFrame() {
+    static const bool on = envFlag("R2_TEST_RING_CLAMP");
+    static bool done = false;
+    if (!on || done) return;
+    u32 lo, hi;
+    if (!ringBounds(lo, hi)) return;
+    static int wait = 0;
+    if (wait++ < 120) return;  // (a couple of seconds into the mission: the ring in use)
+    done = true;
+    u8* end = physPtr(hi - 0x20, 0x1020);
+    if (!end) return;
+    u8 saved[0x1020];
+    memcpy(saved, end, sizeof saved);
+    memset(end + 0x20, 0x5A, 0x1000);  // a pattern past the end, to see whether it is written
+    Ctx& c = curCtx();
+    const u32 u = mfspr(c, 922), l = mfspr(c, 923);
+    mtspr(c, 922, (hi - 0x20) & 0x0FFFFFE0u);  // 128 lines: length fields 0
+    mtspr(c, 923, kLockedCache | 2);           // store from the locked cache's start, trigger
+    bool untouched = true;
+    for (u32 i = 0x20; i < 0x1020; i++) untouched &= end[i] == 0x5A;
+    memcpy(end, saved, sizeof saved);
+    mtspr(c, 922, u);
+    mtspr(c, 923, l & ~3u);  // (no trigger)
+    logf("test", "ring clamp test (ring %08X-%08X): %s", lo, hi, untouched ? "PASS: nothing written past the ring's end" : "FAIL: the store ran past the ring's end");
+}
+
 void hleFrame() {
+    {
+        u32 lo, hi;
+        ringBounds(lo, hi);  // (issue #9: the GPU ring's bounds, taken while its object is mapped)
+    }
+    ringClampTestFrame();
     unlocksFrame();
     hangarFrame();
     hudEdgesFrame();
