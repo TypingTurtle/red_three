@@ -241,7 +241,7 @@ Neither is a performance item.
 - The `fee44ce` parts (schedule / AI catch-up) came into Red Two from ZeDctr's Red Two Plus. Red Two ships them under its MIT license. Before porting, check that Red Two Plus itself is MIT, which is likely since it's a fork of Red Two.
 - Following Sam's rule (an asterisk in the release notes and a line under "Borrowed fixes"), suggested credit lines:
   - \* Red Two (github.com/gminustwo/red_two, gminustwo and rengar-91948): float loads convert normal numbers directly, and palettes are hashed once per load, commit `fdee314`.
-  - \* Red Two (github.com/gminustwo/red_two, gminustwo and rengar-91948): the graphics bridge's per-command work on a thread of its own (GX worker), commit `1590509`.
+  - (GX worker, `1590509`: tried, no gain with Rebel Strike's fence queue, removed from Red Three on Dec 1 at Sam's request; no credit line since nothing of it ships.)
   - \* Red Two (github.com/gminustwo/red_two, gminustwo and rengar-91948), from ZeDctr's Red Two Plus (github.com/ZeDctr/red_two_plus): events already due run at the next safepoint, and audio catch-up, commit `fee44ce`.
   - \* Red Two (github.com/gminustwo/red_two, gminustwo and rengar-91948): V-Sync with the retrace following the display, commit `3a5ad46`.
   - \* Red Two (...): SteamOS full CPU speed, commit `fdee314`. Aurora: CPU name without WMI, commit `a78cb3f`. Disc reader, commit `e4cd07c`, if it's re-ported.

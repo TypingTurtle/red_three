@@ -16,7 +16,6 @@ u64 frames();                      // frames presented
 // A GXPeekZ (an EFB read at 0xC8400000 | y << 12 | x << 2): the depth there a frame or two ago,
 // read back asynchronously (gx_bridge.cpp efbPeekZ); 0 until the first result arrives
 u32 efbPeekZ(u32 x, u32 y);
-void gxWorkerSync();  // the GX worker (R2_PERF_GXWORKER) has handled every command so far: before calling into Aurora
 std::string stats();               // Aurora's per-frame statistics
 
 // menu.cpp: the settings menu (F1 or the controller's Back/Select button)

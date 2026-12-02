@@ -2974,9 +2974,7 @@ bool launcherFrame() {
 
 void setHudAnchoring(bool on) {
     static bool last = false;
-    if (on == last) return;
-    gxWorkerSync();  // (the GX worker's commands before the change first: R2_PERF_GXWORKER) *
-    AuroraSetHudAnchoring(last = on);
+    if (on != last) AuroraSetHudAnchoring(last = on);
 }
 
 // Perspective aspects the game's cameras were widened to (hle_CameraSetup): Aurora shows those
@@ -3005,13 +3003,6 @@ void noteWidenedAspect(float aspect, bool deferred) {
         std::lock_guard lock(s_widenedMutex);
         for (u32 i = 0; i < s_widenedCount; i++)
             if (std::abs(s_widenedList[i] - aspect) < 0.0005f) return;
-    }
-    // A new one: the GX worker (R2_PERF_GXWORKER) first sends the draws issued before it, which
-    // must not see the new list (outside the lock: the worker takes it; only this thread changes
-    // the list, so it is still new). *
-    gxWorkerSync();
-    {
-        std::lock_guard lock(s_widenedMutex);
         s_widenedList[s_widenedNext] = aspect;
         s_widenedNext = (s_widenedNext + 1) % 8;
         s_widenedCount = std::min<u32>(s_widenedCount + 1, 8);
