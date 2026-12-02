@@ -1,0 +1,40 @@
+# Facts for the release notes: performance section and Red Two credits
+
+(Written by Claude for Sam, Dec 1 night. Sam writes the notes; these are the facts to draw on.
+Numbers from Sam's PC (RTX 4090), benchmark scenes from boot with fixed inputs, uncapped.
+They will be re-measured on the final release-candidate build overnight; update if they differ.)
+
+## What's faster
+- The game's own code (the "game thread") does the same work in about 15% less time:
+  Trials of a Jedi 10.05 -> 8.36-8.56 ms per frame, Battlefield Hoth 9.94 -> 8.46 ms per frame.
+  On a fast PC this mostly shows as headroom (the game is capped at 60 fps); on slower machines
+  such as the Steam Deck, where the game thread is the limit, it should mean more frames. The Deck
+  gain hasn't been measured yet.
+- Where it comes from:
+  1. Float loads: the game's single-precision numbers are converted to the PC's format by a
+     direct path for normal numbers (checked identical to the old conversion for all 4.3 billion
+     possible inputs). Alone: about 9-17% less game-thread time. *
+  2. Faster memory access: the game's memory sits at a fixed place, so every memory access in the
+     recompiled code is shorter. Red Three's own work. (If a PC or Deck refuses to start because
+     that address range is taken, the log says so; tell us.)
+- Steam Deck: "Full CPU speed" (Settings, on by default on SteamOS) keeps the CPU at full speed
+  while the game runs. Uses more battery and runs warmer; turn it off to save battery. *
+- Unchanged tip: on the Steam Deck and some AMD cards, turning off "Hide glows behind objects"
+  (Display page) gains speed; engine glows then show through what's in front of them.
+
+## Red Two credits (an asterisk on anything copied from Red Two)
+- \* Float loads converted directly for normal numbers: Red Two (github.com/gminustwo/red_two,
+  gminustwo and rengar-91948), commit fdee314. MIT, Copyright (c) 2026 fhclimited.
+- \* Full CPU speed on SteamOS: Red Two, commit fdee314. MIT, Copyright (c) 2026 fhclimited.
+- \* Palette hashing once per load: Red Two, commit fdee314. Ships switched off (test switch
+  R2_PERF_TLUT=1 only; no gain measured here). Credit it if the code ships, or ask Claude to
+  remove it.
+- \* Due events run at the next safepoint: Red Two, commit fee44ce, which took it from ZeDctr's
+  Red Two Plus (github.com/ZeDctr/red_two_plus). Ships switched off (test switch R2_PERF_EVNOW=1
+  only). Same choice as the palette code.
+- Not included and not credited: Red Two's GX worker (1590509): tried, no gain with Rebel
+  Strike, removed.
+
+## Not in this release
+- Versus: engine glow through the other player's dash for a moment (fix written, on its own branch).
+- Faster matrix functions (~2%), and the bigger graphics-thread work: later.
