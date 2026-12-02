@@ -5,8 +5,12 @@ Numbers from Sam's PC (RTX 4090), benchmark scenes from boot with fixed inputs, 
 They will be re-measured on the final release-candidate build overnight; update if they differ.)
 
 ## What's faster
-- The game's own code (the "game thread") does the same work in about 15% less time:
-  Trials of a Jedi 10.05 -> 8.36-8.56 ms per frame, Battlefield Hoth 9.94 -> 8.46 ms per frame.
+- The game's own code (the "game thread") does the same work in about 9-20% less time.
+  Measured overnight on the final release-candidate build against v0.3.1, both capped at 60 fps,
+  same scripted play, game-thread busy time over the same stretch (Sam's PC, RTX 4090):
+  Trials of a Jedi 54% -> 46% (-15%), Battlefield Hoth 29% -> 27% (-9%),
+  Guns of Dubrillion 53% -> 42% (-20%). (v0.3.1: 3 runs each; release candidate: 1 run each.)
+  Uncapped, the release candidate runs those scenes at about 96-109, 97-101 and 88-93 fps.
   On a fast PC this mostly shows as headroom (the game is capped at 60 fps); on slower machines
   such as the Steam Deck, where the game thread is the limit, it should mean more frames. The Deck
   gain hasn't been measured yet.
