@@ -1,23 +1,32 @@
 diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
-index 812c433..3eaeba9 100644
+index 812c433..5cec223 100644
 --- a/lib/gx/shader.cpp
 +++ b/lib/gx/shader.cpp
-@@ -1303,6 +1303,23 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+@@ -1303,6 +1303,32 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
        vtxXfrAttrs +=
            fmt::format("\n    var tc{0}_proj = vec4f(tc{0}_tmp.xyz, 1.0) * ubuf.postmtx[{1}];", i, postMtxIdx);
      }
 +    // Red Three: a regular texgen whose q comes out 0 (a projected texgen, or a post matrix with a
-+    // zero third row) is not divided by q: the console halves s and t and clamps them to [-1, 1]
-+    // (as Dolphin's TransformUnit and VertexShaderGen do, "Rogue Squadron 3 (Hoth sky)"). Rebel
-+    // Strike's cloud ceilings fade out with eye depth this way (s = -0.0003 z - 0.82 through a post
-+    // matrix whose q row is 0, into a 256x4 I8 ramp); dividing by 0 sent s to -inf / +inf, so the
-+    // clouds ended in a hard line where s crosses 0. The fragment stage then uses s and t as they
-+    // are (q is 0 across the whole triangle). R2_TEXGEN_Q0=0 turns this off (a test).
-+    static const bool q0Special = [] {
++    // zero third row) is not divided by q: s and t are halved and clamped to [-1, 1] (Dolphin's
++    // TransformUnit / VertexShaderGen, "Rogue Squadron 3 (Hoth sky)"). Rebel Strike's cloud
++    // ceilings fade out with eye depth this way: s = -0.0003 z - 0.82 (flight) or -0.0045 z - 6.06
++    // (Ralltiir, Dubrillion) through a post matrix whose q row is 0, into a 256x4 I8 ramp (0 to 255),
++    // so s / 2 runs from 0 to 1 between the fade's start and the projection's far plane. Dividing by
++    // 0 sent s to -inf / +inf, ending the clouds in a hard line where s crosses 0.
++    // Dolphin clamps per vertex; the ceiling's grid cells are ~2400 units wide against a fade of
++    // ~450, so interpolating clamped vertex values leaves the ceiling mostly opaque where the far
++    // plane cuts it (a hard line again). The fade only works as designed if the halving and clamp
++    // apply per pixel to the (affine, exactly interpolated) raw s and t: done here for projected
++    // (3x4) texgens, the only kind seen with q = 0; 2x4 texgens with a zero post-matrix q row are
++    // clamped per vertex. R2_TEXGEN_Q0=0: off (divided, the old behaviour); =v: per vertex for 3x4
++    // too, as Dolphin (tests).
++    static const int q0Mode = [] {
 +      const char* e = std::getenv("R2_TEXGEN_Q0");
-+      return !(e && *e == '0');
++      if (e && *e == '0') return 0;
++      if (e && *e == 'v') return 2;
++      return 1;
 +    }();
-+    if (q0Special && (tcg.type == GX_TG_MTX3x4 || tcg.type == GX_TG_MTX2x4)) {
++    if ((q0Mode == 2 && tcg.type == GX_TG_MTX3x4) || (q0Mode != 0 && tcg.type == GX_TG_MTX2x4)) {
 +      vtxXfrAttrs += fmt::format("\n    if (tc{0}_proj.z == 0.0) {{"
 +                                 "\n        tc{0}_proj = vec3f(clamp(tc{0}_proj.xy * 0.5, vec2f(-1.0), vec2f(1.0)), 0.0);"
 +                                 "\n    }}",
@@ -26,20 +35,21 @@ index 812c433..3eaeba9 100644
      // Apply line/point tex offset
      if (config.lineMode == 3) {
        // GX_POINTS: offset S for right columns, T for bottom rows
-@@ -1323,7 +1340,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+@@ -1323,7 +1349,11 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
      }
      if (tcg.type == GX_TG_MTX3x4) {
        vtxXfrAttrs += fmt::format("\n    out.tex{0}_uvw = tc{0}_proj.xyz;", i);
 -      fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uvw.xy / in.tex{0}_uvw.z;", i);
-+      fragmentFnPre += q0Special ? fmt::format("\n    var tex{0}_uv = select(in.tex{0}_uvw.xy / in.tex{0}_uvw.z,"
-+                                               " in.tex{0}_uvw.xy, in.tex{0}_uvw.z == 0.0);",
-+                                               i)
-+                                 : fmt::format("\n    var tex{0}_uv = in.tex{0}_uvw.xy / in.tex{0}_uvw.z;", i);
++      fragmentFnPre +=
++          q0Mode == 0 ? fmt::format("\n    var tex{0}_uv = in.tex{0}_uvw.xy / in.tex{0}_uvw.z;", i)
++                      : fmt::format("\n    var tex{0}_uv = select(in.tex{0}_uvw.xy / in.tex{0}_uvw.z, {1}, in.tex{0}_uvw.z == 0.0);", i,
++                                    q0Mode == 1 ? fmt::format("clamp(in.tex{0}_uvw.xy * 0.5, vec2f(-1.0), vec2f(1.0))", i)
++                                                : fmt::format("in.tex{0}_uvw.xy", i));
      } else {
        vtxXfrAttrs += fmt::format("\n    out.tex{0}_uv = tc{0}_proj.xy;", i);
        fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uv.xy;", i);
 diff --git a/lib/gx/uber.cpp b/lib/gx/uber.cpp
-index 6d6f3c4..01dacd0 100644
+index 6d6f3c4..cef108f 100644
 --- a/lib/gx/uber.cpp
 +++ b/lib/gx/uber.cpp
 @@ -4,6 +4,7 @@
@@ -82,25 +92,30 @@ index 6d6f3c4..01dacd0 100644
      let fl = ubuf.flags.w;
      let any_ind = (fl & 1u) != 0u;
      var ind: array<vec3f, 4>;
-@@ -937,6 +938,22 @@ static std::string build_uber_shader_source(u8 lineMode, bool zFreeze, bool farC
+@@ -937,6 +938,27 @@ static std::string build_uber_shader_source(u8 lineMode, bool zFreeze, bool farC
    }
    replace_all(body, "%VTX_PRE%", vtxPre);
    replace_all(body, "%TC_OFFSET%", tcOffset);
-+  // A regular texgen with q = 0: s and t halved and clamped, then used undivided (see shader.cpp,
-+  // R2_TEXGEN_Q0).
-+  static const bool q0Special = [] {
++  // A regular texgen with q = 0: s and t halved and clamped to [-1, 1], per pixel for projected
++  // (3x4) texgens, per vertex for 2x4 ones (see shader.cpp, R2_TEXGEN_Q0).
++  static const int q0Mode = [] {
 +    const char* e = std::getenv("R2_TEXGEN_Q0");
-+    return !(e && *e == '0');
++    if (e && *e == '0') return 0;
++    if (e && *e == 'v') return 2;
++    return 1;
 +  }();
 +  replace_all(body, "%TC_Q0%",
-+              q0Special ? "\n        if (kind <= 1u && p.z == 0.0) {"
-+                          "\n            p = vec3f(clamp(p.xy * 0.5, vec2f(-1.0), vec2f(1.0)), 0.0);"
-+                          "\n        }"
-+                        : "");
++              q0Mode == 0 ? ""
++                          : fmt::format("\n        if ({} && p.z == 0.0) {{"
++                                        "\n            p = vec3f(clamp(p.xy * 0.5, vec2f(-1.0), vec2f(1.0)), 0.0);"
++                                        "\n        }}",
++                                        q0Mode == 2 ? "kind <= 1u" : "kind == 1u"));
 +  for (int i = 0; i < 8; i++) {
 +    replace_all(body, fmt::format("%TC_DIV{}%", i),
-+                q0Special ? fmt::format("select(in.tex{0}.xy / in.tex{0}.z, in.tex{0}.xy, in.tex{0}.z == 0.0)", i)
-+                          : fmt::format("in.tex{0}.xy / in.tex{0}.z", i));
++                q0Mode == 0 ? fmt::format("in.tex{0}.xy / in.tex{0}.z", i)
++                            : fmt::format("select(in.tex{0}.xy / in.tex{0}.z, {1}, in.tex{0}.z == 0.0)", i,
++                                          q0Mode == 1 ? fmt::format("clamp(in.tex{0}.xy * 0.5, vec2f(-1.0), vec2f(1.0))", i)
++                                                      : fmt::format("in.tex{0}.xy", i)));
 +  }
  
    // Outputs (as the specialized shaders): normal target, dual source blending, zfreeze depth.
