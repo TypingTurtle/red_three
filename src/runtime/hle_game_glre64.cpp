@@ -145,6 +145,41 @@ static void ringClampTestFrame() {
     logf("test", "ring clamp test (ring %08X-%08X): %s", lo, hi, untouched ? "PASS: nothing written past the ring's end" : "FAIL: the store ran past the ring's end");
 }
 
+// Crash in versus "Death Star Rampage" with the wide view at 21:9 ("guest read of unmapped
+// address 3F800000", lr 7F35E8E8, ~20 s into the match; never with the wide view off). The
+// per-frame loop 0x7F35DEF0 (from 0x7F35F858) walks the map cells under the view: its cell
+// iterator TileCellNext (0x7F35F294) steps a frustum outline rasterised over the map (the span
+// table of the view object, +0xD0..) and returns each cell's column and row in the words r3 and
+// r4 point to. Nothing clamps the rows to the map: the 21:9 frustum reached row 159 of a 157x157
+// map (descriptor r21 of the loop: +0x30 width, +0x34 height, +0x38 bytes), the byte read past
+// the map (0x91) gave tile type 17 of 14, and the type record 17 * 0x58 past the type table
+// (0x8126DEC0) lay in the view object, whose frustum corner 1.0f was then followed as a pointer.
+// The iterator now passes over cells outside the map (as cells of type 31, which the loop
+// skips); in the map nothing changes. R2_NO_CELL_CLAMP=1 turns it off.
+static constexpr u32 kTileLoopRet = 0x7F35E2A0u;  // (the iterator's only call, in 0x7F35DEF0)
+void hle_TileCellNext(Ctx& c) {
+    static const bool off = envFlag("R2_NO_CELL_CLAMP");
+    const u32 map = c.r[21];  // (the loop's map descriptor, kept in r21 across the call)
+    auto readable = [](u32 a) { return a - 0x80000000u < kMem1Size - 0x40u || (isVm(a) && vmMapped(a) && vmMapped(a + 0x3B)); };
+    if (off || c.lr != kTileLoopRet || !readable(map)) return f_7F35F294_orig(c);
+    const s32 w = s32(rd32(map + 0x30)), h = s32(rd32(map + 0x34));
+    if (w <= 0 || h <= 0 || w > 0x1000 || h > 0x1000) return f_7F35F294_orig(c);
+    const u32 lr = c.lr, colAt = c.r[3], rowAt = c.r[4];
+    u32 args[6];
+    for (int i = 0; i < 6; i++) args[i] = c.r[3 + i];
+    for (int n = 0;; n++) {
+        for (int i = 0; i < 6; i++) c.r[3 + i] = args[i];
+        c.lr = lr;
+        f_7F35F294_orig(c);
+        if (c.r[3] == 0 || n > 0x10000) return;
+        const s32 col = s32(rd32(colAt)), row = s32(rd32(rowAt));
+        if (col >= 0 && col < w && row >= 0 && row < h) return;
+        static int logged = 0;
+        if (logged++ < 3)
+            logf("wide", "map cell (%d, %d) outside the %dx%d map (%08X) passed over", col, row, w, h, map);
+    }
+}
+
 void hleFrame() {
     {
         u32 lo, hi;

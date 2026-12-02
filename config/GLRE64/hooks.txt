@@ -53,3 +53,8 @@ hle     HudPanels
 # Boot crash (v0.3): the boot GX FIFO's memory goes to the VM only after the switch to the new
 # FIFO; the GPU wait in between wrote commands over the VM's frame records (hle_game_glre64.cpp)
 hle     GfxFifoSetup
+
+# Wide view: the map cell loop's iterator passes over cells outside the map; the 21:9 frustum went
+# past the map's last row in versus Death Star Rampage and a byte past the map was read as a tile
+# type (hle_game_glre64.cpp)
+hle     TileCellNext
