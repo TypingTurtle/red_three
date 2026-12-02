@@ -757,8 +757,10 @@ struct CopyDest {
     u32 fmt = 0;           // its copy format (copyFormat)
     u64 hash = 0;          // of those bytes in guest memory, at the last copy
     u64 checked = ~0ull;   // frame of the last comparison
+    bool widePicture = false;  // the last copy: a pass drawn with a camera the game widened (widePassCopied)
 };
 std::unordered_map<u32, CopyDest> s_copyDests;
+bool widePassCopied(u32 left, u32 top, u32 w, u32 h, bool clear);  // (below, with screenSpace2D)
 std::unordered_set<u32> s_dispDests;  // display copy (XFB) destinations: their memory says nothing
 
 u32 textureBytes(u32 fmt, u32 w, u32 h, u32 levels) {
@@ -1030,6 +1032,7 @@ void prepareCopy(u32 cp) {
         if (!mem) mem = physPtr(dest, d.bytes = copyBytes(fmt, dw, dh));
         d.hash = mem ? XXH3_64bits(mem, d.bytes) : 0;
         d.checked = s_frames;
+        d.widePicture = widePassCopied(left, top, w, h, (cp >> 11) & 1);
     }
     aur(GX_AURORA_LOAD_COPY_SRC);
     fifo::write_u32(left);
@@ -1613,6 +1616,91 @@ void targetingOutlineEnd() {
     for (const TcMtxRestore& r : s_tcMtxRestore) xfLoad(r.addr, r.w, 8);
     s_tcMtxRestore.clear();
 }
+
+// The Y-wing's bomb sight (cockpit view, bombs): an overhead camera drawn into a 376x188 viewport
+// at the EFB's corner, copied (A8, read back through palettes for its tint, then RGB565 at
+// 0x0113CA80 in Sam's versus match) and shown on a 2D quad (identity projection) in a frame of
+// the cockpit. That camera goes through the camera update, so with "Draw the whole wide view" the
+// game widened it like the scene's (aspect 2.5 -> 3.5556 at 1.9:1): the copy holds a view k times
+// wider than at 4:3, and the game's frame around the quad is k times wider too. Aurora's 4:3 layout
+// for 2D kept the quad at its 4:3 width in the middle of that frame (x 430-895 of 1280 in a frame
+// 345-1005), which also squeezed the wider view into it. A 2D draw showing a copy of a pass drawn
+// with a camera the game widened is part of the widened picture: screen space, stretched with the
+// screen as that camera was (gx_frame_53843 draw #7966, 69408 #6233). 4:3 is unchanged (no camera
+// is widened there). R2_NO_WIDE_PICTURE_SS=1: the old 4:3 layout.
+struct WidePass {
+    bool on = false;
+    u64 frame = 0;
+    float left = 0.f, top = 0.f, w = 0.f, h = 0.f;  // the pass's viewport (EFB pixels)
+};
+WidePass s_widePass;
+
+// A draw into a render-to-texture viewport (narrower than the 512/640 frame) with a perspective
+// projection whose aspect is one the game widened (hle_ViewportAspect): remembered for the copy
+// of that viewport.
+void noteWidePass() {
+    if (!s_projKnown || !s_vpKnown || s_xfProj[6] != 0) return;
+    const float w = 2.f * std::abs(asFloat(s_xfVp[0])), h = 2.f * std::abs(asFloat(s_xfVp[1]));
+    if (w >= 400.f || w < 16.f || h < 16.f) return;
+    const float left = asFloat(s_xfVp[3]) - 342.f - w * 0.5f, top = asFloat(s_xfVp[4]) - 342.f - h * 0.5f;
+    if (s_widePass.on && s_widePass.frame == s_frames && s_widePass.left == left && s_widePass.top == top &&
+        s_widePass.w == w && s_widePass.h == h)
+        return;
+    // (the list is looked at once per projection and list change)
+    static u32 lastP0 = 0, lastP2 = 0, lastGen = ~0u;
+    static bool lastWide = false;
+    const u32 gen = widenedAspectsGen();
+    if (s_xfProj[0] != lastP0 || s_xfProj[2] != lastP2 || gen != lastGen) {
+        lastP0 = s_xfProj[0], lastP2 = s_xfProj[2], lastGen = gen;
+        lastWide = false;
+        const float p0 = asFloat(s_xfProj[0]), p2 = asFloat(s_xfProj[2]);
+        if (p0 != 0.f && std::isfinite(p0) && std::isfinite(p2)) {
+            const float aspect = std::abs(p2 / p0);
+            float list[8];
+            u32 count = 0;
+            widenedAspects(list, count);
+            for (u32 i = 0; i < count && !lastWide; i++) lastWide = std::abs(aspect / list[i] - 1.f) < 0.002f;
+        }
+    }
+    if (lastWide) s_widePass = {true, s_frames, left, top, w, h};
+}
+
+// A texture copy: whether its source is the pass noteWidePass saw this frame. A clearing copy
+// ends that pass (the bomb sight copies it twice: A8 without clearing, RGB565 with).
+bool widePassCopied(u32 left, u32 top, u32 w, u32 h, bool clear) {
+    const WidePass& p = s_widePass;
+    const bool wide = p.on && p.frame == s_frames && std::abs(float(left) - p.left) <= 2.f &&
+                      std::abs(float(top) - p.top) <= 2.f && std::abs(float(w) - p.w) <= 2.f &&
+                      std::abs(float(h) - p.h) <= 2.f;
+    if (wide && clear) s_widePass.on = false;
+    return wide;
+}
+
+// The draw samples (directly, not through a palette) a copy widePassCopied marked
+bool widePictureDraw() {
+    if ((s_bp[0x00] & 0xF) == 0) return false;  // no texture coordinates: nothing sampled
+    const u32 stages = ((s_bp[0x00] >> 10) & 0xF) + 1;
+    for (u32 s = 0; s < stages; s++) {
+        const u32 order = s_bp[0x28 + s / 2] >> (12 * (s & 1));
+        if (!((order >> 6) & 1)) continue;  // stage samples no texture
+        const u32 base = texRegBase(order & 7);
+        if (isPalette((s_bp[base + 0x08] >> 20) & 0xF)) continue;
+        const u32 addr = (s_bp[base + 0x14] & 0x1FFFFF) << 5;
+        const auto it = s_copyDests.find(addr);
+        if (it == s_copyDests.end() || !it->second.widePicture) continue;
+        static u32 logged[8] = {};
+        static u32 nLogged = 0;
+        if (nLogged < 8 && std::find(logged, logged + nLogged, addr) == logged + nLogged) {
+            logged[nLogged++] = addr;
+            logf("wide", "2D showing the %ux%u copy at %08X of a pass drawn with a widened camera (bomb sight): "
+                 "stretched with the screen", it->second.w, it->second.h, addr);
+        }
+        return true;
+    }
+    return false;
+}
+#else
+bool widePassCopied(u32, u32, u32, u32, bool) { return false; }
 #endif
 
 void screenSpace2D() {
@@ -1626,6 +1714,9 @@ void screenSpace2D() {
         s_tcTintOriginY = asFloat(s_xfVp[4]);
     }
     if (!want && !noOverlayFix) want = tint;
+    static const bool noWidePicture = envFlag("R2_NO_WIDE_PICTURE_SS");  // A/B: the old 4:3 layout
+    if (!ortho && !noWidePicture) noteWidePass();
+    if (!want && ortho && !noWidePicture) want = widePictureDraw();
 #endif
     if (want == s_screenSpaceSent) return;
     s_screenSpaceSent = want;
