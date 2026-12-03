@@ -5,6 +5,7 @@
 // 4 KiB frames in from ARAM on demand. We walk that page table on a TLB miss, keep the
 // referenced/changed bits the game's pager relies on, and deliver page faults to the game's
 // own handler (exception 2) exactly where the access happens.
+#include <algorithm>
 #include <unordered_map>
 
 #include "runtime.h"
@@ -188,6 +189,43 @@ void vmAramReport() {
     memcpy(last64, cur64, sizeof last64);
     logf("vmslot", "slots: free %u, reclaimable %u/%u, held %u, written %u | by MiB:%s | changed:%s", byState[0],
          byState[0xC], byState[0x8], byState[0xF], byState[0x4], mib.c_str(), diff.empty() ? " none" : diff.c_str());
+}
+
+// R2_VM_PEAK=1: how close the pager comes to "FATAL VM ERROR: Out of ARAM memory", cheaply enough
+// for any run (one pass over the slot records a frame, a line every 30 s of game time). The game
+// stops when no slot is free or reclaimable (states 0, 8 and C): the rest are in use. The line
+// gives the most in use and the fewest free over those 30 s, the most since the start, and the
+// page faults taken (paging traffic: how often the game waits on ARAM).
+void vmSlotPeak() {
+    static const bool on = kSlotArrayPtr && envFlag("R2_VM_PEAK");
+    if (!on) return;
+    const u32 arr = rd32(kSlotArrayPtr);
+    if (!arr) return;
+    u32 inUse = 0, freeSlots = 0;
+    for (u32 i = 0; i < kSlots; i++) {
+        const u32 st = rd16(arr + i * 12 + 4) >> 12;
+        if (st == 0) freeSlots++;
+        else if (st != 0x8 && st != 0xC) inUse++;
+    }
+    static u32 peak = 0, peakEver = 0, fewestFree = ~0u;
+    static u64 lastTb = 0, lastFaults = 0;
+    peak = std::max(peak, inUse);
+    fewestFree = std::min(fewestFree, freeSlots);
+    if (inUse > peakEver) {
+        // a new high past 80%: said at once (a run that ends in the fatal error has it in the log)
+        if (inUse * 5 > kSlots * 4 && inUse >= peakEver + 16) logf("vmpeak", "new high: %u of %u slots in use", inUse, kSlots);
+        peakEver = inUse;
+    }
+    const u64 now = tbNow();
+    if (!lastTb) lastTb = now;
+    if (now - lastTb < 30 * kTbClock) return;
+    logf("vmpeak", "ARAM slots over the last %.0f s: most in use %u of %u (%.0f%%), fewest free %u; most since the start %u; %llu page faults",
+         double(now - lastTb) / double(kTbClock), peak, kSlots, 100.0 * peak / kSlots, fewestFree, peakEver,
+         (unsigned long long)(s_faults - lastFaults));
+    lastTb = now;
+    lastFaults = s_faults;
+    peak = 0;
+    fewestFree = ~0u;
 }
 
 void vmFlushAll() { tlbClearAll(); }

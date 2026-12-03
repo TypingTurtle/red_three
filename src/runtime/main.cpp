@@ -659,6 +659,7 @@ void viFrameHook() {
         }
     }
     if (s_frames % 120 == 0) vmAramReport();
+    vmSlotPeak();
     // R2_WATCH_PTR=<addr>[,<offset>,<len>[,<from seconds>]] (hex): R2_WATCH on what the pointer at addr points to,
     // offset -0x20 len 0x20 by default (the game's heap block header: who corrupts it?)
     if (static const char* wp = getenv("R2_WATCH_PTR"); wp) {

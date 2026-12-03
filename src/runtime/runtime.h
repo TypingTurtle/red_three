@@ -57,6 +57,7 @@ u8* physPtr(u32 phys, u32 len);
 void vmFlushAll();
 void vmSetSdr1(u32 v);
 void vmAramReport();  // R2_VM_SLOTS: the game's ARAM swap slots
+void vmSlotPeak();    // R2_VM_PEAK=1: the most ARAM swap slots in use, every 30 s (main.cpp: each frame)
 // whether the page holding a is in the game's page table now (an access there cannot fault)
 bool vmMapped(u32 a);
 
