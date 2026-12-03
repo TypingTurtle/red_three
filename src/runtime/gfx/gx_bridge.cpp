@@ -2404,10 +2404,22 @@ void tileFrameEnd() {
 // F10 or its controller hotkey (hotkeys.cpp): dump the next two frames' GX commands to the user
 // folder's logs (gx_frame_<n>.txt) with their pictures, for a picture that comes out wrong
 void requestFrameDump() {
-    if (s_dump || s_dumpFrame != ~0ull) return;  // (one at a time)
+    if (s_dump || s_dumpFrame != ~0ull) {  // (one at a time)
+        static int dropped = 0;
+        if (dropped++ < 20) logf("gfx", "F10: pressed while frame %llu is still being captured: not taken (press again after \"Frame captured\")",
+                                 (unsigned long long)s_dumpFrame);
+        return;
+    }
     s_dumpFrame = s_frames + 1;
-    s_dumpCount = 2;
-    logf("gfx", "F10: dumping frames %llu-%llu", (unsigned long long)s_dumpFrame, (unsigned long long)(s_dumpFrame + 1));
+    // R2_F10_FRAMES=<n> (2-60, default 2): F10 dumps that many frames in a row (Sam, Dec 3: the bomb
+    // sight's stutter needs a run of frames)
+    static const u64 kF10Frames = [] {
+        const char* e = getenv("R2_F10_FRAMES");
+        const long n = e && *e ? strtol(e, nullptr, 10) : 2;
+        return u64(std::clamp(n, 2L, 60L));
+    }();
+    s_dumpCount = kF10Frames;
+    logf("gfx", "F10: dumping frames %llu-%llu", (unsigned long long)s_dumpFrame, (unsigned long long)(s_dumpFrame + s_dumpCount - 1));
 }
 
 
