@@ -1,0 +1,50 @@
+GX_AURORA_SET_FILL_SCREEN: a quad's edge goes out to the screen's edge by its inner corner, not
+its outer one, so a quad turned a little leaves no wedge of the scene at the corners (Rebel
+Strike's Death Star explosion movie). R2_FILL_BBOX=1: the outermost corners, as before.
+
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -746,6 +746,7 @@ ProjScale fill_screen_scale(ProjScale ps, GXVtxFmt fmt, const u8* verts, u32 vtx
+   const float shiftY = s.fillShiftY * ps.y;
+   const PosLayout layout = pos_layout(fmt);
+   float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
++  std::array<float, 4> xs{}, ys{};
+   for (u32 i = 0; i < vtxCount; ++i) {
+     Vec4<float> mv;
+     if (!vertex_mv_pos(layout, verts + i * vtxSize, mv)) {
+@@ -761,6 +762,10 @@ ProjScale fill_screen_scale(ProjScale ps, GXVtxFmt fmt, const u8* verts, u32 vtx
+     maxX = std::max(maxX, x);
+     minY = std::min(minY, y);
+     maxY = std::max(maxY, y);
++    if (i < 4) {
++      xs[i] = x;
++      ys[i] = y;
++    }
+   }
+   if (maxX - minX < 1.f || maxY - minY < 1.f || maxX <= -1.f || minX >= 1.f || maxY <= -1.f || minY >= 1.f) {
+     return ps; // not most of the target
+@@ -775,6 +780,23 @@ ProjScale fill_screen_scale(ProjScale ps, GXVtxFmt fmt, const u8* verts, u32 vtx
+     scale *= f;
+     add = add * f + t + shift - f * shift;
+   };
++  // A quad turned a little (Rebel Strike's Death Star explosion movie, about 0.3 degrees): each
++  // edge is its two outermost corners, and moving only the outer one out left a wedge of the
++  // scene past the other (up to 27 pixels at the corners at 4K). The inner one of the two goes
++  // out instead, so the whole edge does; for a quad square to the screen the two are the same.
++  // R2_FILL_BBOX=1: the outermost corners, as before.
++  static const bool bbox = std::getenv("R2_FILL_BBOX") != nullptr && std::getenv("R2_FILL_BBOX")[0] == '1';
++  if (vtxCount == 4 && !bbox) {
++    std::sort(xs.begin(), xs.end());
++    std::sort(ys.begin(), ys.end());
++    minX = xs[1];
++    maxX = xs[2];
++    minY = ys[1];
++    maxY = ys[2];
++    if (maxX - minX < 1.f || maxY - minY < 1.f) {
++      return ps;
++    }
++  }
+   fit(minX, maxX, shiftX, ps.x, ps.xAdd);
+   fit(minY, maxY, shiftY, ps.y, ps.yAdd);
+   return ps;
