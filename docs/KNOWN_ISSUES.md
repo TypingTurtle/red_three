@@ -2,6 +2,34 @@
 
 Problems that are understood but not properly fixed yet. Once Issues are enabled on GitHub, these move there.
 
+## Yavin base: Luke sometimes drawn black in a doorway
+
+On foot in the Yavin base, at screen shapes wider than 4:3, Luke can turn solid black (the back half
+of his body) in a doorway. This release fixes one cause (Aurora patch 0095; `R2_NO_RTT_STRIPS=1`
+turns it off), but he can still go black in the same doorway a moment later. Being looked at; may be
+fixed in a later release.
+
+## Death Star explosion cinematic: short of the right and bottom edges
+
+The cinematic of the Death Star exploding doesn't reach the right and bottom edges of the screen.
+Being looked at; may be fixed in a later release.
+
+## The picture jumps when a cinematic switches letterbox
+
+When a cinematic switches between the letterboxed and the full-height picture, the picture jumps
+(rescales) for a moment. Being looked at; may be fixed in a later release.
+
+## Engine glows through ships in the Yavin intro cinematic
+
+In the Yavin intro cinematic, engine glows can show through the TIEs and transports in front of
+them, also with "Hide glows behind objects" on (GitHub issue #16, item 1). Being looked at; may be
+fixed in a later release.
+
+## Versus at 21:9: the targeting computer's corners are chipped
+
+Seen in versus at 21:9 (Y-wing): the left corners (top and bottom) of the targeting computer's frame
+are cut off. Being looked at; may be fixed in a later release.
+
 ## Y-wing bomb sight: a stutter in its picture
 
 With the whole wide view on, the bomb sight's picture fills its frame, also when banked hard (fixed in
