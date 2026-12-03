@@ -26,6 +26,8 @@ They will be re-measured on the final release-candidate build overnight; update 
   2. Faster memory access: the game's memory sits at a fixed place, so every memory access in the
      recompiled code is shorter. Red Three's own work. (If a PC or Deck refuses to start because
      that address range is taken, the log says so; tell us.)
+  3. Native matrix functions: three of the game's hottest math functions run as native PC code
+     with bit-identical results (about 1-3%; R2_PERF_HLE=0 turns it off). Red Three's own work.
 - Steam Deck: "Full CPU speed" (Settings, on by default on SteamOS) keeps the CPU at full speed
   while the game runs. Uses more battery and runs warmer; turn it off to save battery. *
 - Unchanged tip: on the Steam Deck and some AMD cards, turning off "Hide glows behind objects"
