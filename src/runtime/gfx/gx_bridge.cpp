@@ -76,6 +76,13 @@ u64 s_frames = 0;
 FILE* s_dump = nullptr;
 u64 s_dumpFrame = ~0ull;
 u64 s_dumpCount = 1;  // R2_GX_DUMP=<first>[,<count>]
+// R2_GX_DUMP=v<w>x<h>@<x>,<y>[,<count>]: the dump starts with the first viewport of that size at
+// that EFB place (the game's own numbers, 3 pixels either way), in the middle of its frame, and
+// runs <count> frames (4 if not given). For passes the game draws once (Rebel Strike's on-foot
+// lightmaps, built as gameplay starts), which F10 or a time can't catch.
+bool s_dumpVpArmed = false;
+float s_dumpVp[4] = {};  // w, h, x, y
+bool s_dumpVpStarted = false;
 u64 s_vblanks = 0;    // retraces seen (R2_GX_SKIP windows)
 u32 s_frameDraws = 0;  // draws so far in this presented frame (R2_GX_SKIP i<from>-<to>)
 std::atomic<u32> s_lastFrameDraws{0};  // the last presented frame's (lastFrameDraws)
@@ -1264,6 +1271,18 @@ void sendViewport() {
                 asFloat(vp[1]), asFloat(vp[3]), asFloat(vp[4]), asFloat(vp[3]) - 340.f - std::abs(asFloat(vp[0])),
                 asFloat(vp[3]) - 340.f + std::abs(asFloat(vp[0])), asFloat(vp[4]) - 340.f - std::abs(asFloat(vp[1])),
                 asFloat(vp[4]) - 340.f + std::abs(asFloat(vp[1])));
+    if (s_dumpVpArmed && !s_dump) [[unlikely]] {
+        const float w = 2.f * std::abs(asFloat(s_xfVp[0])), h = 2.f * std::abs(asFloat(s_xfVp[1]));
+        const float x = asFloat(s_xfVp[3]) - kGameVpBias - 0.5f * w, y = asFloat(s_xfVp[4]) - kGameVpBias - 0.5f * h;
+        if (std::abs(w - s_dumpVp[0]) <= 3.f && std::abs(h - s_dumpVp[1]) <= 3.f && std::abs(x - s_dumpVp[2]) <= 3.f &&
+            std::abs(y - s_dumpVp[3]) <= 3.f) {
+            s_dumpVpArmed = false;
+            s_dumpFrame = s_frames;  // from the next command on (onCommand)
+            s_dumpVpStarted = true;
+            logf("gfx", "R2_GX_DUMP: viewport %gx%g at (%g, %g) set: dumping from here, %llu frames", w, h, x, y,
+                 (unsigned long long)s_dumpCount);
+        }
+    }
     fifo::write_u8(0x10);
     fifo::write_u32((5u << 16) | 0x101A);
     for (u32 w : vp) fifo::write_u32(w);
@@ -2527,6 +2546,16 @@ void onCommand(const u8* p, u32 len) {
             fprintf(s_dump, "\nCP arrays:");
             for (int r = 0; r < 16; r++) fprintf(s_dump, " %d:%08X/%u", r, s_arrays[r].base, s_arrays[r].stride);
             fputc('\n', s_dump);
+            if (s_dumpVpStarted) {
+                // started in the middle of a frame (R2_GX_DUMP=v...): the viewport and projection
+                // the game had set by then, as the XF writes they came from
+                s_dumpVpStarted = false;
+                fprintf(s_dump, "XF 101A x6:");
+                for (int i = 0; i < 6; i++) fprintf(s_dump, " %08X(%g)", s_xfVp[i], asFloat(s_xfVp[i]));
+                fprintf(s_dump, "\nXF 1020 x7:");
+                for (int i = 0; i < 7; i++) fprintf(s_dump, " %08X(%g)", s_xfProj[i], asFloat(s_xfProj[i]));
+                fputc('\n', s_dump);
+            }
             s_dumpLast = s_frames;
         }
         if (s_dump) dumpCommand(p, len);
@@ -3006,7 +3035,17 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     s_testClear = envFlag("R2_GFX_TEST");
     if (const char* d = getenv("R2_GX_DUMP")) {
         char* end = nullptr;
-        if (*d == 'r') {
+        if (*d == 'v') {
+            float v[4] = {};
+            if (sscanf(d + 1, "%fx%f@%f,%f", &v[0], &v[1], &v[2], &v[3]) == 4) {
+                memcpy(s_dumpVp, v, sizeof v);
+                s_dumpVpArmed = true;
+                s_dumpCount = 4;
+                logf("gfx", "R2_GX_DUMP: armed for the first viewport %gx%g at (%g, %g)", v[0], v[1], v[2], v[3]);
+            }
+            end = const_cast<char*>(strchr(d, ','));  // the count, if any, after the place's comma
+            if (end) end = const_cast<char*>(strchr(end + 1, ','));
+        } else if (*d == 'r') {
             s_dumpByRetrace = true;
             end = const_cast<char*>(d);
             while (*end == 'r') {
