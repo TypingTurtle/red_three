@@ -42,6 +42,13 @@ case "$here" in
     fi
     # the files of this checkout, with any local changes (not its build folders)
     tar -C "$here" --exclude=./build --exclude=./extern --exclude=./.git -cf - . | tar -C "$src" -xf -
+    # the starter shader list (tools/make_shader_seed.py) is the one build file make_appimage.sh packs
+    mkdir -p "$src/build"
+    if [ -f "$here/build/initial_pipeline_cache.db" ]; then
+        cp "$here/build/initial_pipeline_cache.db" "$src/build/initial_pipeline_cache.db"
+    else
+        rm -f "$src/build/initial_pipeline_cache.db"  # (not an older copy from a previous run)
+    fi
     git -C "$src" submodule update --init --recursive
     ;;
 esac
