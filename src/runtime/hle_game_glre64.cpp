@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <thread>
+#include <vector>
 
 namespace rt {
 
@@ -85,22 +87,51 @@ static void hudEdgesFrame() {
 // game's pager; otherwise the bounds last read, taken again at every retrace.)
 static constexpr u32 kRingObjPtr = 0x800A88A0u - 0x7FE0u;
 static u32 s_ringLo = 0, s_ringHi = 0;
+// The ring's end in use (+0x40). 0x8000A7A4 lends the ring's last bytes to another user (the
+// pool set up by 0x7F37DE2C: +0x40 shrinks by that much and the ring wraps there) until
+// 0x8000A824 takes them back (+0x40 = +0x44 again); +0x44 never changes.
+static u32 s_ringUseHi = 0;
 
 static bool ringBounds(u32& lo, u32& hi) {
     const u32 ring = rd32(kRingObjPtr);
     bool ok = false;
     if (ring && ((ring - 0x80000000u < kMem1Size - 0x48u) || (isVm(ring) && vmMapped(ring) && vmMapped(ring + 0x47)))) {
-        const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44);
+        const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44), use = rd32(ring + 0x40);
         if (base - 0x80000000u < kMem1Size && !(base & 0x1F) && size && !(size & 0x7FF) && size <= kMem1Size) {
             s_ringLo = base & 0x01FFFFFFu, s_ringHi = s_ringLo + size;
+            s_ringUseHi = use && use <= size ? s_ringLo + use : s_ringHi;
             ok = true;
         }
     } else if (!ring) {
-        s_ringLo = s_ringHi = 0;
+        s_ringLo = s_ringHi = s_ringUseHi = 0;
     }
     lo = s_ringLo, hi = s_ringHi;
     return ok || s_ringHi;
 }
+
+// (diagnostic, R2_HEAP_CHECK) ring changes: made, moved, its end lent out and taken back
+static void ringLogFrame() {
+    if (!g_heapCheck) return;
+    static u32 lastLo = 0, lastHi = 0, lastUse = 0;
+    static int n = 0;
+    if ((s_ringLo == lastLo && s_ringHi == lastHi && s_ringUseHi == lastUse) || n >= 40) return;
+    n++;
+    logf("ring", "GPU ring %08X-%08X (%X bytes), in use to %08X%s", s_ringLo, s_ringHi, s_ringHi - s_ringLo, s_ringUseHi,
+         s_ringUseHi < s_ringHi ? " (its last bytes lent out: 0x8000A7A4)" : "");
+    lastLo = s_ringLo, lastHi = s_ringHi, lastUse = s_ringUseHi;
+}
+
+// whether a guest word can be read here without running the game's pager
+static bool peekable(u32 a) {
+    return (a - 0x80000000u < kMem1Mapped - 4u) || (isVm(a) && vmMapped(a) && vmMapped(a + 3));
+}
+
+// The matrix streams' flush (0x7F3A9570) issues its store from 0x7F3A95D8 (LCStoreBlocks 0x80021B7C
+// is a leaf: lr is the return address, r31 the stream). A stream object: +0 its manager (the
+// master stream is the manager's +0x14, the others are its sub-streams), +8 the element stride
+// (0 once full), +0xC its reservation (the master's from the ring), +0x10 where the next store
+// goes, +0x14 the reservation's end, +0x3A the bytes a store advances (0x1000 for the master).
+static constexpr u32 kStreamFlushLr = 0x7F3A95DCu;
 
 u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
     static const bool off = envFlag("R2_NO_RING_CLAMP");
@@ -108,6 +139,40 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
     u32 lo, hi;
     if (!ringBounds(lo, hi)) return bytes;
     const u32 p = mem & 0x01FFFFFFu;
+    const Ctx& c = curCtx();
+    if (c.lr == kStreamFlushLr) {
+        // A stream whose reservation is in the ring stores only into the ring, and only into the
+        // part in use (+0x40): past it are the bytes lent to another user (and the heap past +0x44).
+        // A store that starts past that is dropped whole: before, only stores starting inside the
+        // ring were cut, so one starting past its end still went into the heap block after it.
+        const u32 st = c.r[31];
+        u32 res = 0;
+        if (peekable(st + 0xC)) res = rd32(st + 0xC) & 0x01FFFFFFu;
+        if (res >= lo && res < hi) {
+            const u32 end = s_ringUseHi > lo && s_ringUseHi <= hi ? s_ringUseHi : hi;
+            if (p >= lo && p + bytes <= end) return bytes;
+            static int n = 0;
+            if (n++ < 20) {
+                const bool mapped = peekable(st + 0x3C);
+                logf("ring", "matrix stream %08X: store to %08X (%X bytes) %s the GPU ring %08X-%08X (in use to %08X): %s; "
+                     "stream reservation %08X-%08X, next %08X, stride %d",
+                     st, mem, bytes, p >= end ? "starts past" : p < lo ? "starts before" : "runs past", lo, hi, end,
+                     p >= end || p < lo ? "dropped" : "cut", mapped ? rd32(st + 0xC) : 0, mapped ? rd32(st + 0x14) : 0,
+                     mapped ? rd32(st + 0x10) : 0, mapped ? s16(rd16(st + 8)) : 0);
+            }
+            if (p >= end || p < lo) return 0;
+            return end - p;
+        }
+        // a sub-stream (its own heap block, 0x7F3A985C): reported only, if it ever leaves its slot
+        if (g_heapCheck && peekable(st + 0x14)) {
+            const u32 slotEnd = rd32(st + 0x14) & 0x01FFFFFFu;
+            static int n = 0;
+            if (p + bytes > slotEnd && n++ < 20)
+                logf("ring", "matrix sub-stream %08X: store to %08X (%X bytes) past its slot's end %08X (reservation %08X)", st,
+                     mem, bytes, rd32(st + 0x14), rd32(st + 0xC));
+        }
+        return bytes;
+    }
     if (p < lo || p >= hi || p + bytes <= hi) return bytes;
     static int n = 0;
     if (n++ < 5)
@@ -181,11 +246,218 @@ void hle_TileCellNext(Ctx& c) {
     }
 }
 
+// (diagnostic, R2_HEAP_CHECK=1) The game's main heap, a dlmalloc 2.7 (malloc_state at 0x8005FC64,
+// made by 0x80005FBC: +4 ten fast bins (linked by +8), +0x2C top, +0x2C + 8 * i bin i (fd +8,
+// bk +0xC), +888 the region's base, +896 its size; a chunk: +4 size | 1 previous in use, +8 fd,
+// +0xC bk). The game's per-frame free-memory count (0x80004D54 -> mallinfo 0x80005DA8) walks the
+// bins and dies on a broken link (FATAL at lr 80006238): issue #9 and the Endor AT-ST crashes.
+// Checked at every retrace (chunks from the base to the top, every bin's fd/bk, the fast bins);
+// the first break is logged with the chunk in front of it and with every DMA, dcbz or other host
+// write that touched the broken chunk since the last good check (cpu.cpp, heapWritesTouching).
+// None there means a guest store broke it.
+// R2_HEAP_CHECK=2: also right after each host write on the game thread that lands on a chunk
+// boundary or a free chunk (the chunks the last full check saw are kept to find them): the first
+// write after which the heap is broken is named as it happens, with the guest call chain.
+namespace heapcheck {
+constexpr u32 kAv = 0x8005FC64u;
+bool s_failed = false, s_suspect = false;
+u64 s_lastGoodTb = 0;
+u32 s_frames = 0;
+std::vector<u32> s_chunks;  // chunk starts at the last good full check (physical)
+u32 s_base = 0, s_end = 0;  // the region (physical)
+std::thread::id s_gameThread;
+
+bool okAddr(u32 a) { return a - 0x80000000u < kMem1Mapped - 0x10u; }
+
+void dumpAt(const char* what, u32 a, u32 len) {
+    for (u32 o = 0; o < len; o += 16) {
+        if (!okAddr(a + o)) return;
+        u32 w[4];
+        float f[4];
+        for (int i = 0; i < 4; i++) w[i] = rd32(a + o + 4 * i), memcpy(&f[i], &w[i], 4);
+        logf("heap", "  %s %08X: %08X %08X %08X %08X  (%g %g %g %g)", what, a + o, w[0], w[1], w[2], w[3], f[0], f[1], f[2], f[3]);
+    }
+}
+
+// the whole heap; on a break: why (and bad, the chunk at fault), else the chunk starts
+bool fullCheck(char* why, size_t whyLen, u32& bad, std::vector<u32>* chunks) {
+    why[0] = 0;
+    bad = 0;
+    const u32 base = rd32(kAv + 888), size = rd32(kAv + 896), top = rd32(kAv + 0x2C);
+    if (!base || !size || !top || !okAddr(base) || !okAddr(top)) return true;  // (not made yet)
+    const u32 end = base + size;
+    s_base = base & 0x01FFFFFFu, s_end = end & 0x01FFFFFFu;
+    auto inHeap = [&](u32 q) { return q >= base && q < end && !(q & 7) && okAddr(q); };
+    if (chunks) chunks->clear();
+    u32 p = (base + 7) & ~7u, n = 0;
+    while (p != top && n++ < 4000000) {
+        const u32 sz = rd32(p + 4) & ~3u;
+        if (!inHeap(p) || sz < 16 || (sz & 7) || p + sz > end || p + sz > top) {
+            snprintf(why, whyLen, "chunk %08X has size word %08X (heap walk)", p, rd32(p + 4));
+            bad = p;
+            return false;
+        }
+        if (chunks) chunks->push_back(p & 0x01FFFFFFu);
+        p += sz;
+    }
+    if (chunks) chunks->push_back(top & 0x01FFFFFFu);
+    for (u32 i = 1; i <= 95; i++) {
+        const u32 b = kAv + 0x2C + 8 * i;
+        u32 q = rd32(b + 0xC), last = b, k = 0;
+        while (q != b && k++ < 4000000) {
+            if (!inHeap(q)) {
+                snprintf(why, whyLen, "bin %u: chunk %08X has bk %08X", i, last, q);
+                bad = last;
+                return false;
+            }
+            if (rd32(q + 8) != last) {
+                snprintf(why, whyLen, "bin %u: chunk %08X (bk of %08X) has fd %08X, size word %08X, bk %08X", i, q, last,
+                         rd32(q + 8), rd32(q + 4), rd32(q + 0xC));
+                bad = q;
+                return false;
+            }
+            last = q, q = rd32(q + 0xC);
+        }
+    }
+    for (u32 i = 0; i < 10; i++) {
+        u32 q = rd32(kAv + 4 + 4 * i), last = kAv + 4 + 4 * i, k = 0;
+        while (q && k++ < 4000000) {
+            if (!inHeap(q)) {
+                snprintf(why, whyLen, "fast bin %u: chunk %08X has fd %08X", i, last, q);
+                bad = last;
+                return false;
+            }
+            last = q, q = rd32(q + 8);
+        }
+    }
+    return true;
+}
+
+void report(const char* why, u32 bad, const char* when) {
+    s_failed = true;
+    std::string chain = guestBacktrace();
+    while (!chain.empty() && chain.back() == '\n') chain.pop_back();
+    logf("heap", "HEAP CORRUPT (heap %08X, retrace %u, %s): %s; %s", kAv, s_frames, when, why, chain.c_str());
+    if (bad && okAddr(bad)) dumpAt("chunk", bad, 0x20);
+    // the chunk in front of it (the walk's last good one before the bad address)
+    const u32 base = rd32(kAv + 888), end = base + rd32(kAv + 896);
+    u32 before = 0;
+    for (u32 c = (base + 7) & ~7u, m = 0; bad && c < bad && m++ < 4000000 && okAddr(c);) {
+        const u32 sz = rd32(c + 4) & ~3u;
+        if (sz < 16 || c + sz > end || c + sz > bad) break;
+        before = c, c += sz;
+    }
+    if (before) {
+        const u32 sz = rd32(before + 4) & ~3u;
+        logf("heap", "  chunk before it: %08X, size word %08X (%s)", before, rd32(before + 4),
+             before + sz == bad ? "ends at it" : "does not end at it");
+        dumpAt("before", before, std::min(sz, 0x20u));
+        if (sz > 0x20) dumpAt("before end", before + sz - 0x20, 0x20);
+    }
+    // who touched it: the chunk's first 16 bytes (prev_size, size, fd, bk) and the word read
+    if (bad) {
+        const u32 pb = bad & 0x01FFFFFFu;
+        const auto ws = heapWritesTouching(pb, pb + 0x10, s_lastGoodTb, 24);
+        if (ws.empty())
+            logf("heap", "  no DMA, dcbz or other host write touched %08X-%08X since the last good check (%.3f s): a guest "
+                 "store did", bad, bad + 0x10, double(s_lastGoodTb) / double(kTbClock));
+        for (const auto& w : ws) logf("heap", "  written by: %s", w.c_str());
+        // and what else wrote near it (the 4 KiB around)
+        const auto near = heapWritesTouching(pb > 0x1000 ? pb - 0x1000 : 0, pb + 0x1000, s_lastGoodTb, 16);
+        for (const auto& w : near) logf("heap", "  near it: %s", w.c_str());
+    }
+    u32 lo, hi;
+    if (ringBounds(lo, hi))
+        logf("heap", "  GPU ring %08X-%08X, in use to %08X%s", lo, hi, s_ringUseHi,
+             bad && (bad & 0x01FFFFFFu) >= hi && (bad & 0x01FFFFFFu) < hi + 0x2000 ? " (the broken chunk is just past it)" : "");
+}
+
+void frame() {
+    if (!g_heapCheck || s_failed) return;
+    if (s_frames++ == 0) s_gameThread = std::this_thread::get_id();
+    char why[200];
+    u32 bad;
+    const u64 tb = tbNow();
+    if (fullCheck(why, sizeof why, bad, &s_chunks)) {
+        s_lastGoodTb = tb;
+        static u32 shown = 0;
+        if (shown < 1 && s_frames > 600 && s_end) {
+            shown++;
+            logf("heap", "heap check on: heap %08X region %08X-%08X, %zu chunks", kAv, s_base | 0x80000000u, s_end | 0x80000000u,
+                 s_chunks.size());
+        }
+        s_suspect = false;
+        return;
+    }
+    // (the retrace can come in the middle of the game's malloc or free, with a list half done:
+    // reported when the next retrace finds it broken too, or at a FATAL before that)
+    if (!s_suspect) {
+        s_suspect = true;
+        return;
+    }
+    report(why, bad, "at the retrace");
+}
+
+// main.cpp, on a FATAL: the report now, if the retraces have not made it
+void heapCheckOnFatal() {
+    if (!g_heapCheck || s_failed) return;
+    char why[200];
+    u32 bad;
+    if (fullCheck(why, sizeof why, bad, nullptr)) {
+        logf("heap", "heap check at the FATAL: heap %08X looks fine", kAv);
+        return;
+    }
+    report(why, bad, "at the FATAL");
+}
+
+// R2_HEAP_CHECK=2: the chunk headers inside or next to [phys, phys + len) still make sense?
+bool localOk(u32 phys, u32 len) {
+    if (s_chunks.empty() || phys + len <= s_base || phys >= s_end) return true;
+    auto it = std::upper_bound(s_chunks.begin(), s_chunks.end(), phys);
+    if (it != s_chunks.begin()) --it;
+    const u32 top = rd32(kAv + 0x2C) & 0x01FFFFFFu;
+    for (u32 p = *it, n = 0; p < phys + len && n < 64; n++) {
+        if (p == top) return true;
+        const u32 sz = rd32(0x80000000u | (p + 4)) & ~3u;
+        if (sz < 16 || (sz & 7) || p + sz > s_end) return false;
+        const u32 next = p + sz;
+        // p free in a bin (fast bin chunks keep the next one's previous-in-use bit): its links agree
+        if (next != top && next + 8 <= s_end && !(rd32(0x80000000u | (next + 4)) & 1)) {
+            const u32 fd = rd32(0x80000000u | (p + 8)), bk = rd32(0x80000000u | (p + 0xC));
+            const u32 pv = 0x80000000u | p;
+            auto linkOk = [&](u32 q) { return (q - (0x80000000u | s_base) < s_end - s_base && !(q & 7)) || q - kAv < 0x400u; };
+            if (!linkOk(fd) || !linkOk(bk) || rd32(fd + 0xC) != pv || rd32(bk + 8) != pv) return false;
+        }
+        p = next;
+    }
+    return true;
+}
+}  // namespace heapcheck
+
+void heapCheckOnFatal() { heapcheck::heapCheckOnFatal(); }
+
+void heapCheckAfterWrite(u32 phys, u32 len, const char* who) {
+    using namespace heapcheck;
+    if (s_failed || std::this_thread::get_id() != s_gameThread) return;
+    if (localOk(phys, len)) return;
+    char why[200];
+    u32 bad;
+    if (fullCheck(why, sizeof why, bad, &s_chunks)) {
+        s_lastGoodTb = tbNow();  // (the chunks moved since the last full check: all fine)
+        return;
+    }
+    char when[160];
+    snprintf(when, sizeof when, "right after a %s to %08X+%X", who, phys, len);
+    report(why, bad, when);
+}
+
 void hleFrame() {
     {
         u32 lo, hi;
         ringBounds(lo, hi);  // (issue #9: the GPU ring's bounds, taken while its object is mapped)
     }
+    ringLogFrame();
+    heapcheck::frame();
     ringClampTestFrame();
     unlocksFrame();
     hangarFrame();

@@ -1,6 +1,7 @@
 // CPU helpers called by recompiled code: SPRs, cache ops, paired-single quantization,
 // estimates, indirect dispatch.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -164,8 +165,73 @@ void watchStore(u32 a, u32 v, int size) {
     }
 }
 
+// (diagnostic, R2_HEAP_CHECK) The last kHostWrites writes into guest RAM that do not go through
+// a guest store: DMA (disc, ARAM, DSP, locked cache) and dcbz. When the game's
+// heap check (hle_game_glre64.cpp) finds a chunk broken, the writes that touched it name the
+// writer; none means a guest store did it. Recorded only with R2_HEAP_CHECK (one test otherwise).
+bool g_heapCheck = [] {
+    const char* v = getenv("R2_HEAP_CHECK");
+    return v && *v && strcmp(v, "0") != 0;
+}();
+namespace {
+struct HostWrite {
+    u64 tb;
+    u32 phys, len, lr, fn, r31;
+    const char* who;
+};
+constexpr u32 kHostWrites = 65536;
+HostWrite s_hostWrites[kHostWrites];
+std::atomic<u32> s_hostWritePos{0};
+}  // namespace
+
+#if R2_GAME_GLRE64
+void heapCheckAfterWrite(u32 phys, u32 len, const char* who);  // hle_game_glre64.cpp (R2_HEAP_CHECK=2)
+static const bool heapCheckLevel2 = getenv("R2_HEAP_CHECK") && atoi(getenv("R2_HEAP_CHECK")) >= 2;
+#else
+static void heapCheckAfterWrite(u32, u32, const char*) {}
+static constexpr bool heapCheckLevel2 = false;
+#endif
+
+void heapNoteWrite(u32 phys, u32 len, const char* who) {
+    phys &= 0x1FFFFFFFu;
+    if (phys >= kMem1Mapped || !len) return;
+    const Ctx& c = curCtx();
+    // (a run of writes by the same code, each right after the last - dcbz over a buffer - is one
+    // entry, so they do not push everything else out; best effort across threads)
+    const u32 pos = s_hostWritePos.load(std::memory_order_relaxed);
+    if (pos) {
+        HostWrite& l = s_hostWrites[(pos - 1) % kHostWrites];
+        if (l.who == who && l.lr == c.lr && l.phys + l.len == phys && l.len < 0x100000u) {
+            l.len += len, l.tb = tbNow();
+            if (heapCheckLevel2) heapCheckAfterWrite(phys, len, who);
+            return;
+        }
+    }
+    HostWrite& w = s_hostWrites[s_hostWritePos.fetch_add(1, std::memory_order_relaxed) % kHostWrites];
+    w.tb = tbNow(), w.phys = phys, w.len = len, w.lr = c.lr, w.fn = c.curFn, w.r31 = c.r[31], w.who = who;
+    if (heapCheckLevel2) heapCheckAfterWrite(phys, len, who);
+}
+
+// the recorded writes since sinceTb that touched physical [lo, hi), oldest first (at most max)
+std::vector<std::string> heapWritesTouching(u32 lo, u32 hi, u64 sinceTb, size_t max) {
+    std::vector<std::string> out;
+    const u32 end = s_hostWritePos.load(std::memory_order_relaxed);
+    const u32 n = std::min(end, kHostWrites);
+    for (u32 k = end - n; k != end; k++) {
+        const HostWrite& w = s_hostWrites[k % kHostWrites];
+        if (w.tb < sinceTb || w.phys >= hi || w.phys + w.len <= lo) continue;
+        char b[200];
+        snprintf(b, sizeof b, "%s %08X+%X at %.3f s (lr %08X, r31 %08X, in %s)", w.who, w.phys, w.len,
+                 double(w.tb) / double(kTbClock), w.lr, w.r31, describeAddr(w.fn).c_str());
+        out.emplace_back(b);
+        if (out.size() > max) out.erase(out.begin());
+    }
+    return out;
+}
+
 // Host-side writes into guest memory (DMA, HLE): same R2_WATCH range, physical addresses.
 void watchHost(u32 phys, u32 len, const char* who) {
+    if (g_heapCheck) [[unlikely]] heapNoteWrite(phys, len, who);
     if (!g_watch) return;
     if (s_watchValHi > s_watchValLo) {  // R2_WATCH_VALUE: words of the DMA'd data
         const u8* d = physPtr(phys & 0x1FFFFFFC, len);
@@ -309,10 +375,13 @@ void lockedCacheDma() {
 #if R2_GAME_GLRE64
     if (!load) bytes = lockedCacheStoreLimit(mem, bytes);  // issue #9 (hle_game_glre64.cpp)
 #endif
-    u8* mp = physPtr(mem, bytes);
-    if (!mp) fatal("locked cache DMA to unmapped memory %08X (len %u)", mem, bytes);
-    if (load) memcpy(lcp, mp, bytes);
-    else memcpy(mp, lcp, bytes);
+    if (bytes) {  // (a store the ring clamp drops whole has none left)
+        u8* mp = physPtr(mem, bytes);
+        if (!mp) fatal("locked cache DMA to unmapped memory %08X (len %u)", mem, bytes);
+        if (load) memcpy(lcp, mp, bytes);
+        else memcpy(mp, lcp, bytes);
+        if (!load) watchHost(mem, bytes, "locked cache DMA store");
+    }
     s_spr[923] &= ~3u;  // T and F clear: done
 }
 }  // namespace
@@ -375,6 +444,7 @@ void dcbz(Ctx&, u32 a) {
     a &= ~31u;
     if (isIo(a)) return;
     memset(hpw(a), 0, 32);
+    if (g_heapCheck && isMem1(a)) [[unlikely]] heapNoteWrite(a, 32, "dcbz");
 }
 void dcbzl(Ctx&, u32 a) {
     a &= ~31u;

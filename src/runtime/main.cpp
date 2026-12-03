@@ -82,6 +82,10 @@ void logf(const char* tag, const char* fmt, ...) {
 #endif
 }
 
+#if R2_GAME_GLRE64
+void heapCheckOnFatal();  // hle_game_glre64.cpp (R2_HEAP_CHECK)
+#endif
+
 void fatal(const char* fmt, ...) {
     char buf[2048];
     va_list ap;
@@ -97,6 +101,13 @@ void fatal(const char* fmt, ...) {
         fprintf(stderr, "recent guest functions (oldest first):\n");
         printTraceRing(stderr, 40);
     }
+#if R2_GAME_GLRE64
+    // (R2_HEAP_CHECK: the game's heap and who wrote over it, if the retraces had not said yet)
+    if (static bool once = false; g_heapCheck && !once) {
+        once = true;
+        heapCheckOnFatal();
+    }
+#endif
     fflush(stderr);
     quit(1);
 }

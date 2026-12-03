@@ -16,6 +16,12 @@ void logf(const char* tag, const char* fmt, ...);
 const char* symName(u32 addr);  // nearest known name or nullptr
 std::string describeAddr(u32 addr);
 bool envFlag(const char* name);
+// (diagnostic, R2_HEAP_CHECK: cpu.cpp) writes into guest RAM that are not guest stores (DMA, dcbz)
+// are recorded (watchHost records them too); the game's heap check names the ones that touched a
+// broken chunk
+extern bool g_heapCheck;
+void heapNoteWrite(u32 phys, u32 len, const char* who);
+std::vector<std::string> heapWritesTouching(u32 lo, u32 hi, u64 sinceTb, size_t max);
 std::string traceRing(int n);  // recent guest function entries (R2_TRACE)
 void printTraceRing(FILE* f, int n);
 void debugInit();  // R2_LOGFN, R2_WATCH
