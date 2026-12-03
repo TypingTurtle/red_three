@@ -2861,12 +2861,12 @@ void onCommand(const u8* p, u32 len) {
             // game's camera widened or not): the screen jumped three times in a second. Held, the
             // 6-frame blip never shows and the cut back is one switch. Into a letterboxed picture
             // nothing is held (a cut into a cinematic shows at once, as before), nor without
-            // widescreen. R2_MODE_HOLD=<pictures> (0: off, as before; default 15, 0.25 s).
+            // widescreen. R2_MODE_HOLD=<pictures> (0: off, the default, as before; 15 = 0.25 s, Sam to try it).
             // (Rebel Strike only: Rogue Leader's cuts were not seen to do this)
             static const int kHoldFrames = [] {
 #if defined(R2_GAME_GLRE64)
                 const char* e = getenv("R2_MODE_HOLD");
-                return e && *e ? std::max(atoi(e), 0) : 15;
+                return e && *e ? std::max(atoi(e), 0) : 0;
 #else
                 return 0;
 #endif
