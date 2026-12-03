@@ -72,6 +72,7 @@ void set(const std::string& key, const std::string& value) {
     else if (key == "full_cpu_speed") s.fullCpuSpeed = parseBool(value);  // * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited)
     else if (key == "hud_edges") s.hudEdges = parseBool(value);
     else if (key == "glow_occlusion") s.glowOcclusion = parseBool(value);
+    else if (key == "deck_defaults") s.deckDefaults = atoi(value.c_str());
     else if (key == "wide_culling") s.wideCulling = parseBool(value);
     else if (key == "tile_menus") s.tileMenus = parseBool(value);
     else if (key == "game_dither") s.gameDither = parseBool(value);
@@ -180,6 +181,8 @@ void load() {
             s_settings.aspect = Aspect::Window;
             s_settings.prefetchTextures = false;
             s_settings.ubershaders = false;  // (a faster start: they take long to compile there)
+            s_settings.glowOcclusion = false;  // (the depth readback is slow there: issue #7)
+            s_settings.deckDefaults = 1;
             logf("config", "first start on a Steam Deck: fullscreen, aspect of the screen, no texture prefetch, no ubershaders");
         } else {
 #ifdef __ANDROID__
@@ -192,6 +195,16 @@ void load() {
             logf("config", "first start on Android: aspect of the screen, 960p");
 #endif
         }
+    }
+    // a Steam Deck with settings from before Dec 3: glows not hidden behind objects, once (issue #7:
+    // ~23 fps with the depth readback, ~35 without). Turned back on by the player, it stays on.
+    if (steamDeck() && s_settings.deckDefaults < 1 && !s_path.empty()) {
+        s_settings.deckDefaults = 1;
+        if (s_settings.glowOcclusion) {
+            s_settings.glowOcclusion = false;
+            logf("config", "Steam Deck: \"Hide glows behind objects\" turned off once (faster on the Deck; the Display page turns it back on)");
+        }
+        save();
     }
     // R2_SET="fps=120;aspect=1": overrides, e.g. for test runs
     if (const char* o = getenv("R2_SET")) {
@@ -260,6 +273,8 @@ void save() {
     fprintf(f, "wide_culling=%d\n", s.wideCulling);
     fprintf(f, "# engine glows hide behind ships and walls (reads the screen's depth back: slow on the Steam Deck and some AMD cards)\n");
     fprintf(f, "glow_occlusion=%d\n", s.glowOcclusion);
+    fprintf(f, "# Steam Deck defaults applied (1: glow_occlusion turned off once; turning it on again stays on)\n");
+    fprintf(f, "deck_defaults=%d\n", s.deckDefaults);
     fprintf(f, "tile_menus=%d\n", s.tileMenus);
     fprintf(f, "# the game's own dither pattern (made for 640x480: a grid at higher resolutions)\n");
     fprintf(f, "game_dither=%d\n", s.gameDither);

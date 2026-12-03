@@ -63,6 +63,9 @@ struct Settings {
     // and some AMD cards, where the readback costs a lot (issue #7). Off, those glows show through what
     // is in front of them.
     bool glowOcclusion = true;
+    // The Steam Deck defaults applied once (settings.cpp load): 1 = glow_occlusion off there (Sam, Dec 3:
+    // the depth readback held a Deck at ~23 fps in issue #7, 35 without). The player can turn it back on.
+    int deckDefaults = 0;
     // The game's own dither: a screen-space texture blended over every frame, sized for 640x480;
     // above that it shows as a coarse grid (the Hoth sky). Off like Dolphin's "Disable Dithering" code.
     bool gameDither = false;
