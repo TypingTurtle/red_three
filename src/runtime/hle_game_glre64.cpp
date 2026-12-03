@@ -1059,7 +1059,8 @@ void hle_GfxFifoSetup(Ctx& c) {
     c.lr = lr;
 }
 
-// R2_PERF_HLE=1 (perf trial, off by default): the SDK's PSMTXConcat and PSMTXMultVec and the
+// R2_PERF_HLE=0 turns it off (on by default since Dec 2: A/B -0.6 to -2.8% game thread, pictures as
+// same-build runs; Sam wants all the speed): the SDK's PSMTXConcat and PSMTXMultVec and the
 // game's Mtx43ToMtxScaled, three of the hottest translated functions, as native SSE code with
 // the same bits out (hle_perf.h; proof: tools/hle_test). They are leaves called directly from
 // the translated code, hence the hooks.
@@ -1084,7 +1085,7 @@ void hle_Mtx43ToMtxScaled(Ctx& c) {
 }
 
 void hleInit() {
-    s_perfHle = envFlag("R2_PERF_HLE");
+    { const char* e = getenv("R2_PERF_HLE"); s_perfHle = !(e && *e == '0'); }  // (on unless R2_PERF_HLE=0)
 #ifdef R2_PERF_HLE_NATIVE
     if (s_perfHle) logf("perf", "R2_PERF_HLE: native PSMTXConcat, PSMTXMultVec, Mtx43ToMtxScaled");
 #else
