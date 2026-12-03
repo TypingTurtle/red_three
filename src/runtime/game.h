@@ -44,7 +44,11 @@ inline constexpr Profile kGame = {
     "GLRE64", "GLR", "Rebel Strike", "Star Wars: Rogue Squadron III - Rebel Strike", "Red Three", "red_three",
     "TypingTurtle/red_three", 0,
     0x800A1C28,
-    0, 0, 0, 0,
+    // The pager is Rogue Leader's (0x800069E0 pages in; r13 = 0x800A88A0): slot array r13-0x6CA4,
+    // page map r13-0x6C90 (u16 per page from 0x7E000000: 32 MiB). Its boot report names them
+    // ("ARAM management at 0x800b3a80, effective address ARAM mapping at 0x800bbe80"): 0x8400
+    // bytes of 12-byte records apart, 2816 slots (11 MiB of ARAM; Rogue Leader has 1536).
+    0x800A1BFC, 0x800A1C10, 2816, 0x7E000000,
     // MusyX (in the VM text): salCallback 0x7F65A6E0, r13 = 0x800A88A0. The flags come before
     // the buffer pointer here: active r13-24776, waiting r13-24772, buffer r13-24764
     0x800A27E4, 0x800A27DC, 0x800A27D8,

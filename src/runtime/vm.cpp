@@ -163,26 +163,28 @@ void pageFault(Ctx& c) {
 }  // namespace
 
 // R2_VM_SLOTS: the pager's slots by state and, for slots holding a page, by 1 MiB of the VM
-// (0x7F0..0x7FF), with the 64 KiB regions that changed since the last report.
+// (Rogue Leader 0x7F0..0x7FF, Rebel Strike 0x7E0..0x7FF), with the 64 KiB regions that changed
+// since the last report.
 void vmAramReport() {
     if (s_aramLog <= 0) return;
     const u32 arr = rd32(kSlotArrayPtr);
     if (!arr) return;
-    u32 byState[16] = {}, byMiB[16] = {};
-    static u32 last64[256], cur64[256];
+    u32 byState[16] = {}, byMiB[32] = {};
+    static u32 last64[512], cur64[512];
     memset(cur64, 0, sizeof cur64);
     for (u32 i = 0; i < kSlots; i++) {
         const u32 st = rd16(arr + i * 12 + 4) >> 12, va = rd32(arr + i * 12 + 8);
         byState[st]++;
-        if (st && va >= kGsysVmBase) byMiB[(va - kGsysVmBase) >> 20]++, cur64[(va - kGsysVmBase) >> 16]++;
+        if (st && va >= kGsysVmBase && va - kGsysVmBase < (32u << 20))
+            byMiB[(va - kGsysVmBase) >> 20]++, cur64[(va - kGsysVmBase) >> 16]++;
     }
     std::string mib, diff;
     char b[48];
-    for (u32 i = 0; i < 16; i++)
-        if (byMiB[i]) snprintf(b, sizeof b, " %X:%u", 0x7F0 + i, byMiB[i]), mib += b;
-    for (u32 i = 0; i < 256; i++)
+    for (u32 i = 0; i < 32; i++)
+        if (byMiB[i]) snprintf(b, sizeof b, " %X:%u", (kGsysVmBase >> 20) + i, byMiB[i]), mib += b;
+    for (u32 i = 0; i < 512; i++)
         if (cur64[i] != last64[i])
-            snprintf(b, sizeof b, " %04X:%+d", 0x7F00 + i, int(cur64[i]) - int(last64[i])), diff += b;
+            snprintf(b, sizeof b, " %04X:%+d", (kGsysVmBase >> 16) + i, int(cur64[i]) - int(last64[i])), diff += b;
     memcpy(last64, cur64, sizeof last64);
     logf("vmslot", "slots: free %u, reclaimable %u/%u, held %u, written %u | by MiB:%s | changed:%s", byState[0],
          byState[0xC], byState[0x8], byState[0xF], byState[0x4], mib.c_str(), diff.empty() ? " none" : diff.c_str());
