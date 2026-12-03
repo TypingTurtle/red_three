@@ -52,7 +52,7 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
 ## What you need
 
-- Your own copy of Rebel Strike, USA version (`GLRE64`), as `.iso`, `.gcm`, `.rvz` or `.wia`.
+- Your own copy of Rebel Strike, USA version (`GLRE64`), as `.iso`, `.gcm`, `.ciso`, `.rvz` or `.wia`.
   This repository contains no game code or data.
 - Python 3.
 - **Windows:** Visual Studio 2022 Build Tools with the C++ workload and its Clang tools, CMake
