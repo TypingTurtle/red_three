@@ -4,26 +4,17 @@ Problems that are understood but not properly fixed yet. Once Issues are enabled
 
 ## Yavin base: Luke sometimes drawn black in a doorway
 
-On foot in the Yavin base, at screen shapes wider than 4:3, Luke can turn solid black (the back half
-of his body) in a doorway. This release fixes one cause (Aurora patch 0095; `R2_NO_RTT_STRIPS=1`
-turns it off), but he can still go black in the same doorway a moment later. Being looked at; may be
-fixed in a later release.
-
-## Death Star explosion cinematic: short of the right and bottom edges
-
-The cinematic of the Death Star exploding doesn't reach the right and bottom edges of the screen.
-Being looked at; may be fixed in a later release.
+On foot in the Yavin base, Luke can turn solid black when he stands right at the edge of a room, in a
+doorway. His light comes only from the room's lightmap, and at the door edge he reads its very last
+row, which is dark. This release fixes two causes that left wider dark bands in the lightmaps (Aurora
+patches 0095 and 0104; `R2_NO_RTT_STRIPS=1` and `R2_RTT_STRIPS_AS_2D=1` turn them off). Whether the
+last row is dark on a GameCube too is being checked; a step further into the room he's lit.
 
 ## The picture jumps when a cinematic switches letterbox
 
 When a cinematic switches between the letterboxed and the full-height picture, the picture jumps
-(rescales) for a moment. Being looked at; may be fixed in a later release.
-
-## Engine glows through ships in the Yavin intro cinematic
-
-In the Yavin intro cinematic, engine glows can show through the TIEs and transports in front of
-them, also with "Hide glows behind objects" on (GitHub issue #16, item 1). Being looked at; may be
-fixed in a later release.
+(rescales) for a moment. A hold that hides the short full-height blip is in this release but off by
+default (`R2_MODE_HOLD=15` turns it on); it needs more testing.
 
 ## Versus at 21:9: the targeting computer's corners are chipped
 
@@ -34,8 +25,10 @@ are cut off. Being looked at; may be fixed in a later release.
 
 With the whole wide view on, the bomb sight's picture fills its frame, also when banked hard (fixed in
 this release; `R2_NO_WIDE_PICTURE_SS=1` brings back the old layout). The bomb picture still stutters
-(only the picture, not the game). The game redraws the bomb camera every frame; the cause is not
-known. To capture it: fly level with the stutter visible, start with `R2_F10_FRAMES=8`, press F10
+(only the picture, not the game). Cause found (December 2026, 8-frame captures): the game's own bomb
+camera sits about 325 units ahead of the ship and that lead jumps by up to 1 unit a frame (once 11),
+while the ship moves evenly; Red Three shows the camera exactly. Whether a GameCube does the same is
+being checked in Dolphin. To capture it: fly level with the stutter visible, start with `R2_F10_FRAMES=8`, press F10
 once, and send the log and the `gx_frame_*` files.
 
 ## Hangar shadows flicker with the exact box offset / viewport placement
