@@ -2851,6 +2851,58 @@ void onCommand(const u8* p, u32 len) {
             // wrong shape for a frame. That frame is not presented: the next one, drawn for the new
             // height, completes the picture (the previous stays on screen 16 ms longer).
             static u32 s_shownLines = 0;
+            // Leaving a letterboxed picture for a full one is held until the full height has lasted
+            // kHoldFrames pictures; until then the letterboxed picture stays on screen (the held
+            // frames still end, so their draws don't pile up, and their copies become texture
+            // copies as off-screen ones do). Rebel Strike's cuts out of a cinematic often go
+            // 304 lines -> 450 for about 6 frames -> 304 for about 35 -> 450 (the end of the
+            // Death Star explosion at 1173 s of Sam's 12-40-46 log, also at 52 s, 89 s, 277 s,
+            // 440 s, 1047 s), and each switch reframed the whole picture (letterbox fill, the
+            // game's camera widened or not): the screen jumped three times in a second. Held, the
+            // 6-frame blip never shows and the cut back is one switch. Into a letterboxed picture
+            // nothing is held (a cut into a cinematic shows at once, as before), nor without
+            // widescreen. R2_MODE_HOLD=<pictures> (0: off, as before; default 15, 0.25 s).
+            // (Rebel Strike only: Rogue Leader's cuts were not seen to do this)
+            static const int kHoldFrames = [] {
+#if defined(R2_GAME_GLRE64)
+                const char* e = getenv("R2_MODE_HOLD");
+                return e && *e ? std::max(atoi(e), 0) : 15;
+#else
+                return 0;
+#endif
+            }();
+            static u32 s_holdLines = 0;
+            static int s_holdRun = 0;
+            bool held = false;
+            if (shown && s_xfb && kHoldFrames > 0 && settings::get().aspect != settings::Aspect::R4_3) {
+                if (s_shownLines && s_shownLines < 400 && lines >= 400) {
+                    if (lines != s_holdLines) {
+                        s_holdLines = lines;
+                        s_holdRun = 0;
+                        logf("gfx", "VI picture %u -> %u lines: held until it lasts %d pictures", s_shownLines, lines, kHoldFrames);
+                    }
+                    if (completes) s_holdRun++;
+                    held = s_holdRun < kHoldFrames;
+                } else if (s_holdLines) {
+                    logf("gfx", "VI picture back to %u lines after %d pictures at %u: not shown", lines, s_holdRun, s_holdLines);
+                    s_holdLines = 0;
+                    s_holdRun = 0;
+                }
+            }
+            if (held) {
+                if (line == 0) s_topCopied = true;
+                const u32 tex = v & ~(1u << 14);
+                prepareCopy(tex);
+                fifo::write_u8(0x61);
+                fifo::write_u32(0x52000000u | tex);
+                fifo::publish();
+                if (completes) endFrame();  // (the XFB as it was: the held picture is presented again)
+                return;
+            }
+            if (shown && s_holdLines) {
+                s_holdLines = 0;  // (held long enough: the new height is shown from here)
+                s_holdRun = 0;
+            }
             if (shown) {
                 const bool changed = s_shownLines && lines != s_shownLines;
                 s_shownLines = lines;
