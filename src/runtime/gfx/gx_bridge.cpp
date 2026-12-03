@@ -1722,10 +1722,41 @@ bool widePictureDraw() {
 bool widePassCopied(u32, u32, u32, u32, bool) { return false; }
 #endif
 
+// Rebel Strike's HUD halos (the soft glow over the radar, the weapon box, the shield ring and the
+// wingman D-pad, brightest while they flash). Each panel builds its halo once, the first time it
+// is drawn in a mission (0x7F59F34C: no texture yet; 0x7F59F2D4 ... 0x7F59ED78): its pieces are
+// drawn at their 4:3 place with colour writes off and alpha on, the rectangle around them is
+// copied as A8 (radar: 160x108 at (346, 18); D-pad: 72x80 at (32, 26)) and blurred in two passes.
+// From then on the copy is drawn over the panel as an additive quad at that rectangle's place.
+// The build's pieces went to Aurora as HUD 2D like the panel's every-frame ones: 1 / k narrower
+// and moved to the screen's edge, while the copy reads the rectangle where the game laid it out.
+// At 1.9:1 the D-pad's halo held the cross squeezed to 70% with its left tip cut off, and showed
+// as an orange tint with a hard left edge beside the D-pad (Sam's gx_frame_9904: the quad's edge
+// at x 180 of 4096, the halo's middle at 261 instead of the cross's 371); the radar's sat in the
+// right part of its ring. Those draws now go as screen space: where the copy is read. Colour
+// writes are off, so nothing of them shows. Only the build draws have that state inside the
+// HUD's brackets (seven F10 captures of the HUD, 300+ draws: none).
+// R2_HUD_GLOW_BUILD_AS_HUD=1: the old placement (A/B).
+#if defined(R2_GAME_GLRE64)
+bool hudGlowBuildDraw() {
+    static const bool off = envFlag("R2_HUD_GLOW_BUILD_AS_HUD");
+    if (off || (!s_hudPanelsWindow && !s_hudPieceWindow)) return false;
+    const u32 cmode = s_bp[0x41];
+    if (((cmode >> 3) & 1) || !((cmode >> 4) & 1)) return false;  // colour off, alpha on
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        logf("wide", "HUD halo build: pieces drawn where their alpha copy is read (not moved with the HUD)");
+    }
+    return true;
+}
+#endif
+
 void screenSpace2D() {
     const bool ortho = s_projKnown && s_xfProj[6] != 0;
     bool want = ortho && ((s_screenSpaceWindow && asFloat(s_xfProj[0]) != 1.f) || s_screenSpaceAllWindow);
 #if defined(R2_GAME_GLRE64)
+    if (!want && ortho) want = hudGlowBuildDraw();
     static const bool noOverlayFix = envFlag("R2_NO_PALETTE_OVERLAY_SS");  // A/B: the old 4:3 layout
     const bool tint = ortho && paletteFrameCopyDraw();
     if (tint) {  // (tcTagsBegin)
