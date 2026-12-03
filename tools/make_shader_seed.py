@@ -11,7 +11,7 @@ ubershaders are on), and so is anything not of the newest config version (Aurora
     python tools/make_shader_seed.py [<pipeline_cache.db>] [-o build/initial_pipeline_cache.db]
 
 Default input: the portable user folder's cache (build/windows/user, a release folder's user) if
-given, else %APPDATA%/Red Two/pipeline_cache.db. Read through SQLite (its write-ahead log too),
+given, else %APPDATA%/Red Three/pipeline_cache.db. Read through SQLite (its write-ahead log too),
 never modified."""
 import argparse
 import os
@@ -23,7 +23,7 @@ UBER_MARKER = 0x52424555  # "UBER" in PipelineConfig::msaaSamples (Aurora lib/gx
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cache', nargs='?', default=os.path.join(os.environ.get('APPDATA', ''), 'Red Two', 'pipeline_cache.db'))
+    ap.add_argument('cache', nargs='?', default=os.path.join(os.environ.get('APPDATA', ''), 'Red Three', 'pipeline_cache.db'))
     ap.add_argument('-o', '--out', default=os.path.join(os.path.dirname(__file__), '..', 'build', 'initial_pipeline_cache.db'))
     args = ap.parse_args()
     out = os.path.abspath(args.out)
