@@ -2956,7 +2956,7 @@ void onCommand(const u8* p, u32 len) {
     case 0x10: {  // XF register load: shadow the viewport and projection (scissor box offset)
         const u32 hdr = be32(p + 1);
         const u32 addr = hdr & 0xFFFF, cnt = (len - 5) / 4;
-        bool touched = false, vpTouched = false;
+        bool touched = false, vpTouched = false, projTouched = false;
         if (addr < kXfShadow) s_xfBlock[addr] = std::max(s_xfBlock[addr], u16(cnt));  // (the longest: it covers most)
         for (u32 i = 0; i < cnt; i++) {
             const u32 a = addr + i, w = be32(p + 5 + 4 * i);
@@ -2971,12 +2971,21 @@ void onCommand(const u8* p, u32 len) {
             } else if (a >= 0x1020 && a <= 0x1026) {
                 s_xfProj[a - 0x1020] = w;
                 s_projKnown = true;
+                projTouched = true;
                 touched = true;
             }
         }
         fifo::write_data(p, len);
         if (vpTouched) sendViewport();  // (always: Aurora's origin bias differs from the game's)
         if (touched && (s_boxOffX || s_boxOffY)) sendProjection();
+#if defined(R2_GAME_GLRE64)
+        // The bomb sight's pass loads its widened camera even when that camera sees nothing to
+        // draw (banked hard, it looks off to the side): noted at the load, not only at a draw, or
+        // its copy was not marked and the picture went back to its 4:3 width (gx_frame_7717, 8987).
+        // Only at a projection load: a viewport set under a scene camera left loaded is not a pass.
+        static const bool noWidePicture = envFlag("R2_NO_WIDE_PICTURE_SS");
+        if (projTouched && !noWidePicture) noteWidePass();
+#endif
         return;
     }
     case 0x40:  // CALL_DL: inlined by the CP model
