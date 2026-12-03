@@ -1736,7 +1736,9 @@ bool s_widePictureDepthProbe = false;  // log where the next 3D draw's model is 
 
 bool widePictureDepthBegin() {
     static const bool off = envFlag("R2_NO_WIDE_PICTURE_DEPTH");
-    if (off || !s_widePictureNow || !s_perspKnown || !s_projKnown || s_xfProj[6] == 0) return false;
+    // (a BP mask the game set for its next write would be used up by ours: left alone then)
+    if (off || !s_widePictureNow || !s_perspKnown || !s_projKnown || s_xfProj[6] == 0 || s_bpMask != 0xFFFFFF)
+        return false;
     static const float dist = [] {
         const char* e = getenv("R2_WIDE_PICTURE_DEPTH");
         const float d = e ? float(atof(e)) : 0.f;
@@ -2675,6 +2677,7 @@ void onCommand(const u8* p, u32 len) {
         const bool water = waterExperimentBegin();
 #if defined(R2_GAME_GLRE64)
         const bool tcOutline = targetingOutlineBegin();
+        const bool wideDepth = widePictureDepthBegin();  // (after screenSpace2D, which marks the draw)
 #endif
         const bool tcTags = tcTagsBegin();
         fifo::write_data(p, len);
@@ -2682,6 +2685,7 @@ void onCommand(const u8* p, u32 len) {
         if (tcTags) tcTagsEnd();
         if (water) waterExperimentEnd();
 #if defined(R2_GAME_GLRE64)
+        if (wideDepth) widePictureDepthEnd();
         if (tcOutline) targetingOutlineEnd();
 #endif
         tileDraw(p, len);
