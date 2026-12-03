@@ -2450,7 +2450,29 @@ void setMenuTiling(bool on) {
 // command between them: the EFB is the same) go in one capture, sent before the next command.
 // The setting glow_occlusion (on by default; off is the speed suggestion for the Deck, issue #7) turns the reads on;
 // R2_NO_EFB_PEEKS=1 / =0 forces them off / on whatever the setting says (A/B).
+//
+// In the 16-bit depth format (PE control's pixel format 2, RGB565_Z16: the anti-aliased format
+// the letterboxed in-engine cinematics render in) the console's EFB holds each depth compressed
+// to 16 bits, and that is what a peek returns: the game passes it through GXDecompressZ16 with
+// the frame's Z format (0x8000AF14) before it compares. Given the 24-bit depth there, the
+// decompression took four of its middle bits for the exponent and came out at about 0xFFF800
+// whatever was in front, further away than any glow: every glow of a cinematic passed its test
+// (Sam's Yavin intro, frame 24893: an engine's star over the TIE fighter in front of it; issue
+// #16). Such a peek is now compressed as GXCompressZ16 does. R2_PEEK_Z16=0: 24 bits as before.
 namespace {
+// GXCompressZ16: linear (0), or 14 / 13 / 12 bits after a count of the leading ones (near, mid,
+// far), which keeps the precision toward the far plane where a perspective depth crowds.
+u32 compressZ16(u32 z24, u32 zfmt) {
+    z24 &= 0xFFFFFF;
+    u32 ones = 0;
+    while (ones < 24 && (z24 & (0x800000u >> ones))) ones++;
+    switch (zfmt & 7) {
+    case 1: { const u32 e = std::min(ones, 3u); return ((z24 >> (e == 3 ? 7 : 9 - e)) & 0x3FFF) | (e << 14); }
+    case 2: { const u32 e = std::min(ones, 7u); return ((z24 >> (e == 7 ? 4 : 10 - e)) & 0x1FFF) | (e << 13); }
+    case 3: { const u32 e = std::min(ones, 12u); return ((z24 >> (e == 12 ? 0 : 11 - e)) & 0xFFF) | (e << 12); }
+    default: return (z24 >> 8) & 0xFFFF;
+    }
+}
 constexpr u32 kPeekBursts = 8;
 std::vector<AuroraReadbackPeekRequest> s_peekPending;
 AuroraReadbackStream s_peekStreams[kPeekBursts] = {};
@@ -2525,6 +2547,20 @@ u32 efbPeekZ(u32 x, u32 y) {
     if (logged < 4 && z) {
         logged++;
         logf("gfx", "EFB peek Z at (%u, %u): %06X (read back)", x, y, z);
+    }
+    // (an unanswered peek stays 0: nearest in either form)
+    static const bool z16 = [] {
+        const char* e = getenv("R2_PEEK_Z16");
+        return !(e && *e == '0');
+    }();
+    if (z16 && z && (s_bp[0x43] & 7) == 2) {
+        const u32 c = compressZ16(z, (s_bp[0x43] >> 3) & 7);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            logf("gfx", "EFB peek Z in the 16-bit depth format (Z format %u): %06X returned as %04X", (s_bp[0x43] >> 3) & 7, z, c);
+        }
+        return c;
     }
     return z;
 }
