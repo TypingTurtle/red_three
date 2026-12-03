@@ -1,0 +1,113 @@
+A copy of a scratch area is read at the area's one scale only if something was drawn at
+that scale (through the area's own viewport or a strip of it) since its last clearing copy.
+Rebel Strike's HUD halos: the panel's pieces are drawn with the frame's viewport and then
+copied from a rectangle that is a scratch area from the second mission of a session on.
+R2_COPY_UNIFORM_ALWAYS=1: as before.
+
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -130,12 +130,26 @@
+     }
+     auto& scratch = g_gxState.scratchRects;
+     if (clear && std::find(scratch.begin(), scratch.end(), src) == scratch.end()) {
+-      scratch[g_gxState.scratchRectNext++ % scratch.size()] = src;
++      const u32 slot = g_gxState.scratchRectNext++ % scratch.size();
++      scratch[slot] = src;
++      g_gxState.scratchDrawn[slot] = false;
++      if (g_gxState.scratchCurrent == static_cast<s32>(slot)) {
++        g_gxState.scratchCurrent = -1; // (the slot's old area is gone)
++      }
+     }
+     }
+   }
+   // a render-to-texture pass drawn at one scale on both axes is read back at that scale
+   const bool uniform = uniform_copy_rect(g_gxState.texCopySrc);
++  if (clear) {
++    // the area is empty again: its next copy reads at one scale only if drawn at it (gx.cpp)
++    const auto& scratch = g_gxState.scratchRects;
++    for (size_t i = 0; i < scratch.size(); ++i) {
++      if (scratch[i] == g_gxState.texCopySrc) {
++        g_gxState.scratchDrawn[i] = false;
++      }
++    }
++  }
+   const auto rect = map_logical_scissor(g_gxState.texCopySrc, uniform ? 1 : 0);
+   u32 firstRow = 0;
+   auto* outer = enclosing_copy(dest, g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, g_gxState.texCopyFmt,
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1416,6 +1416,10 @@
+ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
+   const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
+   const auto prim = static_cast<GXPrimitive>(cmd & CP_OPCODE_MASK);
++  if (g_gxState.scratchCurrent >= 0) {
++    // drawn at a scratch area's one scale: its next copy reads at that scale (uniform_copy_rect)
++    g_gxState.scratchDrawn[static_cast<size_t>(g_gxState.scratchCurrent)] = true;
++  }
+   draw_prim(prim, fmt, reader.read<u16>(), reader);
+ }
+ 
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -368,10 +368,32 @@
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE || gfx::is_offscreen()) {
+     return false;
+   }
+-  return std::any_of(g_gxState.uniformRects.begin(), g_gxState.uniformRects.end(), [&](const gfx::ClipRect& r) {
++  const bool known = std::any_of(g_gxState.uniformRects.begin(), g_gxState.uniformRects.end(), [&](const gfx::ClipRect& r) {
+     return near_rect(static_cast<float>(rect.x), static_cast<float>(rect.y), static_cast<float>(rect.width),
+                      static_cast<float>(rect.height), r);
+   });
++  if (!known) {
++    return false;
++  }
++  // ...and only what was drawn at that scale: through the area's own viewport (or a strip of it)
++  // since its last clearing copy. Rebel Strike builds each HUD panel's halo (radar, weapon box,
++  // shield ring, wingman D-pad) by drawing the panel's pieces with the frame's own viewport,
++  // copying the rectangle around them (160x108 at (346, 18) for the radar), then blurring that
++  // copy through a viewport on the same rectangle, whose last copy clears. The game sets that
++  // viewport before the first copy, so from the second build in a session (the next mission: the
++  // rectangle is a scratch area by then) the first copy read the pieces at the area's one scale
++  // although the frame drew them at each axis's own: on a widened target the left
++  // 1 / (scaleX / scaleY) of the panel, stretched over the halo. R2_COPY_UNIFORM_ALWAYS=1: as before.
++  static const bool always = std::getenv("R2_COPY_UNIFORM_ALWAYS") != nullptr;
++  if (always) {
++    return true;
++  }
++  for (size_t i = 0; i < g_gxState.scratchRects.size(); ++i) {
++    if (g_gxState.scratchRects[i] == rect) {
++      return g_gxState.scratchDrawn[i];
++    }
++  }
++  return true; // (no longer among the scratch areas: as before)
+ }
+ 
+ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
+@@ -466,6 +488,9 @@
+   }
+   g_gxState.logicalViewport = viewport;
+   set_render_viewport(map_logical_viewport(viewport));
++  // the scratch area this viewport draws at the area's one scale (as map_logical_viewport took it)
++  const auto* area = rtt_rect(viewport);
++  g_gxState.scratchCurrent = area != nullptr ? static_cast<s32>(area - g_gxState.scratchRects.data()) : -1;
+   // the scissor follows the viewport's scale (one scale on both axes for render-to-texture)
+   set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
+   if (uniform_rtt_viewport(viewport)) {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -467,6 +467,11 @@
+   // these are drawn at one scale - a copied rectangle that stays in the picture keeps its place)
+   std::array<gfx::ClipRect, 32> scratchRects{};
+   u32 scratchRectNext = 0;
++  // Per scratch area: something was drawn through its own viewport (or a strip of it), i.e. at
++  // the area's one scale, since its last clearing copy. Only then is a copy of it read at that
++  // scale (uniform_copy_rect, gx.cpp). scratchCurrent: the area the current viewport draws, or -1
++  std::array<bool, 32> scratchDrawn{};
++  s32 scratchCurrent = -1;
+   GXTexFmt texCopyFmt;
+   u32 texCopyDstWidth = 0;
+   u32 texCopyDstHeight = 0;
