@@ -1889,21 +1889,59 @@ constexpr u32 kFillMagic = 0x5C5210;
 bool s_fillWindow = false, s_fillSent = false;
 float s_fillShiftX = 0.f, s_fillShiftY = 0.f;
 
+// Rebel Strike has no such bracket yet: its Death Star explosion at the end of the Yavin mission is
+// the same kind of quad (512x336 in the scene, 452 units in front of the camera, textured with a
+// 576x400 I8 Y plane and two 288x200 I8 planes), drawn into the cinematic's 512x264 picture. With
+// the game's own 2.105:1 camera it covers x -0.99..0.98 and y -1.00..1.72 (the margins hidden by
+// a TV's overscan); letterbox fill opens that camera up and down by k / v (0.90 at 4096x2160), so
+// its bottom edge came up to -0.90 and the scene's star field showed past it: a strip at the
+// bottom (about 100 pixels at 4K) and thinner ones at the sides (Sam's F10, frame 23550). Draws
+// of that shape - a quad whose three maps are an I8 picture and two I8 planes of half its size,
+// which nothing else in the game draws (none of 175 frame dumps) - fill the screen as
+// hle_CutsceneVideoDraw's do. R2_MOVIE_FILL=0: off (as before).
+bool moviePlanesDraw(u8 op, u16 count) {
+#if defined(R2_GAME_GLRE64)
+    static const bool off = [] {
+        const char* e = getenv("R2_MOVIE_FILL");
+        return e && *e == '0';
+    }();
+    if (off || (op & 0xF8) != 0x80 || count != 4 || (s_bp[0x00] & 0xF) < 3) return false;
+    struct Img { u32 w, h, fmt; };
+    const auto img = [](u32 r) { return Img{(r & 0x3FF) + 1, ((r >> 10) & 0x3FF) + 1, (r >> 20) & 0xF}; };
+    const Img y = img(s_bp[0x88]), u = img(s_bp[0x89]), v = img(s_bp[0x8A]);
+    const bool planes = y.fmt == 1 && u.fmt == 1 && v.fmt == 1 && u.w == v.w && u.h == v.h && y.w >= 64 && y.h >= 64 &&
+                        (u.w * 2 == y.w || u.w * 2 == y.w + 1) && (u.h * 2 == y.h || u.h * 2 == y.h + 1);
+    if (planes) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            logf("wide", "movie quad (%ux%u I8 planes): filling the screen", y.w, y.h);
+        }
+    }
+    return planes;
+#else
+    (void)op, (void)count;
+    return false;
+#endif
+}
+bool s_fillMovie = false;  // this draw is moviePlanesDraw's
+
 void fillScreen() {
+    const bool fill = s_fillWindow || s_fillMovie;
     float dx = 0.f, dy = 0.f;
-    if (s_fillWindow && (s_boxOffX || s_boxOffY)) {
+    if (fill && (s_boxOffX || s_boxOffY)) {
         // (none where the offset went into the viewport instead: axisMap)
         const float sx = asFloat(s_xfVp[0]), sy = asFloat(s_xfVp[1]);
         const AxisMap mx = axisMap(0), my = axisMap(1);
         dx = mx.a == 1.f ? mx.b : sx != 0.f ? -float(s_boxOffX) / sx : 0.f;
         dy = my.a == 1.f ? my.b : sy != 0.f ? -float(s_boxOffY) / sy : 0.f;
     }
-    if (s_fillWindow == s_fillSent && dx == s_fillShiftX && dy == s_fillShiftY) return;
-    s_fillSent = s_fillWindow;
+    if (fill == s_fillSent && dx == s_fillShiftX && dy == s_fillShiftY) return;
+    s_fillSent = fill;
     s_fillShiftX = dx;
     s_fillShiftY = dy;
     aur(GX_AURORA_SET_FILL_SCREEN);
-    fifo::write_u8(s_fillWindow ? 1 : 0);
+    fifo::write_u8(fill ? 1 : 0);
     fifo::write_f32(dx);
     fifo::write_f32(dy);
 }
@@ -2674,6 +2712,7 @@ void onCommand(const u8* p, u32 len) {
         projected2D();
         hud2D(op, be16(p + 1));
         widenedAspectsInOrder();
+        s_fillMovie = moviePlanesDraw(op, be16(p + 1));
         fillScreen();
         prepareArrays(p);
         prepareTextures();
@@ -2879,6 +2918,58 @@ void onCommand(const u8* p, u32 len) {
             // wrong shape for a frame. That frame is not presented: the next one, drawn for the new
             // height, completes the picture (the previous stays on screen 16 ms longer).
             static u32 s_shownLines = 0;
+            // Leaving a letterboxed picture for a full one is held until the full height has lasted
+            // kHoldFrames pictures; until then the letterboxed picture stays on screen (the held
+            // frames still end, so their draws don't pile up, and their copies become texture
+            // copies as off-screen ones do). Rebel Strike's cuts out of a cinematic often go
+            // 304 lines -> 450 for about 6 frames -> 304 for about 35 -> 450 (the end of the
+            // Death Star explosion at 1173 s of Sam's 12-40-46 log, also at 52 s, 89 s, 277 s,
+            // 440 s, 1047 s), and each switch reframed the whole picture (letterbox fill, the
+            // game's camera widened or not): the screen jumped three times in a second. Held, the
+            // 6-frame blip never shows and the cut back is one switch. Into a letterboxed picture
+            // nothing is held (a cut into a cinematic shows at once, as before), nor without
+            // widescreen. R2_MODE_HOLD=<pictures> (0: off, the default, as before; 15 = 0.25 s, Sam to try it).
+            // (Rebel Strike only: Rogue Leader's cuts were not seen to do this)
+            static const int kHoldFrames = [] {
+#if defined(R2_GAME_GLRE64)
+                const char* e = getenv("R2_MODE_HOLD");
+                return e && *e ? std::max(atoi(e), 0) : 0;
+#else
+                return 0;
+#endif
+            }();
+            static u32 s_holdLines = 0;
+            static int s_holdRun = 0;
+            bool held = false;
+            if (shown && s_xfb && kHoldFrames > 0 && settings::get().aspect != settings::Aspect::R4_3) {
+                if (s_shownLines && s_shownLines < 400 && lines >= 400) {
+                    if (lines != s_holdLines) {
+                        s_holdLines = lines;
+                        s_holdRun = 0;
+                        logf("gfx", "VI picture %u -> %u lines: held until it lasts %d pictures", s_shownLines, lines, kHoldFrames);
+                    }
+                    if (completes) s_holdRun++;
+                    held = s_holdRun < kHoldFrames;
+                } else if (s_holdLines) {
+                    logf("gfx", "VI picture back to %u lines after %d pictures at %u: not shown", lines, s_holdRun, s_holdLines);
+                    s_holdLines = 0;
+                    s_holdRun = 0;
+                }
+            }
+            if (held) {
+                if (line == 0) s_topCopied = true;
+                const u32 tex = v & ~(1u << 14);
+                prepareCopy(tex);
+                fifo::write_u8(0x61);
+                fifo::write_u32(0x52000000u | tex);
+                fifo::publish();
+                if (completes) endFrame();  // (the XFB as it was: the held picture is presented again)
+                return;
+            }
+            if (shown && s_holdLines) {
+                s_holdLines = 0;  // (held long enough: the new height is shown from here)
+                s_holdRun = 0;
+            }
             if (shown) {
                 const bool changed = s_shownLines && lines != s_shownLines;
                 s_shownLines = lines;
