@@ -1,0 +1,69 @@
+Render-to-texture strips (rows or columns of an area, patch 0095) take no widescreen
+or letterbox 2D scaling, as the area's own draws take none (Rebel Strike's on-foot
+lightmaps: columns narrowed to 1 / k, small maps' rows too, and squashed to 1 / v in
+the first frame after a cutscene). R2_RTT_STRIPS_AS_2D=1: scaled as 2D, as before.
+
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -702,6 +702,16 @@ bool render_to_texture_viewport() noexcept {
+                vp.left, vp.top);
+     }
+   }
++  // A row or column strip of a render-to-texture area is part of its pass too (rtt_strip_viewport,
++  // gx.cpp: Rebel Strike's on-foot lightmaps). R2_RTT_STRIPS_AS_2D=1: scaled as 2D, as before.
++  if (!rtt && rtt_strip_viewport(vp)) {
++    static u32 logs = 0; // (the first few: a lightmap has 16 rows and 16 columns)
++    if (logs < 4 && ++logs) {
++      Log.info("render-to-texture strip {}x{} at ({}, {}): drawn without widescreen scaling", vp.width, vp.height,
++               vp.left, vp.top);
++    }
++    return true;
++  }
+   return rtt;
+ }
+ 
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -364,6 +364,28 @@ const gfx::ClipRect* rtt_rect(const gfx::Viewport& vp, bool strips = true) noexc
+ // (the area itself: strips are not remembered as areas whose copies read at one scale)
+ bool uniform_rtt_viewport(const gfx::Viewport& vp) noexcept { return rtt_rect(vp, false) != nullptr; }
+ 
++// A strip of a render-to-texture area (not the area itself): its draws are part of a
++// render-to-texture pass and take no widescreen or letterbox 2D scaling (widescreen_scale,
++// command_processor.cpp), as the area's own draws take none. The strips were placed at the area's
++// scale (above) but still drawn as 2D of the picture: a quad that does not span its viewport's
++// width was narrowed to 1 / k about the viewport's middle, and in a frame still taken for a
++// letterboxed one also squashed to 1 / v. Red Three sends each strip's viewport 2 pixels wider
++// and taller than its content, so an 8-pixel column reaches x 0.6 and the rows of a 32- or
++// 64-pixel lightmap 0.88 / 0.94, short of the 0.95 that "spans the width" asks for: at 1.9:1
++// every column of Rebel Strike's on-foot lightmaps covered 5.6 of its 8 texels (16 unlit gaps
++// across each room's map, one of them on the middle line where its doorways are), the small
++// maps' rows the middle 70% of their width, and the maps built in the first frame after a
++// cutscene (log: "letterboxed 2D draw (k 1.42 v 1.58): x -1.00..0.60 y -0.97..1.00 ... scaled as
++// 2D") 63% of their height as well. R2_RTT_STRIPS_AS_2D=1: strips scaled as 2D, as before.
++bool rtt_strip_viewport(const gfx::Viewport& vp) noexcept {
++  static const bool as2D = std::getenv("R2_RTT_STRIPS_AS_2D") != nullptr;
++  if (as2D) {
++    return false;
++  }
++  const auto* r = rtt_rect(vp);
++  return r != nullptr && !near_rect(vp.left, vp.top, vp.width, vp.height, *r);
++}
++
+ bool uniform_copy_rect(const gfx::ClipRect& rect) noexcept {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE || gfx::is_offscreen()) {
+     return false;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -599,6 +599,8 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept;
+ // uniform: -1 follows the current viewport, 0 the target's own scales, 1 one scale on both axes
+ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int uniform) noexcept;
+ bool uniform_rtt_viewport(const gfx::Viewport& logicalViewport) noexcept;
++// a row or column strip of a render-to-texture area, not the area itself (gx.cpp)
++bool rtt_strip_viewport(const gfx::Viewport& logicalViewport) noexcept;
+ bool uniform_copy_rect(const gfx::ClipRect& logicalRect) noexcept;
+ void set_logical_viewport(const gfx::Viewport& viewport) noexcept;
+ void set_render_viewport(const gfx::Viewport& viewport) noexcept;
