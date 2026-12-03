@@ -1,0 +1,71 @@
+Render-to-texture strips (rows or columns of an area, as wide or as tall as it) are
+drawn at the area's one scale, as its copies read them (Rebel Strike's on-foot
+lightmaps on a widened target). R2_NO_RTT_STRIPS=1: the old placement.
+
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -310,19 +310,59 @@
+ } // namespace
+ 
+ namespace {
+-// the render-to-texture area (a clearing copy's source) this viewport draws, or null
+-const gfx::ClipRect* rtt_rect(const gfx::Viewport& vp) noexcept {
++// A strip of a render-to-texture area: inside it (2 pixels either way) and as wide (or as tall)
++// as it. Rebel Strike builds each on-foot lightmap (128x128 at EFB 192,192, 32x16, 32x48) from 16
++// rows of 128x8, copies the area, then 16 columns of 8x128 from that copy, copies it again, then
++// blurs it, over two or three frames. The area's own viewport and its copies took the area's one
++// scale (the smaller axis's), the strips their axes' own: on a widened target (at 1.9:1, 1 / 1.42
++// across) each copy read only the left 70% of what the strips drew, stretched over the whole
++// texture, twice, so the lightmap was shifted toward the room's left wall: the player in a
++// doorway was lit by the wall's unlit texels, RGB 0 (Yavin base, gx_frame_7033 / 9437).
++// R2_NO_RTT_STRIPS=1: strips at their axes' own scales, as before.
++bool strip_of(const gfx::Viewport& vp, const gfx::ClipRect& r) noexcept {
++  if (r.width <= 0 || r.height <= 0) {
++    return false;
++  }
++  const float rx = static_cast<float>(r.x), ry = static_cast<float>(r.y);
++  const float rw = static_cast<float>(r.width), rh = static_cast<float>(r.height);
++  const bool inside = vp.left >= rx - 2.f && vp.top >= ry - 2.f && vp.left + vp.width <= rx + rw + 2.f &&
++                      vp.top + vp.height <= ry + rh + 2.f;
++  if (!inside) {
++    return false;
++  }
++  const bool row = std::abs(vp.left - rx) <= 2.f && std::abs(vp.width - rw) <= 2.f && vp.height < rh - 2.f;
++  const bool column = std::abs(vp.top - ry) <= 2.f && std::abs(vp.height - rh) <= 2.f && vp.width < rw - 2.f;
++  return row || column;
++}
++
++// the render-to-texture area (a clearing copy's source) this viewport draws, or null; with
++// strips, also the area a strip of it belongs to (the smallest, if several)
++const gfx::ClipRect* rtt_rect(const gfx::Viewport& vp, bool strips = true) noexcept {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE || gfx::is_offscreen() ||
+       vp.width >= static_cast<float>(logical_fb_size().x) * 0.9f) {
+     return nullptr;
+   }
+   const auto it = std::find_if(g_gxState.scratchRects.begin(), g_gxState.scratchRects.end(),
+                                [&](const gfx::ClipRect& r) { return near_rect(vp.left, vp.top, vp.width, vp.height, r); });
+-  return it != g_gxState.scratchRects.end() ? &*it : nullptr;
++  if (it != g_gxState.scratchRects.end()) {
++    return &*it;
++  }
++  static const bool noStrips = std::getenv("R2_NO_RTT_STRIPS") != nullptr;
++  if (!strips || noStrips) {
++    return nullptr;
++  }
++  const gfx::ClipRect* best = nullptr;
++  for (const auto& r : g_gxState.scratchRects) {
++    if (strip_of(vp, r) && (best == nullptr || r.width * r.height < best->width * best->height)) {
++      best = &r;
++    }
++  }
++  return best;
+ }
+ } // namespace
+ 
+-bool uniform_rtt_viewport(const gfx::Viewport& vp) noexcept { return rtt_rect(vp) != nullptr; }
++// (the area itself: strips are not remembered as areas whose copies read at one scale)
++bool uniform_rtt_viewport(const gfx::Viewport& vp) noexcept { return rtt_rect(vp, false) != nullptr; }
+ 
+ bool uniform_copy_rect(const gfx::ClipRect& rect) noexcept {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE || gfx::is_offscreen()) {
