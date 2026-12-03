@@ -2,18 +2,13 @@
 
 Problems that are understood but not properly fixed yet. Once Issues are enabled on GitHub, these move there.
 
-## Y-wing bomb sight in widescreen: back to narrow on hard turns, and a stutter
+## Y-wing bomb sight: a stutter in its picture
 
-With the whole wide view on, the bomb sight's picture now fills its frame (fixed in this release;
-`R2_NO_WIDE_PICTURE_SS=1` brings back the old layout). Two things remain (Sam, Dec 3):
-
-- Turning hard left or right, the picture goes back to about 70% of its frame for as long as the
-  turn lasts. Likely cause: the fix recognizes the bomb camera by an exact match of its aspect
-  ratio, and the game changes that camera's projection during hard turns. Captures: gx_frame_7717,
-  gx_frame_8987 (Dec 3). Fix idea: recognize the bomb picture by its copy instead of the aspect.
-- The bomb picture stutters (only the picture, not the game). The game redraws the bomb camera every
-  frame; the cause is not known. A run of frames (`R2_F10_FRAMES=20`, then F10 while it stutters)
-  would show it.
+With the whole wide view on, the bomb sight's picture fills its frame, also when banked hard (fixed in
+this release; `R2_NO_WIDE_PICTURE_SS=1` brings back the old layout). The bomb picture still stutters
+(only the picture, not the game). The game redraws the bomb camera every frame; the cause is not
+known. To capture it: fly level with the stutter visible, start with `R2_F10_FRAMES=8`, press F10
+once, and send the log and the `gx_frame_*` files.
 
 ## Hangar shadows flicker with the exact box offset / viewport placement
 
