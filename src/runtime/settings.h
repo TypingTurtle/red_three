@@ -19,6 +19,9 @@ enum class GyroMode : int { Off = 0, Always, Held, Toggle, Paused, Count };
 // backs (1536 4 KiB slots): the Battle of Hoth intro at 32:9 needed 387+ slots more in its first
 // second and stopped with "FATAL VM ERROR: Out of ARAM memory"; at 21:9 its gameplay uses ~1014.
 inline constexpr float kMaxAspect = 64.f / 27.f;
+// The widest aspect rendered: kMaxAspect, or R2_MAX_ASPECT=<w/h> (tests only, 4:3 to 6:1: e.g.
+// 5.34 for three 16:9 screens side by side, to see whether this game's memory holds at 48:9).
+float maxAspect();
 
 // The game's button prompts (gfx/button_icons.cpp): Auto shows PlayStation symbols while port 1's
 // controller is a PlayStation one and Xbox buttons otherwise; Xbox / PlayStation always those;

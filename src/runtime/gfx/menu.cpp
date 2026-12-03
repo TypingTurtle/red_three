@@ -3118,16 +3118,17 @@ void toast(const std::string& text) {
     s_toastTb = tbNow();
 }
 
-// The aspect Aurora renders at: the setting's, or the window's (-1) up to settings::kMaxAspect -
-// a wider window gets a fixed 21:9 frame with bars at the sides.
+// The aspect Aurora renders at: the setting's, or the window's (-1) up to settings::maxAspect()
+// (kMaxAspect unless R2_MAX_ASPECT) - a wider window gets a fixed 21:9 frame with bars at the sides.
 static float s_appliedAspect = 0.f;
 
 static float displayAspect() {
     const float a = settings::aspectValue(settings::get().aspect);
-    if (a > 0.f) return std::min(a, settings::kMaxAspect);
+    const float most = settings::maxAspect();
+    if (a > 0.f) return std::min(a, most);
     int w = 0, h = 0;
     if (SDL_Window* win = aurora_get_window()) SDL_GetWindowSizeInPixels(win, &w, &h);
-    return w > 0 && h > 0 && float(w) / float(h) > settings::kMaxAspect ? settings::kMaxAspect : -1.f;
+    return w > 0 && h > 0 && float(w) / float(h) > most ? most : -1.f;
 }
 
 static void applyDisplayAspect() {
@@ -3247,7 +3248,7 @@ void menuDraw() {
         u32 w = 0, h = 0;
         AuroraGetRenderSize(&w, &h);
         if (s_appliedAspect > 0.f) setGameAspect(s_appliedAspect);
-        else if (w && h) setGameAspect(std::min(double(w) / double(h), double(settings::kMaxAspect)));
+        else if (w && h) setGameAspect(std::min(double(w) / double(h), double(settings::maxAspect())));
     }
     settings::Settings& s = settings::get();
     modsPoll();

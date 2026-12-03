@@ -425,6 +425,17 @@ float resolutionScale(Resolution r) {
     }
 }
 
+float maxAspect() {
+    static const float v = [] {
+        const char* e = getenv("R2_MAX_ASPECT");
+        const float a = e ? float(atof(e)) : 0.f;
+        if (!(a >= 4.f / 3.f && a <= 6.f)) return kMaxAspect;
+        logf("config", "R2_MAX_ASPECT: renders up to %.4f (test only; %.4f otherwise)", a, kMaxAspect);
+        return a;
+    }();
+    return v;
+}
+
 float aspectValue(Aspect a) {
     // R2_ASPECT=<w/h> (automated runs): any display shape, e.g. 1.896 for a 4096x2160 screen.
     // Headless runs have no window to match, so without it they cover only the fixed choices.
