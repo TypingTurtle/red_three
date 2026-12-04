@@ -1,0 +1,34 @@
+Screen-position sprites in a letterboxed cinematic's picture (Rebel Strike's engine glows; the
+anti-aliased 16-bit picture) take the scales the scene's perspective got instead of the picture's
+1 / r. With the camera the game widened for a display wider than the picture (wide culling) the
+scene keeps the game's projection, and the glows, placed by the game with that camera, were pulled
+toward the middle by v / k and narrowed by as much: 12% at 21:9, 60% at 48:9 (Sam's
+gx_frame_3687: the Y-wings' glows drawn far inside their engines). With the game's own camera the
+scales are the same as before. R2_CINE_GLOWS_AS_PICTURE=1: as before.
+
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index b0ff129..be0fc69 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -614,6 +614,21 @@ ProjScale ortho_scale(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize,
+     return {};
+   }
+   if (v > 1.f && g_gxState.pixelFmt == GX_PF_RGB565_Z16) {
++    // A screen-position sprite in the picture (Rebel Strike's engine glows in its cinematics) was
++    // placed by the game with the scene's camera, so it takes the scales the scene got. With the
++    // game's own camera those are the picture's (1 / r, as below); with the camera the game widened
++    // for a display wider than the picture (wide culling) the scene is drawn as the game drew it,
++    // and the picture's 1 / r pulled the glows toward the middle and narrowed them: by 12% at 21:9,
++    // 60% at 48:9 (gx_frame_3687, the Y-wings' glows drawn off their engines). Only on a display
++    // wider than the picture (a narrower one is not widened). R2_CINE_GLOWS_AS_PICTURE=1: as before.
++    static const bool glowsAsPicture = [] {
++      const char* e = std::getenv("R2_CINE_GLOWS_AS_PICTURE");
++      return e && *e == '1';
++    }();
++    if (!glowsAsPicture && k >= v && is_screen_sprite(prim, vtxCount)) {
++      logPlacement("the scene's scales (screen sprite)");
++      return {sScenePersp.x, sScenePersp.y};
++    }
+     logPlacement("letterbox picture scale");
+     return letterbox_picture_scale(k, v);
+   }
