@@ -53,5 +53,4 @@ They will be re-measured on the final release-candidate build overnight; update 
   Red Three's own fix (no credit needed).
 
 ## Not in this release
-- Versus: engine glow through the other player's dash for a moment (fix written, on its own branch).
 - The bigger graphics-thread work (game thread ~30% -> ~24% busy in Hoth in tests): later.
