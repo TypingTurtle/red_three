@@ -193,24 +193,13 @@ void eventsInit() {
 }
 #endif
 
-// R2_PERF_EVNOW=1 (perf test switch, off by default): an event scheduled for a time that has
-// already passed is raised at once, so the guest's next safepoint runs it instead of waiting up to
-// 0.2 ms for the timer thread's next pass. * Ported from Red Two (fee44ce, MIT, Copyright (c) 2026
-// fhclimited), which took it from ZeDctr's fork Red Two Plus.
-static const bool s_evNow = getenv("R2_PERF_EVNOW") && atoi(getenv("R2_PERF_EVNOW")) != 0;
-
 void schedule(int id, u64 at) {
     if (!at) at = 1;
-    bool dueNow = false;
-    {
-        std::lock_guard lk(s_mu);
-        s_due[id] = at;
-        const u64 before = s_earliest.load();
-        recomputeEarliest();
-        if (s_earliest.load() < before) wakeTimer();
-        if (s_evNow) dueNow = at <= tbNow();
-    }
-    if (dueNow) raisePending();
+    std::lock_guard lk(s_mu);
+    s_due[id] = at;
+    const u64 before = s_earliest.load();
+    recomputeEarliest();
+    if (s_earliest.load() < before) wakeTimer();
 }
 
 void unschedule(int id) {
