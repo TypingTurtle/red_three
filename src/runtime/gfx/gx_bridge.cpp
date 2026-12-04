@@ -1718,6 +1718,78 @@ bool widePictureDraw() {
     }
     return false;
 }
+
+// The bomb sight's frame is part of a cockpit model drawn after the picture with the scene's
+// camera (one model matrix, its origin 0.24 in front of the camera). The side unit's top and
+// bottom arms reach behind the frame and end 0.251 deep, past the frame's rounded inner corners
+// (0.235 deep). The picture is 2D and writes no depth, so those arm ends were drawn over it:
+// a chip out of the picture's top-left and bottom-left corners, both players (Sam's versus
+// gx_frame_6570 draws #7406/#7407/#7420, x 1103-1246 at 4096 wide, over picture #7401). The
+// widened picture now also writes the depth of a screen at the model's origin: the frame in
+// front of it still covers the picture's edges, the arms behind it no longer show. 4:3 is
+// unchanged. R2_NO_WIDE_PICTURE_DEPTH=1: the old look. R2_WIDE_PICTURE_DEPTH=<d>: the screen
+// d in front of the camera instead of 0.24.
+// The 0.24 is not fixed: it is where the first 3D draw after the picture (the frame's model)
+// had its origin the frame before. The frame and the arms are tubes centered on that model's
+// z = 0 plane (gx_frame_6570: every vertex of #7402-#7424 logged lies within 0.0107 of it), so
+// the screen sits there whatever the ship or cockpit placement. A model inside the near plane or
+// farther than 1 (no cockpit part, for example a menu's 3D) gives no screen: the picture is
+// drawn as before. So does a picture with no 3D after it, and the sight's first frame.
+// Not on the z = 0 plane itself but a little in front of it (model z -0.0039, 0.2357 here): the
+// top and bottom arms' tubes (y +-0.0815, radius 0.007) dip below the frame's inner edge and
+// over the picture's top and bottom rows where they are 0.2366 deep or more (model z -0.0031),
+// right at the plane, so a screen at 0.24 left them showing: a light sliver with a dark notch
+// along the picture's top and bottom edges from the left corners (Sam, 5120x2160,
+// gx_frame_13110 #6350-#6368 over picture #6346; about a pixel at the GameCube's 224 lines, 6 at
+// 2160). The frame itself (#6370-#6411) lies between model z -0.0168 and -0.0047 (0.2348), and the
+// buttons in front of that, so they stay in front. The arm ends behind (0.248 deep and more)
+// stay hidden.
+constexpr float kWideScreenModelZ = -0.0039f;
+bool s_widePictureNow = false;  // this draw is a widened picture (screenSpace2D)
+bool s_perspKnown = false;      // the last perspective projection's depth terms
+float s_perspP4 = 0.f, s_perspP5 = 0.f;
+bool s_widePictureAwait = false;  // the next 3D draw's model gives the screen's distance
+float s_wideFrameDist = 0.f;      // that distance, and the frame it was seen in
+u64 s_wideFrameDistFrame = ~0ull;
+
+bool widePictureDepthBegin() {
+    static const bool off = envFlag("R2_NO_WIDE_PICTURE_DEPTH");
+    // (a BP mask the game set for its next write would be used up by ours: left alone then)
+    if (off || !s_widePictureNow || !s_perspKnown || !s_projKnown || s_xfProj[6] == 0 || s_bpMask != 0xFFFFFF)
+        return false;
+    static const float fixedDist = [] {
+        const char* e = getenv("R2_WIDE_PICTURE_DEPTH");
+        return e ? std::max(float(atof(e)), 0.f) : 0.f;
+    }();
+    s_widePictureAwait = true;
+    const bool seen = s_wideFrameDistFrame != ~0ull && s_frames - s_wideFrameDistFrame <= 2;
+    const float dist = fixedDist > 0.f ? fixedDist : seen ? s_wideFrameDist : 0.f;
+    if (!(dist > 0.f && dist <= 1.f)) return false;
+    // GX depth of a point that far in front of the camera: 1 + (p4 z + p5) / -z with z = -dist.
+    // Orthographic (w = 1): 1 + p4 z + p5, so p4 = 0 and p5 = depth - 1 put the quad there.
+    const float depth = 1.f + (s_perspP4 * -dist + s_perspP5) / dist;
+    if (!(depth > 0.f && depth < 1.f)) return false;
+    const u32 p4 = s_xfProj[4], p5 = s_xfProj[5];
+    s_xfProj[4] = asBits(0.f);
+    s_xfProj[5] = asBits(depth - 1.f);
+    sendProjection();
+    s_xfProj[4] = p4;
+    s_xfProj[5] = p5;
+    bpFull((0x40u << 24) | 0x1Fu);  // depth: compare always, write
+    static float logged = 0.f;
+    static int logs = 0;
+    if (dist != logged && logs < 4 && ++logs) {
+        logged = dist;
+        logf("wide", "bomb sight picture: writes the depth of a screen %g in front of the camera (%g)%s", dist, depth,
+             fixedDist > 0.f ? " (R2_WIDE_PICTURE_DEPTH)" : "");
+    }
+    return true;
+}
+
+void widePictureDepthEnd() {
+    sendProjection();
+    bpFull((0x40u << 24) | (s_bp[0x40] & 0xFFFFFF));
+}
 #else
 bool widePassCopied(u32, u32, u32, u32, bool) { return false; }
 #endif
@@ -1766,7 +1838,17 @@ void screenSpace2D() {
     if (!want && !noOverlayFix) want = tint;
     static const bool noWidePicture = envFlag("R2_NO_WIDE_PICTURE_SS");  // A/B: the old 4:3 layout
     if (!ortho && !noWidePicture) noteWidePass();
-    if (!want && ortho && !noWidePicture) want = widePictureDraw();
+    s_widePictureNow = false;
+    if (!want && ortho && !noWidePicture) want = s_widePictureNow = widePictureDraw();
+    if (s_widePictureAwait && s_projKnown && !ortho) {  // (widePictureDepthBegin)
+        s_widePictureAwait = false;
+        const u32 m = (s_cpMtxA & 0x3F) * 4;
+        if (m + 12 <= 256) {
+            // (the view depth of the model's point (0, 0, kWideScreenModelZ): -(m10 z + m11))
+            s_wideFrameDist = -(s_xfMtx[m + 10] * kWideScreenModelZ + s_xfMtx[m + 11]);
+            s_wideFrameDistFrame = s_frames;
+        }
+    }
 #endif
     if (want == s_screenSpaceSent) return;
     s_screenSpaceSent = want;
@@ -2727,6 +2809,7 @@ void onCommand(const u8* p, u32 len) {
         const bool water = waterExperimentBegin();
 #if defined(R2_GAME_GLRE64)
         const bool tcOutline = targetingOutlineBegin();
+        const bool wideDepth = widePictureDepthBegin();  // (after screenSpace2D, which marks the draw)
 #endif
         const bool tcTags = tcTagsBegin();
         fifo::write_data(p, len);
@@ -2734,6 +2817,7 @@ void onCommand(const u8* p, u32 len) {
         if (tcTags) tcTagsEnd();
         if (water) waterExperimentEnd();
 #if defined(R2_GAME_GLRE64)
+        if (wideDepth) widePictureDepthEnd();
         if (tcOutline) targetingOutlineEnd();
 #endif
         tileDraw(p, len);
@@ -3143,6 +3227,11 @@ void onCommand(const u8* p, u32 len) {
         // Only at a projection load: a viewport set under a scene camera left loaded is not a pass.
         static const bool noWidePicture = envFlag("R2_NO_WIDE_PICTURE_SS");
         if (projTouched && !noWidePicture) noteWidePass();
+        if (projTouched && s_xfProj[6] == 0) {  // (widePictureDepthBegin)
+            s_perspP4 = asFloat(s_xfProj[4]);
+            s_perspP5 = asFloat(s_xfProj[5]);
+            s_perspKnown = true;
+        }
 #endif
         return;
     }
