@@ -2932,6 +2932,8 @@ void launcherOpen() {
 void launcherSetDisc(const std::string& path, const std::string& note) { discSet(path, note); }
 std::string launcherDisc() { return s_discPath; }
 
+static void applyDisplayAspect();  // (below)
+
 // one frame of the launcher, inside an ImGui frame; true: the player started the game
 bool launcherFrame() {
     ImGuiContext* ctx = ImGui::GetCurrentContext();
@@ -2946,6 +2948,9 @@ bool launcherFrame() {
         switchSection(std::clamp(atoi(sec), 0, int(SectionCount) - 1));
         sec = nullptr;
     }
+    // The launcher keeps the aspect limit too: it followed the window past it (a 48:9 window made
+    // wider) until the game started, as only the game's frames applied it (menuDraw).
+    applyDisplayAspect();
     drawMenu(settings::get(), t);
     if (s_open) bindSelfTest();
     padSelfTest();
@@ -3121,6 +3126,7 @@ void toast(const std::string& text) {
 // The aspect Aurora renders at: the setting's, or the window's (-1) up to settings::maxAspect()
 // (kMaxAspect unless R2_MAX_ASPECT) - a wider window gets a fixed 21:9 frame with bars at the sides.
 static float s_appliedAspect = 0.f;
+static float s_scaleAspect = 0.f;  // the aspect the render scale was last held for (applyRenderScale)
 
 static float displayAspect() {
     const float a = settings::aspectValue(settings::get().aspect);
@@ -3131,7 +3137,10 @@ static float displayAspect() {
     return w > 0 && h > 0 && float(w) / float(h) > most ? most : -1.f;
 }
 
+static float frameAspect();
 static void applyDisplayAspect() {
+    // a frame aspect the scale was not held for (the setting or the window changed): the scale again
+    if (std::fabs(frameAspect() - s_scaleAspect) > 0.01f) applyRenderScale();
     const float a = displayAspect();
     if (a == s_appliedAspect) return;  // (AuroraSetDisplayAspect drains the GX worker)
     s_appliedAspect = a;
@@ -3156,14 +3165,49 @@ float windowRenderScale() {
     return float(std::max(1, int(std::lround(float(h) / 480.f))));
 }
 
+// The render scale is held to a pixel budget: a 3840x720 window at 48:9 with "2160p (4K)" (4.5)
+// rendered 11520x2160 with msaa 4 - three times 4K's pixels, 400 MB per multisampled target - and
+// ran out of memory (Sam, Dec 3: three crashes). The budget is the widest the release renders at
+// 4K, 5120x2160 (21:9), so nothing up to 21:9 changes; wider frames get the largest whole scale
+// within it (48:9: 3, 7680x1440, still twice the window's own pixels). R2_EFB_PIXELS=<n> sets the
+// budget, 0 turns it off.
+static float frameAspect() {
+    const float a = settings::aspectValue(settings::get().aspect);
+    const float most = settings::maxAspect();
+    if (a > 0.f) return std::min(a, most);
+    int w = 0, h = 0;
+    if (SDL_Window* win = aurora_get_window()) SDL_GetWindowSizeInPixels(win, &w, &h);
+    if (w <= 0 || h <= 0) return 4.f / 3.f;
+    return std::clamp(float(w) / float(h), 4.f / 3.f, most);  // (narrower: the 4:3 frame's own width)
+}
+
+static float budgetScale(float scale, float aspect) {
+    static const double budget = [] {
+        const char* e = getenv("R2_EFB_PIXELS");
+        return e ? atof(e) : 5120.0 * 2160.0;
+    }();
+    const double lines = 480.0, width = lines * aspect;
+    double most = 16384.0 / width;  // the widest texture a GPU takes
+    if (budget > 0.0) most = std::min(most, std::sqrt(budget / (lines * width)));
+    // whole steps (a fractional scale leaves lines at the edges of copied effects: windowRenderScale)
+    if (scale <= 0.f || scale <= most + 1e-3) return scale;
+    return float(std::max(1.0, std::floor(most + 1e-3)));
+}
+
 void applyRenderScale() {
     const settings::Settings& s = settings::get();
-    const float scale = s.resolution == settings::Resolution::Window ? windowRenderScale() : settings::resolutionScale(s.resolution);
+    const float wanted = s.resolution == settings::Resolution::Window ? windowRenderScale() : settings::resolutionScale(s.resolution);
+    s_scaleAspect = frameAspect();
+    const float scale = budgetScale(wanted, s_scaleAspect);
     static float applied = -1.f;
     if (scale == applied) return;
     applied = scale;
     VISetFrameBufferScale(scale);
-    logf("gfx", "render scale %g (%s)", scale, settings::resolutionName(s.resolution));
+    if (scale != wanted)
+        logf("gfx", "render scale %g (%s held to %g at aspect %.3f: R2_EFB_PIXELS)", scale,
+             settings::resolutionName(s.resolution), wanted, s_scaleAspect);
+    else
+        logf("gfx", "render scale %g (%s)", scale, settings::resolutionName(s.resolution));
 }
 
 void applyDisplaySettings() {
