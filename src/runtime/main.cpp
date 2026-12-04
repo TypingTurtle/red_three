@@ -534,6 +534,11 @@ std::string discProblem(const std::string& path, std::string* what) {
         return hdr[7] == g.revision ? std::string()
                                     : "This is revision " + std::to_string(hdr[7]) + " of the disc; " + g.app + " was made from revision " +
                                           std::to_string(g.revision) + ".";
+    // Rogue Leader (GSW, any region) is the game Red Two plays: say so plainly, as players coming
+    // from Red Two may pick their Rogue Leader image first
+    if (id.compare(0, 3, "GSW") == 0 && strcmp(g.prefix, "GSW") != 0)
+        return std::string("This is Star Wars Rogue Squadron II: Rogue Leader (") + id + "). " + g.app + " plays " + g.title +
+               " only (USA, " + g.id + "). For Rogue Leader, use Red Two.";
     if (id.compare(0, 3, g.prefix) == 0) {
         const char r = id[3];
         const char* region = r == 'P' ? "the European" : r == 'F' ? "the French" : r == 'D' ? "the German" : r == 'J' ? "the Japanese"
