@@ -29,6 +29,9 @@ void applyDisplaySettings();           // resolution, aspect, fullscreen, frame 
 void setFullscreen(bool on);
 bool isFullscreen();
 bool fullscreenSpans();
+// The middle of the spanned window's middle screen, as a fraction of its width from the left edge;
+// 0 when not spanning or when that is the window's middle (three screens of the same width)
+float spanMiddleCenter();
 int uberShaderMode();                  // AuroraSetUberShaders' mode: 0 off, 1 hybrid (R2_UBER overrides)
 void menuImGuiInit(const void* windowSize);  // Aurora's ImGui init callback: fonts and style
 // menu.cpp: the launcher - the settings menu before the game boots (gx_bridge.cpp runLauncher)

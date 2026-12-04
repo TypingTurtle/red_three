@@ -3234,6 +3234,10 @@ static SDL_Rect s_spanRect{};      // the spanning window's bounds (desktop coor
 static SDL_Rect s_spanMiddle{};    // its middle display's, within the window (x from its left edge)
 static SDL_Rect s_windowedRect{};  // the window before it spanned, to go back to
 static bool s_windowedKnown = false;
+// spanMiddleCenter (read by the game's thread for its movie frames)
+static std::atomic<float> s_spanMiddleAt{0.f};
+
+float spanMiddleCenter() { return s_spanMiddleAt.load(std::memory_order_relaxed); }
 
 bool fullscreenSpans() {
 #if defined(R2_GAME_GLRE64)
@@ -3370,6 +3374,7 @@ void setFullscreen(bool on) {
         }
         SDL_SyncWindow(win);
         s_spanRect = s_spanMiddle = SDL_Rect{};
+        s_spanMiddleAt.store(0.f, std::memory_order_relaxed);
     }
     if (want == WinMode::Spanned) {
         if (sdlFull) {
@@ -3390,6 +3395,8 @@ void setFullscreen(bool on) {
         SDL_SyncWindow(win);
         s_spanRect = r;
         s_spanMiddle = middle;
+        const float at = (float(middle.x) + float(middle.w) * 0.5f) / float(r.w);
+        s_spanMiddleAt.store(std::fabs(at - 0.5f) < 0.002f ? 0.f : at, std::memory_order_relaxed);
         logf("gfx", "fullscreen: spanning %s: %dx%d at (%d,%d), the middle screen %d..%d", why.empty() ? "3 displays" : why.c_str(),
              r.w, r.h, r.x, r.y, middle.x, middle.x + middle.w);
     } else {
@@ -3632,10 +3639,15 @@ void menuDraw() {
         const char* text = "HOLD B TO SKIP";
         const float px = 22.f * ui;
         const float tw = textWidth(s_font, px, text, 6.f * ui);
-        // (a movie shown at 16:9 in the middle of a wider window: at its corner, not the window's)
+        // (a movie shown at 16:9 in the middle of a wider window: at its corner, not the window's;
+        // spanning three screens of different widths, the middle screen's middle: spanMiddleCenter)
         float right = io.DisplaySize.x;
-        if (const float above = movieCenterAbove(); above > 0.f && io.DisplaySize.x > above * io.DisplaySize.y)
-            right = (io.DisplaySize.x + io.DisplaySize.y * 16.f / 9.f) * 0.5f;
+        if (const float above = movieCenterAbove(); above > 0.f && io.DisplaySize.x > above * io.DisplaySize.y) {
+            const float movieW = io.DisplaySize.y * 16.f / 9.f, at = spanMiddleCenter();
+            const float mid = at > 0.f ? std::clamp(at * io.DisplaySize.x, movieW * 0.5f, io.DisplaySize.x - movieW * 0.5f)
+                                       : io.DisplaySize.x * 0.5f;
+            right = mid + movieW * 0.5f;
+        }
         const ImVec2 at(right - tw - 40.f * ui, io.DisplaySize.y - px - 46.f * ui);
         drawText(fg, s_font, px, at, alpha(kGold, 230), text, 6.f * ui, alpha(kAmber, 40));
         const float y = at.y + px + 8.f * ui;

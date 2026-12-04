@@ -2041,6 +2041,14 @@ void movieCenterFrame() {
     else if (s_movieInFrame) center = true;
     else if (s_frameDraws > 2) center = false;
     else center = true;
+    // Spanning three screens of different widths, the middle one's middle rather than the
+    // window's (Aurora patch 0110; spanMiddleCenter is 0 for screens of the same width: nothing sent)
+    static float sentAt = 0.f;
+    if (const float at = center ? spanMiddleCenter() : 0.f; at != sentAt) {
+        sentAt = at;
+        aur(GX_AURORA_SET_PRESENT_CENTER);
+        fifo::write_f32(at);
+    }
     if (center == sent) return;
     sent = center;
     s_movieCenterAbove = center ? above : 0.f;
