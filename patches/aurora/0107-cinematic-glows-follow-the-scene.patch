@@ -2,7 +2,7 @@ Screen-position sprites in a letterboxed cinematic's picture (Rebel Strike's eng
 anti-aliased 16-bit picture) take the scales the scene's perspective got instead of the picture's
 1 / r. With the camera the game widened for a display wider than the picture (wide culling) the
 scene keeps the game's projection, and the glows, placed by the game with that camera, were pulled
-toward the middle by v / k and narrowed by as much: 12% at 21:9, 60% at 48:9 (Sam's
+toward the middle by v / k and narrowed by as much: 12% at 21:9, 60% at 48:9 (a playtester's
 gx_frame_3687: the Y-wings' glows drawn far inside their engines). With the game's own camera the
 scales are the same as before. R2_CINE_GLOWS_AS_PICTURE=1: as before.
 

@@ -505,7 +505,7 @@ void picturePoll() {
         }
         const bool stale = s_frames > pic.started + 30;  // results that never came: save what did
         if (!((pic.complete && all) || stale)) { i++; continue; }
-        // Encoding and writing the PNGs takes over a second at 4K (Sam's F10s held the game still
+        // Encoding and writing the PNGs takes over a second at 4K (a playtest's F10s held the game still
         // for 1.3 s, read as a hitch in the scene): done on a thread of its own from a copy that
         // owns the pixels.
         std::thread(savePicture, std::move(pic)).detach();
@@ -1432,10 +1432,10 @@ void waterExperimentEnd() {
 // game sets those tags for the whole frame, not per half, so while one player looks through his
 // targeting computer the other player's craft carries them in its own half too. That half's glow
 // pass copies the EFB's alpha, blurs it and adds it back: a white haze over player 1's TIE and the
-// ground under it while player 2 holds his targeting computer (Sam, frames 2845 and 11566;
+// ground under it while player 2 holds his targeting computer (playtest, frames 2845 and 11566;
 // headless at 1.896: alpha 0x80-0x96 on ~1700 pixels around the TIE before the glow copy, about
 // none with the targeting computer closed - the same draws, TEV and textures, only K3's blue
-// differs). Sam's call: hide it. In the half without the targeting computer (its tint,
+// differs). Decision: hide it. In the half without the targeting computer (its tint,
 // paletteFrameCopyDraw, drawn in this frame or the one before in the other half's viewport), a
 // draw that writes alpha (no constant alpha) with an alpha stage reading K3's blue or K2's alpha
 // is drawn with that konst value at 0, as untagged - unless a colour stage reads the same konst
@@ -1557,7 +1557,7 @@ bool paletteFrameCopyDraw() {
 // unshifted (the fill over it), so the highlight shows where a shifted target is not covered by
 // the fill. On the console 0.002 is one texel of the 512-wide copy: a thin rim. At the render
 // resolution the copy keeps the frame's detail and 0.002 is still the same share of the screen
-// (8 pixels at 4K): a sharp yellow copy of each target beside it (Sam, gx_frame_11566,
+// (8 pixels at 4K): a sharp yellow copy of each target beside it (playtest, gx_frame_11566,
 // gx_frame_56436 draw #1901). For this draw the shift is made a pixel or two of the copy as
 // rendered (AuroraGetCopyScale): the rim hugs each target at full resolution. Palettes and fill
 // are the game's. R2_TC_GAME_HIGHLIGHT=1: the game's shift (the old look).
@@ -1638,7 +1638,7 @@ void targetingOutlineEnd() {
 
 // The Y-wing's bomb sight (cockpit view, bombs): an overhead camera drawn into a 376x188 viewport
 // at the EFB's corner, copied (A8, read back through palettes for its tint, then RGB565 at
-// 0x0113CA80 in Sam's versus match) and shown on a 2D quad (identity projection) in a frame of
+// 0x0113CA80 in a playtest's versus match) and shown on a 2D quad (identity projection) in a frame of
 // the cockpit. That camera goes through the camera update, so with "Draw the whole wide view" the
 // game widened it like the scene's (aspect 2.5 -> 3.5556 at 1.9:1): the copy holds a view k times
 // wider than at 4:3, and the game's frame around the quad is k times wider too. Aurora's 4:3 layout
@@ -1723,7 +1723,7 @@ bool widePictureDraw() {
 // camera (one model matrix, its origin 0.24 in front of the camera). The side unit's top and
 // bottom arms reach behind the frame and end 0.251 deep, past the frame's rounded inner corners
 // (0.235 deep). The picture is 2D and writes no depth, so those arm ends were drawn over it:
-// a chip out of the picture's top-left and bottom-left corners, both players (Sam's versus
+// a chip out of the picture's top-left and bottom-left corners, both players (a playtest's versus
 // gx_frame_6570 draws #7406/#7407/#7420, x 1103-1246 at 4096 wide, over picture #7401). The
 // widened picture now also writes the depth of a screen at the model's origin: the frame in
 // front of it still covers the picture's edges, the arms behind it no longer show. 4:3 is
@@ -1739,7 +1739,7 @@ bool widePictureDraw() {
 // top and bottom arms' tubes (y +-0.0815, radius 0.007) dip below the frame's inner edge and
 // over the picture's top and bottom rows where they are 0.2366 deep or more (model z -0.0031),
 // right at the plane, so a screen at 0.24 left them showing: a light sliver with a dark notch
-// along the picture's top and bottom edges from the left corners (Sam, 5120x2160,
+// along the picture's top and bottom edges from the left corners (playtest, 5120x2160,
 // gx_frame_13110 #6350-#6368 over picture #6346; about a pixel at the GameCube's 224 lines, 6 at
 // 2160). The frame itself (#6370-#6411) lies between model z -0.0168 and -0.0047 (0.2348), and the
 // buttons in front of that, so they stay in front. The arm ends behind (0.248 deep and more)
@@ -1803,7 +1803,7 @@ bool widePassCopied(u32, u32, u32, u32, bool) { return false; }
 // The build's pieces went to Aurora as HUD 2D like the panel's every-frame ones: 1 / k narrower
 // and moved to the screen's edge, while the copy reads the rectangle where the game laid it out.
 // At 1.9:1 the D-pad's halo held the cross squeezed to 70% with its left tip cut off, and showed
-// as an orange tint with a hard left edge beside the D-pad (Sam's gx_frame_9904: the quad's edge
+// as an orange tint with a hard left edge beside the D-pad (a playtest's gx_frame_9904: the quad's edge
 // at x 180 of 4096, the halo's middle at 261 instead of the cross's 371); the radar's sat in the
 // right part of its ring. Those draws now go as screen space: where the copy is read. Colour
 // writes are off, so nothing of them shows. Only the build draws have that state inside the
@@ -1863,7 +1863,7 @@ void screenSpace2D() {
 
 // A camera widened in the middle of the game's frame (hle_ViewportAspect: a cutscene's camera with
 // a new aspect) reaches Aurora in order with the draws: given at the frame boundary instead, the
-// first frame of that camera was widened twice (Sam: the Emperor's hologram and co-op cutscenes
+// first frame of that camera was widened twice (playtest: the Emperor's hologram and co-op cutscenes
 // jumped at their start)
 u32 s_widenedSentGen = 0;
 void widenedAspectsInOrder() {
@@ -1882,7 +1882,7 @@ void widenedAspectsInOrder() {
 // the pieces under them. Aurora took them for screen-position sprites (patch 0013: Rogue
 // Leader's engine glows, placed where the scene's projection puts a point): sized for 4:3 but
 // centred where the game put them, i.e. not drawn toward the middle by 1 / k as the rest of the
-// HUD - at 1.9:1 the arc sat about 1.4 ring radii left of the ring (Sam's gx_frame_34285 draw
+// HUD - at 1.9:1 the arc sat about 1.4 ring radii left of the ring (a playtest's gx_frame_34285 draw
 // #4218: corners x -0.945..-0.727, drawn at -0.835 instead of -0.587 under the ring). In Rebel
 // Strike these HUD pieces are drawn inside the HUD's panels (hle_HudPanels' bracket), so those
 // go to Aurora as HUD 2D (GX_AURORA_SET_HUD_2D): laid out with the HUD exactly as plain 2D, and
@@ -1929,7 +1929,7 @@ void projected2D() {
 // stays on while the game is paused (the panels' flag stays set: hle_game_glre64.cpp,
 // hudEdgesFrame). The pause screen's objectives are a 4:3 list centred on 320 whose left part
 // lies past the anchoring threshold (centre < -0.45 NDC): at 1.9:1 the bullets went to the left
-// edge apart from their lines (Sam's 4096x2160 screenshot), or, where the lines' first glyphs
+// edge apart from their lines (a 4096x2160 screenshot), or, where the lines' first glyphs
 // lie past it too (a run of glyphs keeps the scales of its first), the whole list did (the
 // Death Star, gx_frame_18433). The HUD's pieces are drawn inside hle_HudPanels' and
 // hle_HudElementDraw's brackets; other 2D goes to Aurora as not HUD: kept centred with the 4:3
@@ -1977,7 +1977,7 @@ float s_fillShiftX = 0.f, s_fillShiftY = 0.f;
 // the game's own 2.105:1 camera it covers x -0.99..0.98 and y -1.00..1.72 (the margins hidden by
 // a TV's overscan); letterbox fill opens that camera up and down by k / v (0.90 at 4096x2160), so
 // its bottom edge came up to -0.90 and the scene's star field showed past it: a strip at the
-// bottom (about 100 pixels at 4K) and thinner ones at the sides (Sam's F10, frame 23550). Draws
+// bottom (about 100 pixels at 4K) and thinner ones at the sides (a playtest's F10, frame 23550). Draws
 // of that shape - a quad whose three maps are an I8 picture and two I8 planes of half its size,
 // which nothing else in the game draws (none of 175 frame dumps) - fill the screen as
 // hle_CutsceneVideoDraw's do. R2_MOVIE_FILL=0: off (as before).
@@ -2562,7 +2562,7 @@ void requestFrameDump() {
         return;
     }
     s_dumpFrame = s_frames + 1;
-    // R2_F10_FRAMES=<n> (2-60, default 2): F10 dumps that many frames in a row (Sam, Dec 3: the bomb
+    // R2_F10_FRAMES=<n> (2-60, default 2): F10 dumps that many frames in a row (playtest, Dec 3: the bomb
     // sight's stutter needs a run of frames)
     static const u64 kF10Frames = [] {
         const char* e = getenv("R2_F10_FRAMES");
@@ -2594,7 +2594,7 @@ void setMenuTiling(bool on) {
 // with a GXPeekZ and compares it with the glow's own. EFB reads used to give 0 here, so every
 // test came out the same way and every glow was drawn: the glows of engines on the far side of a
 // hull, or of ships behind another ship or the Destrillion ring, showed as discs floating next
-// to the ship in front (Sam's Deception at Destrillion frame 16665: the landing ships' engines).
+// to the ship in front (a playtest's Deception at Destrillion frame 16665: the landing ships' engines).
 // The depth is now read back from Aurora's EFB (AuroraReadbackCapturePeeks): a frame or two
 // late, as Aurora's readback is, and found again by the peek's place in the frame's sequence
 // (the same glows are tested in the same order each frame). The peeks of one burst (no GX
@@ -2608,7 +2608,7 @@ void setMenuTiling(bool on) {
 // the frame's Z format (0x8000AF14) before it compares. Given the 24-bit depth there, the
 // decompression took four of its middle bits for the exponent and came out at about 0xFFF800
 // whatever was in front, further away than any glow: every glow of a cinematic passed its test
-// (Sam's Yavin intro, frame 24893: an engine's star over the TIE fighter in front of it; issue
+// (a playtest's Yavin intro, frame 24893: an engine's star over the TIE fighter in front of it; issue
 // #16). Such a peek is now compressed as GXCompressZ16 does. R2_PEEK_Z16=0: 24 bits as before.
 namespace {
 // GXCompressZ16: linear (0), or 14 / 13 / 12 bits after a count of the leading ones (near, mid,
@@ -3007,12 +3007,12 @@ void onCommand(const u8* p, u32 len) {
             // frames still end, so their draws don't pile up, and their copies become texture
             // copies as off-screen ones do). Rebel Strike's cuts out of a cinematic often go
             // 304 lines -> 450 for about 6 frames -> 304 for about 35 -> 450 (the end of the
-            // Death Star explosion at 1173 s of Sam's 12-40-46 log, also at 52 s, 89 s, 277 s,
+            // Death Star explosion at 1173 s of a playtest's 12-40-46 log, also at 52 s, 89 s, 277 s,
             // 440 s, 1047 s), and each switch reframed the whole picture (letterbox fill, the
             // game's camera widened or not): the screen jumped three times in a second. Held, the
             // 6-frame blip never shows and the cut back is one switch. Into a letterboxed picture
             // nothing is held (a cut into a cinematic shows at once, as before), nor without
-            // widescreen. R2_MODE_HOLD=<pictures> (0: off, the default, as before; 15 = 0.25 s, Sam to try it).
+            // widescreen. R2_MODE_HOLD=<pictures> (0: off, the default, as before; 15 = 0.25 s, to try).
             // (Rebel Strike only: Rogue Leader's cuts were not seen to do this)
             static const int kHoldFrames = [] {
 #if defined(R2_GAME_GLRE64)

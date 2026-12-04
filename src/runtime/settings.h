@@ -59,11 +59,11 @@ struct Settings {
     bool wideCulling = true;  // widescreen (Rebel Strike): the game's own camera widened, so it culls for the wide view
     bool tileMenus = true;  // widescreen: menu backgrounds continue into the sides
     // Engine glows and lights hidden behind ships and walls: the game reads the screen's depth back
-    // (EFB peeks). On by default (Sam); turning it off is the performance suggestion for the Steam Deck
+    // (EFB peeks). On by default (decision); turning it off is the performance suggestion for the Steam Deck
     // and some AMD cards, where the readback costs a lot (issue #7). Off, those glows show through what
     // is in front of them.
     bool glowOcclusion = true;
-    // The Steam Deck defaults applied once (settings.cpp load): 1 = glow_occlusion off there (Sam, Dec 3:
+    // The Steam Deck defaults applied once (settings.cpp load): 1 = glow_occlusion off there (playtest, Dec 3:
     // the depth readback held a Deck at ~23 fps in issue #7, 35 without). The player can turn it back on.
     int deckDefaults = 0;
     // The game's own dither: a screen-space texture blended over every frame, sized for 640x480;
@@ -90,7 +90,7 @@ struct Settings {
     bool precompileShaders = true;
     // SteamOS: the CPU governor "performance" while the game runs, the one found at start again
     // when it quits (cpu_speed.cpp; a Steam Deck otherwise held the cores at 2.4 GHz). * Ported from
-    // Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited). On by default, as in Red Two (Sam, Dec 1);
+    // Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited). On by default, as in Red Two (playtest, Dec 1);
     // the menu row says it costs battery. Does nothing off SteamOS.
     bool fullCpuSpeed = true;
     // audio

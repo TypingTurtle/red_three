@@ -5,7 +5,7 @@
 #   scenarios.sh list
 #   scenarios.sh run <scenario> <exe> <seconds> [ENV=...]   headless run (Linux, software GPU)
 #   scenarios.sh request <scenario> [main|experimental] [seconds] [CARD=<card path on the PC>]
-#                                     the tests\request.txt for Sam's PC (build watcher, mode "test")
+#                                     the tests\request.txt for the test PC (build watcher, mode "test")
 #   scenarios.sh env <scenario>       the scenario's environment, one VAR=value a line
 #   scenarios.sh summary <scenario> <bench.csv>   summarize.py over the scenario's steady range
 #
@@ -22,10 +22,10 @@
 # uncap point frames follow the host's speed, so a frame number lands on a different moment on
 # each machine. (The r form needs runtime support; a build without it dumps frame 0 only.)
 #
-# Memory card: the scenarios need missions past the first three. Headless runs use a copy of Sam's
+# Memory card: the scenarios need missions past the first three. Headless runs use a copy of a playtester's
 # card (R2_CARD, default /home/claude/samcard/GLRE64_A.raw, Nov 28; the original is never
-# touched); Sam's PC uses a copy of Playtesting's card unless the request names one (CARD=...,
-# R2_CARD_A). The routes start from where the mission select opens on Sam's Nov 28 card (Death
+# touched); the test PC uses a copy of Playtesting's card unless the request names one (CARD=...,
+# R2_CARD_A). The routes start from where the mission select opens on a playtest's Nov 28 card (Death
 # Star Rescue, the last mission he played): a card that opens elsewhere takes a different path.
 # The mission select on that card (no wrap; presses into an edge do nothing):
 #   Escape from Hoth - Battlefield Hoth - Speeder Bike Pursuit - Guns of Dubrillion   (LEFT/RIGHT)
@@ -45,12 +45,12 @@ game=${R2_GAME:-$HOME/game}
 # --- the scenarios -------------------------------------------------------------------------------
 # Each sets: DESC, INPUT (R2_INPUT), UNCAP (R2_BENCH_UNCAP, default 1), FROM/TO (the steady range, in retraces), REFS (3 frame
 # retraces to dump), SECS (headless wall seconds that
-# reach past the last ref), PC_SECS (Sam's PC).
-# Common opening: title screen, "press start", the save slot (Sam's first slot), into the mission
+# reach past the last ref), PC_SECS (the test PC).
+# Common opening: title screen, "press start", the save slot (a playtest's first slot), into the mission
 # select (presses spaced for the menus' loads; times are retraces).
 BOOT="1130:A*4,1500:A*4,1800:A*4"
 
-# launch <presses>: from the mission select (opening on Death Star Rescue, as Sam's card does)
+# launch <presses>: from the mission select (opening on Death Star Rescue, as a playtest's card does)
 # the moves to a mission, 130 retraces apart (the menu drops presses while the room turns), then
 # A x4 (select, craft, start; the extra A is harmless) and B held through the intro cinematic
 # (the skip). Ends at retrace LAUNCHED (the input after the skip may start there).

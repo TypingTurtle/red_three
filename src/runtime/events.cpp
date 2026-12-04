@@ -239,7 +239,7 @@ static bool idleSkip(u64 now) {
     if (off) return false;
     // Skipping a cinematic other than a movie (hle_game_glre64.cpp): nothing is shown, so every
     // wait jumps to the next event. A cutscene runs to its end by the clock - its streamed speech and music - so
-    // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.
+    // the faster retraces alone left the game thread idle half the time: 35 s for one of a playtester's.
     // Benchmark (R2_BENCH_UNCAP=1, test only): the 60 cap lifted without changing what a frame
     // simulates. The guest clock jumps over the wait for the next retrace, so each frame still advances the game by
     // one 59.94 Hz retrace of guest time, but frames come as fast as the host can make them;
@@ -256,7 +256,7 @@ static bool idleSkip(u64 now) {
         const u64 e = s_earliest.load();
         if (e != ~0ull && e < w && s_due[EV_VI] != e) {  // another event first
             // the audio interrupts (AI DMA blocks, the DSP's mixes) come every few ms of guest
-            // time: waiting for them at host pace held uncapped frames near 68 fps on Sam's PC.
+            // time: waiting for them at host pace held uncapped frames near 68 fps on the test PC.
             // Sound is muted, so they jump too; disc, ARAM and the rest keep their pace.
             if (e <= now || (s_due[EV_AI] != e && s_due[EV_DSP] != e)) return false;
             g_warpTb += e - now;

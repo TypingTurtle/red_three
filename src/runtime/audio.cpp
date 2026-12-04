@@ -122,7 +122,7 @@ int channelsFor(int speakers) {
 // Stereo without a decoder (setting folded, or automatic on a stereo device): the game's Pro Logic
 // II mix carries the rear matrix-encoded - out of phase between left and right. Played as it is,
 // rear sounds come out hollow and too loud for what they are: the birds and insects of the Endor
-// forest in Speeder Bike Pursuit, mostly left-minus-right in Sam's recording. Folded, the front
+// forest in Speeder Bike Pursuit, mostly left-minus-right in a playtest's recording. Folded, the front
 // is the discrete front and each rear channel joins its side in phase (-3 dB), as a decoder
 // would mix it down.
 bool foldedStereo(int speakers, int channels) {
@@ -292,7 +292,7 @@ void push(const u8* data, u32 frames, u32 rate) {
     // right the same), its surround ambience mostly cancelled - Dolphin plays that as it is. The
     // DSP's discrete channels still carry the rear at full level, so folding them back in (or
     // playing them on rear speakers) kept the Speeder Bike's birds loud whatever the game's
-    // choice (Sam, November 26). A mono block plays as the game mixed it.
+    // choice (playtest, November 26). A mono block plays as the game mixed it.
     bool gameMono = true;
     for (u32 i = 0; i < frames && gameMono; i++)
         gameMono = data[4 * i] == data[4 * i + 2] && data[4 * i + 1] == data[4 * i + 3];

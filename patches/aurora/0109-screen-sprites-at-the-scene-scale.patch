@@ -2,7 +2,7 @@ Screen-position sprites (additive quads under an identity orthographic projectio
 and flares) take the scene's perspective scales whole when the game is Rebel Strike (the
 projected-sprites game), which sizes and places them with its own camera widened for the
 display. The 4:3 shape (1 / k across about their center) squeezed them into tall bars: the attack
-cruiser's engine flares at 48:9 were a quarter as wide as the game drew them (Sam's
+cruiser's engine flares at 48:9 were a quarter as wide as the game drew them (a playtester's
 gx_frame_4456), 56% at 21:9, 75% at 16:9. With the game's 4:3 camera (wide culling off) the scene's
 scales are 1 / k across and the sprites are placed as before. R2_SCREEN_SPRITES_4X3=1: as before.
 

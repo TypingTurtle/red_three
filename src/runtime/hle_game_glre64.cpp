@@ -532,7 +532,7 @@ void hleFrame() {
     static double skipping = 0, lastReport = 0;
     fullFrames = cinematic ? 0 : fullFrames + 1;
     skipping += real;
-    // Every 2 s of a skip: what it is waiting for (Sam's first co-op mission sat 22 s letterboxed
+    // Every 2 s of a skip: what it is waiting for (a playtest's first co-op mission sat 22 s letterboxed
     // before its cutscene's clock started; the scene's state and the disc show why next time)
     if (skipping - lastReport >= 2.0) {
         lastReport = skipping;
@@ -775,7 +775,7 @@ static void endSkippedMovie(u32 r13) {
 // ends by itself once its time reaches the end: the scene's update then runs every event up to
 // the end once more, fades and hands back to play, the same path as a scene that played out. The
 // skip moves the time there, so a long cutscene ends at once instead of running out (35 s for one
-// of Sam's); the game's own skip (A / Start) only works for scenes the save has seen, and drops the
+// of a playtest); the game's own skip (A / Start) only works for scenes the save has seen, and drops the
 // events still to come. Scenes with their time frozen (+0x1154 bit 0x20000000) are left alone.
 // whether a real-time cutscene is playing, its time moving (for full-frame ones: hleFrame)
 static void noteScene(Ctx& c) {
@@ -868,7 +868,7 @@ static u32 hudFixed(u32 bits) {
 // moved to the point) instead of in NDC. Aurora took those for projected sprites (the on-foot
 // lock-on reticle's rule, gfx/menu.cpp) and left their point where the 4:3 layout has it while
 // the rest of the HUD was drawn toward the middle by 1 / k: at 1.9:1 the D-pad's highlight
-// cross (Sam's gx_frame_18665 draws #7672-7677, x -0.86..-0.62 in 4:3, translation -0.9375)
+// cross (a playtest's gx_frame_18665 draws #7672-7677, x -0.86..-0.62 in 4:3, translation -0.9375)
 // was drawn at -0.89..-0.72, left of its arms and labels (NDC, drawn at -0.61..-0.33). They go
 // to Aurora as HUD 2D (gfx/gx_bridge.cpp, hud2D), laid out as the rest of the HUD, with the
 // side of the element's point (left or right of +-kHudSideX, else the middle) for HUD-edge
@@ -909,7 +909,7 @@ void hle_HudElementDraw(Ctx& c) {
 // Other craft's engine glows are additive identity-orthographic quads too, but drawn with the
 // scene at points the game projected with its widened camera, where Aurora's screen-position
 // sprites (0013) keep their centres. 8720d6a sent every such quad as HUD 2D, which drew the
-// wingmen's glows toward the middle at 1.9:1, off their nozzles (Sam's Yavin gx_frame_3845:
+// wingmen's glows toward the middle at 1.9:1, off their nozzles (a playtest's Yavin gx_frame_3845:
 // draws #6666-6681, one/one blending, x up to 1.30). The panels bracket their draws for the
 // bridge (gfx/gx_bridge.cpp, hud2D): only additive quads inside go to Aurora as HUD 2D.
 void hle_HudPanels(Ctx& c) {
@@ -1181,7 +1181,7 @@ static void hangarFrame() {
 // nothing outstanding and nothing read, queues the read again into the same chunk, and the
 // stream is handed twice its length. On a GameCube the drive takes milliseconds, far longer than
 // the loader's next few instructions; here a fast-loading read completes in about 0.1 ms of host
-// time, and anything the host does in between (an interrupt, a frame) can be longer. Sam's
+// time, and anything the host does in between (an interrupt, a frame) can be longer. A playtester's
 // freeze of November 26 (14:58 log, item 40): a 0x3444-byte stream read twice (+0x28 0x6888,
 // +0x34 2), inflate found no zlib header (the second read was landing on the chunk) and the
 // loader, which never checks inflate's result, looped at priority 13 for good, above the game
@@ -1274,7 +1274,7 @@ static void hle_ObjectPauseUpdate(Ctx& c) { pauseEventUpdate<0x164, f_7F3854B0>(
 // frame records into the last 0x1760 bytes of that memory) and only then moves the CPU and GP
 // to a new FIFO (0x7F3B7528). In between, 0x7F3B7528 waits for the GPU (0x80009E08: a draw done
 // and a flush through the old FIFO), and those commands land wherever the old FIFO's write
-// pointer is. When that is on the records (about half of Sam's boots at his window size, where the
+// pointer is. When that is on the records (about half of a playtest's boots at his window size, where the
 // write pointer sat 12 bytes into a burst; never in 11 boots with other offsets), a record's
 // frame became 0: the pager later mapped the loader's output page 0x7E549000 to physical page 0,
 // the inflate wrote 172.0 over OSCurrentContext (0x800000D4), and the next interrupt saved
@@ -1332,7 +1332,7 @@ void hle_GfxFifoSetup(Ctx& c) {
 }
 
 // R2_PERF_HLE=0 turns it off (on by default since Dec 2: A/B -0.6 to -2.8% game thread, pictures as
-// same-build runs; Sam wants all the speed): the SDK's PSMTXConcat and PSMTXMultVec and the
+// same-build runs; all the speed is wanted): the SDK's PSMTXConcat and PSMTXMultVec and the
 // game's Mtx43ToMtxScaled, three of the hottest translated functions, as native SSE code with
 // the same bits out (hle_perf.h; proof: tools/hle_test). They are leaves called directly from
 // the translated code, hence the hooks.

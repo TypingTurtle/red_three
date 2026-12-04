@@ -381,7 +381,7 @@ void processVoice(u32 pbAddr) {
     //  160, the CPU counting on the DSP to land on target): each skipped or extra ramp stayed in
     //  the volume for good. The Endor forest's birds and insects - looping rear emitters whose
     //  front comes and goes - drifted up to 0xB2C0 (1.4, past the most MusyX can ask for) in
-    //  Speeder Bike Pursuit, ~25 times the 0x0700 they started at (Sam: far louder than on a
+    //  Speeder Bike Pursuit, ~25 times the 0x0700 they started at (playtest: far louder than on a
     //  GameCube; the split-screen race, without the rear, was right). R2_MUSYX_MIXCTRL=0: the
     //  old reading.
 #if defined(R2_GAME_GLRE64)
