@@ -1,6 +1,6 @@
 GX_AURORA_SET_PRESENT_ASPECT: the frame being drawn is presented at a given aspect, centered in the
 window with black at the sides, when the window is wider than a given one. Red Three sends 16:9 for
-frames that show a movie in a window wider than 4:1 (Sam, Dec 3: at 48:9 on three screens the
+frames that show a movie in a window wider than 4:1 (playtest, Dec 3: at 48:9 on three screens the
 movies were stretched across all three; they now play on the middle one).
 
 diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h

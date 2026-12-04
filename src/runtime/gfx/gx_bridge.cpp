@@ -2012,7 +2012,7 @@ bool moviePlanesDraw(u8 op, u16 count) {
 }
 bool s_fillMovie = false;  // this draw is moviePlanesDraw's
 
-// Movies on the middle screen (Sam, Dec 3): on three 16:9 screens side by side (48:9) a movie
+// Movies on the middle screen (playtest, Dec 3): on three 16:9 screens side by side (48:9) a movie
 // filled all three, three times as wide as it should be. A frame that shows one is presented at
 // 16:9 in the middle of a window wider than 4:1 (Aurora patch 0108), black at the sides; the movie
 // fills the frame (moviePlanesDraw), so that is the picture a 16:9 screen shows. The game's
@@ -2034,7 +2034,7 @@ void movieCenterFrame() {
     static bool sent = false;
     if (above <= 0.f) return;
     // Only while the game streams a movie (hleFrame's "movie playing"): the menus' animated
-    // backgrounds are drawn as the same I8-plane quad and must stay full width (Sam, Dec 3 23:26).
+    // backgrounds are drawn as the same I8-plane quad and must stay full width (playtest, Dec 3 23:26).
     const bool playing = moviePlaying();
     bool center = sent;
     if (!playing) center = false;

@@ -1,7 +1,7 @@
 GX_AURORA_SET_PRESENT_CENTER: a frame presented at a given aspect (GX_AURORA_SET_PRESENT_ASPECT) is
 centered on a given point of the window instead of its middle. Red Three sends the middle of the
 middle screen when its 48:9 window spans three displays of different widths, where the window's
-middle is not that screen's (Sam, Dec 3: movies on the middle screen). 0, the default, keeps the
+middle is not that screen's (playtest, Dec 3: movies on the middle screen). 0, the default, keeps the
 window's middle.
 
 diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h

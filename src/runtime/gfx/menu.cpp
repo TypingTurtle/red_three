@@ -3174,7 +3174,7 @@ float windowRenderScale() {
 
 // The render scale is held to a pixel budget: a 3840x720 window at 48:9 with "2160p (4K)" (4.5)
 // rendered 11520x2160 with msaa 4 - three times 4K's pixels, 400 MB per multisampled target - and
-// ran out of memory (Sam, Dec 3: three crashes). The budget is the widest the release renders at
+// ran out of memory (playtest, Dec 3: three crashes). The budget is the widest the release renders at
 // 4K, 5120x2160 (21:9), so nothing up to 21:9 changes; wider frames get the largest whole scale
 // within it (48:9: 3, 7680x1440, still twice the window's own pixels). R2_EFB_PIXELS=<n> sets the
 // budget, 0 turns it off.
@@ -3217,7 +3217,7 @@ void applyRenderScale() {
         logf("gfx", "render scale %g (%s)", scale, settings::resolutionName(s.resolution));
 }
 
-// Fullscreen for three screens (the 48:9 choice; Sam, Dec 3). SDL's fullscreen is borderless at
+// Fullscreen for three screens (the 48:9 choice; the maintainer, Dec 3). SDL's fullscreen is borderless at
 // the display's desktop mode (Aurora sets no fullscreen mode, so the display mode never changes):
 // with NVIDIA Surround or AMD Eyefinity the three monitors are one wide display and it covers all
 // three. Without them the system reports three displays and fullscreen filled one. So with the
