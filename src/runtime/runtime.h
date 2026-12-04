@@ -161,6 +161,7 @@ void setAudioSpeed(double speed, bool mute);  // hw.cpp: AI (audio) clock speed-
 void setDvdBoost(double boost);               // hw.cpp: disc reads that much faster
 bool cinematicSkip();                         // hle_game.cpp: a cinematic is being skipped
 float cinematicHoldProgress();                // hle_game.cpp: 0-1 while B is held to skip one (0: not held)
+bool moviePlaying();                          // hle_game_glre64.cpp: a movie is streaming (Rebel Strike only)
 extern u16 g_injectButtons;                   // input.cpp: pressed on port 1 for the game (the cinematic skip)
 void hleFrame();                              // hle_game.cpp: once per guest frame (viFrameHook)
 void hleInit();                               // hle_game.cpp: once, after the function table is built

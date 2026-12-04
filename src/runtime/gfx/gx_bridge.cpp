@@ -85,6 +85,7 @@ float s_dumpVp[4] = {};  // w, h, x, y
 bool s_dumpVpStarted = false;
 u64 s_vblanks = 0;    // retraces seen (R2_GX_SKIP windows)
 u32 s_frameDraws = 0;  // draws so far in this presented frame (R2_GX_SKIP i<from>-<to>)
+bool s_movieInFrame = false;  // a movie quad was drawn in this frame (movieCenterFrame)
 std::atomic<u32> s_lastFrameDraws{0};  // the last presented frame's (lastFrameDraws)
 bool s_topCopied = false;  // this frame already has a display copy at the XFB's first line
 // The last XFB shown, which also holds a texture copy of its picture (see the display copies):
@@ -593,6 +594,7 @@ void endFrame() {
 #endif
     s_lastFrameDraws.store(s_frameDraws, std::memory_order_relaxed);
     s_frameDraws = 0;
+    s_movieInFrame = false;
     s_topCopied = false;
     s_lastFrameTb = tbNow();
 }
@@ -2008,6 +2010,41 @@ bool moviePlanesDraw(u8 op, u16 count) {
 }
 bool s_fillMovie = false;  // this draw is moviePlanesDraw's
 
+// Movies on the middle screen (Sam, Dec 3): on three 16:9 screens side by side (48:9) a movie
+// filled all three, three times as wide as it should be. A frame that shows one is presented at
+// 16:9 in the middle of a window wider than 4:1 (Aurora patch 0108), black at the sides; the movie
+// fills the frame (moviePlanesDraw), so that is the picture a 16:9 screen shows. The game's
+// real-time cinematics stay full width. A movie's frame is one with the movie quad. Frames of at
+// most two draws while a movie streams (hleFrame's "movie playing") count too, in case a movie is
+// drawn some other way, and other frames that bare (black between pictures) keep what the one
+// before had, so nothing flashes full width between a movie's frames. The first frame with more
+// draws and no movie quad is full width again. R2_MOVIE_CENTER=0: off; R2_MOVIE_CENTER_MIN=<w/h>:
+// the window aspect it starts above (4).
+void movieCenterFrame() {
+#if defined(R2_GAME_GLRE64)
+    static const float above = [] {
+        const char* off = getenv("R2_MOVIE_CENTER");
+        if (off && *off == '0') return 0.f;
+        const char* e = getenv("R2_MOVIE_CENTER_MIN");
+        const float v = e && *e ? float(atof(e)) : 4.f;
+        return v > 1.f ? v : 4.f;
+    }();
+    static bool sent = false;
+    if (above <= 0.f) return;
+    bool center = sent;
+    if (s_movieInFrame) center = true;
+    else if (s_frameDraws > 2) center = false;
+    else if (moviePlaying()) center = true;
+    if (center == sent) return;
+    sent = center;
+    logf("wide", "%s", center ? "movie frame: shown at 16:9 in the middle (windows wider than R2_MOVIE_CENTER_MIN)"
+                              : "frame full width again (no movie)");
+    aur(GX_AURORA_SET_PRESENT_ASPECT);
+    fifo::write_f32(center ? 16.f / 9.f : 0.f);
+    fifo::write_f32(above);
+#endif
+}
+
 void fillScreen() {
     const bool fill = s_fillWindow || s_fillMovie;
     float dx = 0.f, dy = 0.f;
@@ -2795,6 +2832,7 @@ void onCommand(const u8* p, u32 len) {
         hud2D(op, be16(p + 1));
         widenedAspectsInOrder();
         s_fillMovie = moviePlanesDraw(op, be16(p + 1));
+        s_movieInFrame |= s_fillMovie;
         fillScreen();
         prepareArrays(p);
         prepareTextures();
@@ -3170,6 +3208,7 @@ void onCommand(const u8* p, u32 len) {
                     aur(GX_AURORA_SET_XFB_SCALE_X);
                     fifo::write_f32(sx);
                 }
+                movieCenterFrame();
             }
             prepareCopy(v);
             fifo::write_data(p, len);

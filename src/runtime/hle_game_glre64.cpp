@@ -43,6 +43,8 @@ static u32 s_hleFrames = 0;
 static u32 s_sceneSeen = 0, s_sceneSeenFlags = 0, s_sceneSeenTime = 0;  // the scene noteScene last saw (the skip's progress lines)
 static float s_holdProgress = 0.f;
 bool cinematicSkip() { return s_skip; }
+static std::atomic<bool> s_moviePlaying{false};  // hleFrame: a movie is streaming (its frames bare)
+bool moviePlaying() { return s_moviePlaying.load(std::memory_order_relaxed); }
 float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
 
 static void endSkippedMovie(u32 r13);  // (below)
@@ -739,6 +741,7 @@ void hleFrame() {
     static int bareFrames = 0;
     bareFrames = gfx::lastFrameDraws() <= 2 ? bareFrames + 1 : 0;
     const bool movie = bareFrames >= 30 && secondsSinceMovieRead() < 2.0;
+    s_moviePlaying.store(movie, std::memory_order_relaxed);  // (movies on the middle screen: gx_bridge.cpp)
     static bool wasMovie = false;
     if (movie != wasMovie) {
         logf("skip", "movie %s", movie ? "playing" : "over");
