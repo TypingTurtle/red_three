@@ -5,10 +5,10 @@ allocate. Pass snapshots the last frame in a slot did not use are let go (they w
 each the EFB's size: 200 MB at 48:9 and render scale 4.5). R2_KEEP_PASS_SNAPSHOTS=1 keeps them.
 
 diff --git a/lib/gfx/efb.cpp b/lib/gfx/efb.cpp
-index d5fe3cf..001fef1 100644
+index d5fe3cf..793ba05 100644
 --- a/lib/gfx/efb.cpp
 +++ b/lib/gfx/efb.cpp
-@@ -2,8 +2,10 @@
+@@ -2,14 +2,17 @@
  
  #include "frame.hpp"
  #include "../dolphin/vi/vi_internal.hpp"
@@ -19,7 +19,14 @@ index d5fe3cf..001fef1 100644
  #include <cmath>
  #include <mutex>
  #include <optional>
-@@ -17,6 +19,9 @@ std::optional<State> g_applied;
+ 
+ namespace aurora::gfx::efb {
+ namespace {
++constexpr Module Log{"aurora::gfx::efb"};
+ 
+ std::mutex g_configMutex;
+ AuroraWindowSize g_displaySize{};
+@@ -17,6 +20,9 @@ std::optional<State> g_applied;
  float g_scale = 0.f;
  bool g_aspectFit = false;
  float g_displayAspect = 0.f;
@@ -29,7 +36,7 @@ index d5fe3cf..001fef1 100644
  
  uint32_t extent(double value) {
    return static_cast<uint32_t>(std::clamp(std::round(value), 1.0, static_cast<double>(UINT32_MAX)));
-@@ -33,10 +38,44 @@ AuroraWindowSize display_size(uint32_t width, uint32_t height, float scale) {
+@@ -33,10 +39,44 @@ AuroraWindowSize display_size(uint32_t width, uint32_t height, float scale) {
    };
  }
  
@@ -74,7 +81,7 @@ index d5fe3cf..001fef1 100644
    baseWidth = std::max(1u, baseWidth);
    baseHeight = std::max(1u, baseHeight);
    if (!std::isfinite(size.scale) || size.scale <= 0.f) {
-@@ -96,6 +135,7 @@ AuroraWindowSize calculate_size(AuroraWindowSize size, uint32_t baseWidth, uint3
+@@ -96,6 +136,7 @@ AuroraWindowSize calculate_size(AuroraWindowSize size, uint32_t baseWidth, uint3
  
    return size;
  }
