@@ -32,6 +32,8 @@ sound, saves to a memory card, and runs missions at 60 fps, including two-player
 - **Cheats tab**: every Rebel Strike passcode as an on/off switch, kept in the game's save as if
   entered in Options > Passcodes; they can be set in the launcher before the game starts.
 - **High resolution** up to 4K, with anti-aliasing and anisotropic filtering.
+- **Steam Deck**: "Hide glows behind objects" off and "Full CPU speed" on by default for speed.
+- **First start** prepares the game's shaders behind a progress screen (about 45 s on a fast PC), so there's no pop-in on a fresh install.
 
 Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
@@ -49,6 +51,9 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 - The red damage arc on foot sometimes points the wrong way.
 - The AT-ST's shots don't always land in the center of its aiming reticle.
 - Frame rates above 60 are turned off for now.
+- Yavin base: Luke can turn black right at a room's door edge.
+- The Y-wing bomb sight's picture stutters (the game's own bomb camera; being checked against the GameCube).
+- When a cinematic switches to or from letterbox, the picture can jump for a moment.
 
 ## What you need
 
@@ -184,4 +189,6 @@ Taken from other projects after Red Three forked, with thanks:
   - Renderer: texture matrices loaded at any row (`1dc6989`), unknown blend logic ops drawn as a
     copy instead of stopping (`db4d14f`), and ripple offsets in stages that sample no texture
     (water reflections, Red Two issue #60, `d88b057`).
+  - CISO disc images (`09a328c`, rengar).
+  - Faster float loads, and "Full CPU speed" on SteamOS (`fdee314`).
 
