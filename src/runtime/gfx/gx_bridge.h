@@ -24,6 +24,11 @@ void menuDraw();                       // inside a frame, before it ends (ImGui)
 // menu.cpp: the startup screen while shaders compile and textures prefetch (inside a frame)
 void drawShaderProgress(u32 done, u32 total, u64 texDone, u64 texTotal, u64 texBytes);
 void applyDisplaySettings();           // resolution, aspect, fullscreen, frame rate -> Aurora/VI
+// menu.cpp: fullscreen on or off (the setting, F11, Alt+Enter). With the 48:9 choice it spans the
+// screens in a row with the window's (fullscreenSpans: the window starts windowed for that)
+void setFullscreen(bool on);
+bool isFullscreen();
+bool fullscreenSpans();
 int uberShaderMode();                  // AuroraSetUberShaders' mode: 0 off, 1 hybrid (R2_UBER overrides)
 void menuImGuiInit(const void* windowSize);  // Aurora's ImGui init callback: fonts and style
 // menu.cpp: the launcher - the settings menu before the game boots (gx_bridge.cpp runLauncher)

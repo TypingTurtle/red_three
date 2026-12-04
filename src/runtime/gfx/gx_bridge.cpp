@@ -176,9 +176,10 @@ void pollEvents() {
         // F11 or Alt+Enter: toggle fullscreen
         if (e->type == AURORA_SDL_EVENT && e->sdl.type == SDL_EVENT_KEY_DOWN && !e->sdl.key.repeat &&
             (e->sdl.key.key == SDLK_F11 || (e->sdl.key.key == SDLK_RETURN && (e->sdl.key.mod & SDL_KMOD_ALT)))) {
-            if (SDL_Window* w = aurora_get_window()) {
-                const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
-                SDL_SetWindowFullscreen(w, !full);
+            // (the 48:9 choice: across the screens in a row, as the setting does)
+            if (aurora_get_window()) {
+                const bool full = isFullscreen();
+                setFullscreen(!full);
                 settings::get().fullscreen = !full;
                 settings::save();
             }
@@ -3435,6 +3436,9 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     cfg.startFullscreen = settings::get().fullscreen;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--fullscreen")) cfg.startFullscreen = settings::get().fullscreen = true;
+    // The 48:9 choice starts windowed and spans the screens once Aurora is up (applyDisplaySettings):
+    // SDL's fullscreen first would fill one of them for a moment.
+    if (fullscreenSpans()) cfg.startFullscreen = false;
     // R2_BACKGROUND: automated runs - the window opens behind everything without taking focus
     // (it still renders, and PrintWindow can capture it).
     const bool background = envFlag("R2_BACKGROUND");

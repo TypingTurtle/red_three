@@ -3077,10 +3077,12 @@ void menuImGuiInit(const void*) {
 }
 
 void applyRenderScale();  // (below: "Window size" follows the window)
+static void spanEvent(const SDL_Event& e);  // (below: fullscreen across three screens)
 
 void menuEvent(const void* p) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(p);
     if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) applyRenderScale();
+    spanEvent(e);
     if (rebindingNow()) return;  // rebinding takes these
     if (s_launcher) {  // no opening or closing: Esc only leaves the folder browser / the disc page
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_ESCAPE && !s_textEditing) menuStepBack();
@@ -3215,6 +3217,207 @@ void applyRenderScale() {
         logf("gfx", "render scale %g (%s)", scale, settings::resolutionName(s.resolution));
 }
 
+// Fullscreen for three screens (the 48:9 choice; Sam, Dec 3). SDL's fullscreen is borderless at
+// the display's desktop mode (Aurora sets no fullscreen mode, so the display mode never changes):
+// with NVIDIA Surround or AMD Eyefinity the three monitors are one wide display and it covers all
+// three. Without them the system reports three displays and fullscreen filled one. So with the
+// 48:9 choice, on a display not wider than 4:1, fullscreen is a borderless window over the
+// displays in a row with the window's: those that touch end to end and share some of its height,
+// three of them (the window's display in the middle where it can be), as tall as all three cover.
+// It is on top of other windows (the taskbar) while it has the focus, not after Alt+Tab. Fewer
+// than three in the row: the usual fullscreen on one display, logged. R2_FAKE_SPAN=<w>x<h> (tests
+// on one screen): a borderless window of that size at (0,0) instead, through the same code, its
+// middle screen the middle third or R2_FAKE_SPAN_MIDDLE=<x>,<w>.
+enum class WinMode { Windowed, Fullscreen, Spanned };
+static WinMode s_winMode = WinMode::Windowed;
+static SDL_Rect s_spanRect{};      // the spanning window's bounds (desktop coordinates)
+static SDL_Rect s_spanMiddle{};    // its middle display's, within the window (x from its left edge)
+static SDL_Rect s_windowedRect{};  // the window before it spanned, to go back to
+static bool s_windowedKnown = false;
+
+bool fullscreenSpans() {
+#if defined(R2_GAME_GLRE64)
+    return settings::get().aspect == settings::Aspect::R48_9;
+#else
+    return false;
+#endif
+}
+
+static bool fakeSpan(SDL_Rect& r, SDL_Rect& middle) {
+    static const char* e = getenv("R2_FAKE_SPAN");
+    int w = 0, h = 0;
+    if (!e || sscanf(e, "%dx%d", &w, &h) != 2 || w < 320 || h < 240) return false;
+    r = {0, 0, w, h};
+    int mx = w / 3, mw = w - 2 * (w / 3);
+    if (const char* m = getenv("R2_FAKE_SPAN_MIDDLE")) {
+        int x = 0, mwid = 0;
+        if (sscanf(m, "%d,%d", &x, &mwid) == 2 && x >= 0 && mwid > 0 && x + mwid <= w) mx = x, mw = mwid;
+    }
+    middle = {mx, 0, mw, h};
+    return true;
+}
+
+// The bounds to span (r) and its middle display's (within r), or false with the reason in why.
+static bool spanBounds(SDL_Window* win, SDL_Rect& r, SDL_Rect& middle, std::string& why) {
+    const SDL_DisplayID here = SDL_GetDisplayForWindow(win);
+    SDL_Rect hb{};
+    if (!here || !SDL_GetDisplayBounds(here, &hb) || hb.w <= 0 || hb.h <= 0) {
+        why = "the window's display is unknown";
+        return false;
+    }
+    char line[160];
+    if (hb.w > 4 * hb.h) {  // one display wider than 4:1: Surround / Eyefinity (or a 32:9 panel)
+        snprintf(line, sizeof line, "display %dx%d at (%d,%d) is wider than 4:1 (one display for all screens: Surround / Eyefinity)",
+                 hb.w, hb.h, hb.x, hb.y);
+        why = line;
+        return false;
+    }
+    int n = 0;
+    SDL_DisplayID* ids = SDL_GetDisplays(&n);
+    std::vector<SDL_Rect> all;
+    std::string list;
+    for (int i = 0; ids && i < n; i++) {
+        SDL_Rect b{};
+        if (!SDL_GetDisplayBounds(ids[i], &b)) continue;
+        all.push_back(b);
+        snprintf(line, sizeof line, "%s%dx%d at (%d,%d)", list.empty() ? "" : ", ", b.w, b.h, b.x, b.y);
+        list += line;
+    }
+    SDL_free(ids);
+    static std::string logged;  // (once per arrangement: this runs at every display setting change)
+    if (list != logged) {
+        logged = list;
+        logf("gfx", "displays: %s; the window's: %dx%d at (%d,%d)", list.c_str(), hb.w, hb.h, hb.x, hb.y);
+    }
+    // the row: from the window's display outward, while a display touches the row's end (a few
+    // pixels of gap allowed) and shares some of that end's height
+    const auto same = [](const SDL_Rect& a, const SDL_Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
+    const auto sharesHeight = [](const SDL_Rect& a, const SDL_Rect& b) { return a.y < b.y + b.h && b.y < a.y + a.h; };
+    constexpr int kGap = 8;
+    std::vector<SDL_Rect> row{hb};
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const SDL_Rect& b : all) {
+            if (std::any_of(row.begin(), row.end(), [&](const SDL_Rect& x) { return same(x, b); })) continue;
+            if (sharesHeight(b, row.front()) && std::abs(b.x + b.w - row.front().x) <= kGap) {
+                row.insert(row.begin(), b);
+                grew = true;
+            } else if (sharesHeight(b, row.back()) && std::abs(row.back().x + row.back().w - b.x) <= kGap) {
+                row.push_back(b);
+                grew = true;
+            }
+        }
+    }
+    if (row.size() < 3) {
+        snprintf(line, sizeof line, "%d display%s in a row with the window's (three needed)", int(row.size()),
+                 row.size() == 1 ? "" : "s");
+        why = line;
+        return false;
+    }
+    // three of them, the window's display in the middle where it can be
+    size_t at = 0;
+    while (at < row.size() && !same(row[at], hb)) at++;
+    const size_t first = std::min(at > 0 ? at - 1 : 0, row.size() - 3);
+    const SDL_Rect &a = row[first], &m = row[first + 1], &c = row[first + 2];
+    // as tall as all three cover (screens of different heights: no part of the picture off them)
+    const int top = std::max({a.y, m.y, c.y});
+    const int bottom = std::min({a.y + a.h, m.y + m.h, c.y + c.h});
+    if (bottom - top < 240) {
+        why = "the displays in the row share too little of their height";
+        return false;
+    }
+    r = {a.x, top, c.x + c.w - a.x, bottom - top};
+    middle = {m.x - a.x, 0, m.w, r.h};
+    if (a.h != m.h || c.h != m.h || a.w != m.w || c.w != m.w)
+        logf("gfx", "spanning: the three displays differ (%dx%d, %dx%d, %dx%d): the picture is as tall as all three cover",
+             a.w, a.h, m.w, m.h, c.w, c.h);
+    return true;
+}
+
+bool isFullscreen() {
+    SDL_Window* win = aurora_get_window();
+    return s_winMode == WinMode::Spanned || (win && (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0);
+}
+
+void setFullscreen(bool on) {
+    SDL_Window* win = aurora_get_window();
+    if (!win) return;
+    // (SDL's fullscreen may have been left some other way: the flag says what it is)
+    const bool sdlFull = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (s_winMode != WinMode::Spanned) s_winMode = sdlFull ? WinMode::Fullscreen : WinMode::Windowed;
+    WinMode want = on ? WinMode::Fullscreen : WinMode::Windowed;
+    SDL_Rect r{}, middle{};
+    std::string why;
+    if (on && fullscreenSpans()) {
+        if (fakeSpan(r, middle)) {
+            want = WinMode::Spanned;
+            why = "R2_FAKE_SPAN";
+        } else if (spanBounds(win, r, middle, why)) {
+            want = WinMode::Spanned;
+            why.clear();
+        }
+    }
+    if (want == s_winMode && (want != WinMode::Spanned || (r.x == s_spanRect.x && r.y == s_spanRect.y &&
+                                                         r.w == s_spanRect.w && r.h == s_spanRect.h)))
+        return;
+    if (s_winMode == WinMode::Spanned) {  // back to the window it was (also before SDL's fullscreen: its display)
+        SDL_SetWindowAlwaysOnTop(win, false);
+        SDL_SetWindowBordered(win, true);
+        SDL_SetWindowResizable(win, true);
+        if (s_windowedKnown) {
+            SDL_SetWindowSize(win, s_windowedRect.w, s_windowedRect.h);
+            SDL_SetWindowPosition(win, s_windowedRect.x, s_windowedRect.y);
+        }
+        SDL_SyncWindow(win);
+        s_spanRect = s_spanMiddle = SDL_Rect{};
+    }
+    if (want == WinMode::Spanned) {
+        if (sdlFull) {
+            SDL_SetWindowFullscreen(win, false);
+            SDL_SyncWindow(win);
+        }
+        if (s_winMode != WinMode::Spanned) {
+            SDL_RestoreWindow(win);  // (a maximized window keeps its size)
+            SDL_SyncWindow(win);
+            s_windowedKnown = SDL_GetWindowPosition(win, &s_windowedRect.x, &s_windowedRect.y) &&
+                              SDL_GetWindowSize(win, &s_windowedRect.w, &s_windowedRect.h);
+        }
+        SDL_SetWindowBordered(win, false);
+        SDL_SetWindowResizable(win, false);
+        SDL_SetWindowPosition(win, r.x, r.y);
+        SDL_SetWindowSize(win, r.w, r.h);
+        SDL_SetWindowAlwaysOnTop(win, (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0);
+        SDL_SyncWindow(win);
+        s_spanRect = r;
+        s_spanMiddle = middle;
+        logf("gfx", "fullscreen: spanning %s: %dx%d at (%d,%d), the middle screen %d..%d", why.empty() ? "3 displays" : why.c_str(),
+             r.w, r.h, r.x, r.y, middle.x, middle.x + middle.w);
+    } else {
+        SDL_SetWindowFullscreen(win, want == WinMode::Fullscreen);
+        SDL_SyncWindow(win);
+        if (want == WinMode::Fullscreen && fullscreenSpans())
+            logf("gfx", "fullscreen on one display (not spanning): %s", why.c_str());
+        else
+            logf("gfx", "%s", want == WinMode::Fullscreen ? "fullscreen" : "windowed");
+    }
+    s_winMode = want;
+}
+
+// The spanning window on top while it has the focus (over the taskbar), not after Alt+Tab; the
+// span again when the displays change (one added, removed or moved)
+static void spanEvent(const SDL_Event& e) {
+    if (s_winMode != WinMode::Spanned) return;
+    SDL_Window* win = aurora_get_window();
+    if (!win) return;
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) SDL_SetWindowAlwaysOnTop(win, true);
+    else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) SDL_SetWindowAlwaysOnTop(win, false);
+    else if (e.type == SDL_EVENT_DISPLAY_ADDED || e.type == SDL_EVENT_DISPLAY_REMOVED || e.type == SDL_EVENT_DISPLAY_MOVED ||
+             e.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
+        logf("gfx", "displays changed: the span again");
+        setFullscreen(true);
+    }
+}
+
 void applyDisplaySettings() {
     const settings::Settings& s = settings::get();
     applyRenderScale();
@@ -3225,10 +3428,8 @@ void applyDisplaySettings() {
     // R2_NO_LETTERBOX_FILL=1 keeps the bars in widescreen too (testing the cuts into cinematics)
     static const bool noFill = envFlag("R2_NO_LETTERBOX_FILL");
     AuroraSetLetterboxFill(!noFill && s.aspect != settings::Aspect::R4_3);
-    if (SDL_Window* w = aurora_get_window()) {
-        const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
-        if (full != s.fullscreen) SDL_SetWindowFullscreen(w, s.fullscreen);
-    }
+    // (also the aspect: the 48:9 choice spans the screens, the others fill one)
+    setFullscreen(s.fullscreen);
     viSetRate(s.fps);
 }
 
