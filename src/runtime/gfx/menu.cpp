@@ -718,9 +718,9 @@ int choiceStep(int cur, int n, int clickStep, bool sel) {
 }
 
 template <typename E>
-bool enumRow(const char* text, E& value, const char* (*name)(E), const char* help = nullptr) {
+bool enumRow(const char* text, E& value, const char* (*name)(E), const char* help = nullptr, int count = int(E::Count)) {
     const bool sel = rowBegin(text, help);
-    const int n = int(E::Count), cur = int(value);
+    const int n = count, cur = int(value);
     const int next = choiceStep(cur, n, selector(text, name(value), cur > 0, cur < n - 1, sel), sel);
     if (next == cur) return false;
     value = E(next);
@@ -1218,8 +1218,12 @@ void pageDisplay(settings::Settings& s) {
         }
     }
     if (enumRow("Aspect ratio", s.aspect, settings::aspectName,
-                "Widescreen widens the 3D view and fills the screen in cutscenes. At most 21:9: a wider window "
-                "gets bars at the sides."))
+                s.aspect == settings::Aspect::R48_9
+                    ? "Three screens side by side (48:9). Fullscreen covers all three: the screens in a row with "
+                      "this one, or one wide display (NVIDIA Surround, AMD Eyefinity)."
+                    : "Widescreen widens the 3D view and fills the screen in cutscenes. At most 21:9 (48:9 for three "
+                      "screens): a wider window gets bars at the sides.",
+                settings::kAspectChoices))
         s_changed = s_display = true;
     if (toggleRow("HUD at screen edges", s.hudEdges, "Widescreen: the flight HUD sits at the edges of the screen."))
         s_changed = true;
@@ -3124,7 +3128,8 @@ void toast(const std::string& text) {
 }
 
 // The aspect Aurora renders at: the setting's, or the window's (-1) up to settings::maxAspect()
-// (kMaxAspect unless R2_MAX_ASPECT) - a wider window gets a fixed 21:9 frame with bars at the sides.
+// (kMaxAspect, 48:9 for the three-screen choice, or R2_MAX_ASPECT) - a wider window gets a fixed
+// 21:9 frame with bars at the sides.
 static float s_appliedAspect = 0.f;
 static float s_scaleAspect = 0.f;  // the aspect the render scale was last held for (applyRenderScale)
 

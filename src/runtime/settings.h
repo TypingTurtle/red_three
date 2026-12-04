@@ -9,8 +9,15 @@ namespace rt::settings {
 
 enum class Resolution : int { Window = 0, X1, X2, X3, X4K, Count };  // internal (EFB) resolution
 // settings.ini keeps the numbers of the old list: 0 4:3, 1 16:9, 2 16:10, 3 21:9, 4 (was 32:9:
-// now 21:9), 5 match the window
-enum class Aspect : int { R4_3 = 0, R16_9, R16_10, R21_9, Window, Count };
+// now 21:9), 5 match the window, 6 48:9 (three screens side by side; Rebel Strike only)
+enum class Aspect : int { R4_3 = 0, R16_9, R16_10, R21_9, Window, R48_9, Count };
+// The choices the menu offers: 48:9 only in Rebel Strike, whose memory holds at that width (the 48:9
+// tests); Rogue Leader keeps its 21:9 limit.
+#if defined(R2_GAME_GLRE64)
+inline constexpr int kAspectChoices = int(Aspect::Count);
+#else
+inline constexpr int kAspectChoices = int(Aspect::R48_9);
+#endif
 // gyro aiming (gyro.cpp): when the controller's gyro steers. Held / Paused / Toggle use gyroButton.
 enum class GyroMode : int { Off = 0, Always, Held, Toggle, Paused, Count };
 
@@ -19,8 +26,9 @@ enum class GyroMode : int { Off = 0, Always, Held, Toggle, Paused, Count };
 // backs (1536 4 KiB slots): the Battle of Hoth intro at 32:9 needed 387+ slots more in its first
 // second and stopped with "FATAL VM ERROR: Out of ARAM memory"; at 21:9 its gameplay uses ~1014.
 inline constexpr float kMaxAspect = 64.f / 27.f;
-// The widest aspect rendered: kMaxAspect, or R2_MAX_ASPECT=<w/h> (tests only, 4:3 to 6:1: e.g.
-// 5.34 for three 16:9 screens side by side, to see whether this game's memory holds at 48:9).
+// The widest aspect rendered: kMaxAspect, 48:9 while that is the chosen aspect (three screens), or
+// R2_MAX_ASPECT=<w/h> (tests, 4:3 to 6:1: e.g. 5.34 for three 16:9 screens side by side), which
+// overrides both.
 float maxAspect();
 
 // The game's button prompts (gfx/button_icons.cpp): Auto shows PlayStation symbols while port 1's

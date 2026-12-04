@@ -64,6 +64,7 @@ void set(const std::string& key, const std::string& value) {
         if (n >= 0 && n <= 3) s.aspect = Aspect(n);
         else if (n == 4) s.aspect = Aspect::R21_9;  // 32:9 (retired: kMaxAspect)
         else if (n == 5) s.aspect = Aspect::Window;
+        else if (n == 6) s.aspect = kAspectChoices > int(Aspect::R48_9) ? Aspect::R48_9 : Aspect::R21_9;
     }
     else if (key == "fps") { for (int f : kFpsChoices) if (f == n) s.fps = n; }
     else if (key == "show_fps") s.showFps = parseBool(value);
@@ -259,8 +260,8 @@ void save() {
     fprintf(f, "msaa=%d\n", s.msaa);
     fprintf(f, "# anisotropic filtering forced on: 1 off (the game's own), 2, 4, 8, 16\n");
     fprintf(f, "anisotropy=%d\n", s.anisotropy);
-    fprintf(f, "# 0 4:3, 1 16:9, 2 16:10, 3 21:9, 5 match the window (at most 21:9)\n");
-    fprintf(f, "aspect=%d\n", s.aspect == Aspect::Window ? 5 : int(s.aspect));
+    fprintf(f, "# 0 4:3, 1 16:9, 2 16:10, 3 21:9, 5 match the window (at most 21:9), 6 48:9 (three screens)\n");
+    fprintf(f, "aspect=%d\n", s.aspect == Aspect::Window ? 5 : s.aspect == Aspect::R48_9 ? 6 : int(s.aspect));
     fprintf(f, "fps=%d\n", s.fps);
     fprintf(f, "show_fps=%d\n", s.showFps);
     fprintf(f, "# a generic shader draws objects whose own shader is still compiling (no pop-in)\n");
@@ -365,6 +366,7 @@ const char* aspectName(Aspect a) {
     case Aspect::R16_10: return "16:10";
     case Aspect::R21_9: return "21:9 ultrawide";
     case Aspect::Window: return "Match window";
+    case Aspect::R48_9: return "48:9 (three screens)";
     default: return "?";
     }
 }
@@ -426,14 +428,17 @@ float resolutionScale(Resolution r) {
 }
 
 float maxAspect() {
-    static const float v = [] {
+    static const float forced = [] {
         const char* e = getenv("R2_MAX_ASPECT");
         const float a = e ? float(atof(e)) : 0.f;
-        if (!(a >= 4.f / 3.f && a <= 6.f)) return kMaxAspect;
+        if (!(a >= 4.f / 3.f && a <= 6.f)) return 0.f;
         logf("config", "R2_MAX_ASPECT: renders up to %.4f (test only; %.4f otherwise)", a, kMaxAspect);
         return a;
     }();
-    return v;
+    if (forced > 0.f) return forced;
+    // The three-screen choice is the only one past 21:9; every other one keeps the limit (a window
+    // wider than 21:9 gets bars at the sides).
+    return s_settings.aspect == Aspect::R48_9 ? 48.f / 9.f : kMaxAspect;
 }
 
 float aspectValue(Aspect a) {
@@ -450,6 +455,7 @@ float aspectValue(Aspect a) {
     case Aspect::R16_9: return 16.f / 9.f;
     case Aspect::R16_10: return 16.f / 10.f;
     case Aspect::R21_9: return 64.f / 27.f;  // 2560x1080 / 3440x1440 class panels
+    case Aspect::R48_9: return 48.f / 9.f;   // three 16:9 screens side by side (5760x1080)
     case Aspect::Window: return -1.f;
     default: return 4.f / 3.f;  // the game's own aspect, pillarboxed in a wider window
     }
