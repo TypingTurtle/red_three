@@ -36,3 +36,6 @@
 7f3b7324 GfxFifoSetup            # (FIFO size r3): the front end's new GX FIFO; hands the boot FIFO's memory to the VM (0x80007754)
 # Map cells under the view (the versus crash at 21:9)
 7f35f294 TileCellNext             # (column out r3, row out r4, ..., view r8): the next map cell of the view's frustum outline rasterised over the map (span table at view +0xD0); 0 when done. Its only call is in the per-frame cell loop 0x7F35DEF0 (map descriptor r21: +0x30 width, +0x34 height, +0x38 one tile type byte a cell, 31 none; type records 0x58 bytes at [[r13-0x6B0C]+4], their count at [r13-0x6B0C]+0)
+# GPU ring (issue #9: the 0.3.2 fix)
+8000aab0 GpuRingCreate            # (size r3): the level's GPU ring (from 0x7F313448 at 0x7F3136F8, size from the level descriptor +0x90): a 0x78-byte object (0x80004968) and the buffer from the main heap (0x80004330, flags 6): +0x34 base, +0x40 = +0x44 = size, reset by 0x8000A744 (+0x38 = +0x3C = base); the object at r13-0x7FE0. Reservations: 0x8000A2D4; the last bytes lent out by 0x8000A7A4
+8000ab4c GpuRingDestroy           # (none): frees +0x34 (0x80004B68) and the object (0x800049B0), clears r13-0x7FE0; from the level's end 0x7F315D54

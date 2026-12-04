@@ -82,6 +82,8 @@ static void hudEdgesFrame() {
 // DMA store that starts inside the ring is cut at the ring's end (what lies past it is the
 // heap's, never the stream's): the ring itself keeps the game's behavior. The ring object is the
 // game's (r13 - 0x7FE0, made by 0x8000AAB0): +0x34 base, +0x44 size.
+// Since v0.3.2 the ring has room past its end for such a store (hle_GpuRingCreate below: a pad the
+// ring is never told about); this cut stays as the backstop, for stores past the pad.
 // R2_NO_RING_CLAMP=1 turns the cut off (tests: R2_TEST_RING_CLAMP below).
 // (The object lives in the VM heap: read only when its page is mapped, which never runs the
 // game's pager; otherwise the bounds last read, taken again at every retrace.)
@@ -91,19 +93,46 @@ static u32 s_ringLo = 0, s_ringHi = 0;
 // pool set up by 0x7F37DE2C: +0x40 shrinks by that much and the ring wraps there) until
 // 0x8000A824 takes them back (+0x40 = +0x44 again); +0x44 never changes.
 static u32 s_ringUseHi = 0;
+// Bytes past the ring's end (+0x44) that are the ring's but that it is never told about
+// (hle_GpuRingCreate: the 0.3.2 fix); a matrix stream's store that runs into them is let through.
+static u32 s_ringPad = 0;
+
+// Issue #9's fix (v0.3.2): the ring is made by 0x8000AAB0 (GpuRingCreate, from the level load
+// 0x7F313448 with the size in the level's descriptor +0x90) as a 0x78-byte object and a buffer of
+// that size from the main heap (0x80004330, flags 6); 0x8000AB4C (GpuRingDestroy) frees it. The
+// matrix stream flush stores a whole 4 KiB block before it checks that the stream is full, so a
+// store can run up to 0x1000 bytes past its reservation, and past the ring when the reservation is
+// the ring's last. R2_RING picks what the ring gets:
+//   ext (default): the ring lives in MEM1's extension (0x81800020, kMem1Ext: mapped, saved in
+//     states; no Rebel Strike code uses it otherwise), twice the level's size (R2_RING_SCALE=<n>),
+//     at most 8 MiB less a 0x4000-byte pad after its end that the ring is never told about. The
+//     game's own heap buffer shrinks to a 0x1000-byte stub, kept at kRingHdr + 0 so a save state
+//     carries it, and put back before the game frees it.
+//   pad: the ring stays in the heap, its buffer 0x1000 bytes longer than the ring is told.
+//   off: as v0.3.1 (the heap buffer at the game's size, stores cut at its end).
+// The header at kRingHdr (guest memory, so states carry it): +0 the stub (ext), +4 kRingMagic,
+// +8 the ring base it describes, +0xC the pad, +0x10 the game's size, +0x14 the mode.
+static constexpr u32 kRingHdr = 0x80000000u + kMem1Size, kRingExtBase = kRingHdr + 0x20u;
+static constexpr u32 kRingMagic = 0x52335247u;  // "R3RG"
+static constexpr u32 kRingExtPad = 0x4000u, kRingHeapPad = 0x1000u;
+enum RingMode : u32 { kRingOff = 0, kRingExt = 1, kRingPad = 2 };
 
 static bool ringBounds(u32& lo, u32& hi) {
     const u32 ring = rd32(kRingObjPtr);
     bool ok = false;
     if (ring && ((ring - 0x80000000u < kMem1Size - 0x48u) || (isVm(ring) && vmMapped(ring) && vmMapped(ring + 0x47)))) {
         const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44), use = rd32(ring + 0x40);
-        if (base - 0x80000000u < kMem1Size && !(base & 0x1F) && size && !(size & 0x7FF) && size <= kMem1Size) {
+        if (base - 0x80000000u < kMem1Mapped && !(base & 0x1F) && size && !(size & 0x7FF) && size <= kMem1Size) {
             s_ringLo = base & 0x01FFFFFFu, s_ringHi = s_ringLo + size;
             s_ringUseHi = use && use <= size ? s_ringLo + use : s_ringHi;
+            u32 pad = 0;
+            if (rd32(kRingHdr + 4) == kRingMagic && rd32(kRingHdr + 8) == base) pad = std::min(rd32(kRingHdr + 0xC), kRingExtPad);
+            if (s_ringHi + pad > kMem1Mapped) pad = kMem1Mapped - s_ringHi;
+            s_ringPad = pad;
             ok = true;
         }
     } else if (!ring) {
-        s_ringLo = s_ringHi = s_ringUseHi = 0;
+        s_ringLo = s_ringHi = s_ringUseHi = s_ringPad = 0;
     }
     lo = s_ringLo, hi = s_ringHi;
     return ok || s_ringHi;
@@ -116,8 +145,8 @@ static void ringLogFrame() {
     static int n = 0;
     if ((s_ringLo == lastLo && s_ringHi == lastHi && s_ringUseHi == lastUse) || n >= 40) return;
     n++;
-    logf("ring", "GPU ring %08X-%08X (%X bytes), in use to %08X%s", s_ringLo, s_ringHi, s_ringHi - s_ringLo, s_ringUseHi,
-         s_ringUseHi < s_ringHi ? " (its last bytes lent out: 0x8000A7A4)" : "");
+    logf("ring", "GPU ring %08X-%08X (%X bytes, pad %X), in use to %08X%s", s_ringLo, s_ringHi, s_ringHi - s_ringLo, s_ringPad,
+         s_ringUseHi, s_ringUseHi < s_ringHi ? " (its last bytes lent out: 0x8000A7A4)" : "");
     lastLo = s_ringLo, lastHi = s_ringHi, lastUse = s_ringUseHi;
 }
 
@@ -149,19 +178,31 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
         u32 res = 0;
         if (peekable(st + 0xC)) res = rd32(st + 0xC) & 0x01FFFFFFu;
         if (res >= lo && res < hi) {
-            const u32 end = s_ringUseHi > lo && s_ringUseHi <= hi ? s_ringUseHi : hi;
+            const bool lent = s_ringUseHi > lo && s_ringUseHi < hi;
+            const u32 end = lent ? s_ringUseHi : hi;
+            // (the pad past the ring's end takes what runs past it; the bytes lent out do not)
+            const u32 limit = lent ? end : hi + s_ringPad;
             if (p >= lo && p + bytes <= end) return bytes;
+            const bool mapped = peekable(st + 0x3C);
+            if (p >= lo && p + bytes <= limit) {
+                static int n = 0;
+                if (n++ < 20)
+                    logf("ring", "matrix stream %08X: store to %08X (%X bytes) runs %X bytes past the GPU ring's end %08X: "
+                         "absorbed by its pad (to %08X); stream reservation %08X-%08X, next %08X",
+                         st, mem, bytes, p + bytes - end, hi, limit, mapped ? rd32(st + 0xC) : 0,
+                         mapped ? rd32(st + 0x14) : 0, mapped ? rd32(st + 0x10) : 0);
+                return bytes;
+            }
             static int n = 0;
             if (n++ < 20) {
-                const bool mapped = peekable(st + 0x3C);
-                logf("ring", "matrix stream %08X: store to %08X (%X bytes) %s the GPU ring %08X-%08X (in use to %08X): %s; "
-                     "stream reservation %08X-%08X, next %08X, stride %d",
-                     st, mem, bytes, p >= end ? "starts past" : p < lo ? "starts before" : "runs past", lo, hi, end,
-                     p >= end || p < lo ? "dropped" : "cut", mapped ? rd32(st + 0xC) : 0, mapped ? rd32(st + 0x14) : 0,
+                logf("ring", "matrix stream %08X: store to %08X (%X bytes) %s the GPU ring %08X-%08X (in use to %08X, pad to %08X): "
+                     "%s; stream reservation %08X-%08X, next %08X, stride %d",
+                     st, mem, bytes, p >= limit ? "starts past" : p < lo ? "starts before" : "runs past", lo, hi, end, limit,
+                     p >= limit || p < lo ? "dropped" : "cut", mapped ? rd32(st + 0xC) : 0, mapped ? rd32(st + 0x14) : 0,
                      mapped ? rd32(st + 0x10) : 0, mapped ? s16(rd16(st + 8)) : 0);
             }
-            if (p >= end || p < lo) return 0;
-            return end - p;
+            if (p >= limit || p < lo) return 0;
+            return limit - p;
         }
         // a sub-stream (its own heap block, 0x7F3A985C): reported only, if it ever leaves its slot
         if (g_heapCheck && peekable(st + 0x14)) {
@@ -174,15 +215,22 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
         return bytes;
     }
     if (p < lo || p >= hi || p + bytes <= hi) return bytes;
+    if (p + bytes <= hi + s_ringPad) {
+        static int n = 0;
+        if (n++ < 20)
+            logf("ring", "locked cache DMA store to %08X (%X bytes) runs %X bytes past the GPU ring's end %08X: absorbed by its pad",
+                 mem, bytes, p + bytes - hi, hi);
+        return bytes;
+    }
     static int n = 0;
     if (n++ < 5)
-        logf("ring", "locked cache DMA store to %08X (%X bytes) cut at the GPU ring's end %08X (%X bytes past it dropped)",
-             mem, bytes, hi, p + bytes - hi);
-    return hi - p;
+        logf("ring", "locked cache DMA store to %08X (%X bytes) cut at the GPU ring's pad end %08X (%X bytes past it dropped)",
+             mem, bytes, hi + s_ringPad, p + bytes - hi - s_ringPad);
+    return hi + s_ringPad - p;
 }
 
 // R2_TEST_RING_CLAMP=1 (tests): once the ring exists, a 128-line locked cache store is issued to
-// 0x20 bytes before its end (as the game's 0x7F3A9570 does), with the ring's last 0x20 bytes and
+// 0x20 bytes before its end (its pad's end when it has one) (as the game's 0x7F3A9570 does), with the ring's last 0x20 bytes and
 // the 0x1000 bytes after it saved and put back; logs "ring clamp test: PASS" when the memory
 // past the ring's end is unchanged (with R2_NO_RING_CLAMP=1 the same test shows the overrun).
 static void ringClampTestFrame() {
@@ -194,8 +242,12 @@ static void ringClampTestFrame() {
     static int wait = 0;
     if (wait++ < 120) return;  // (a couple of seconds into the mission: the ring in use)
     done = true;
+    hi += s_ringPad;  // (what the clamp lets through: the ring and its pad, hle_GpuRingCreate)
     u8* end = physPtr(hi - 0x20, 0x1020);
-    if (!end) return;
+    if (!end) {
+        logf("test", "ring clamp test: no memory past the ring's pad end %08X to test with", hi);
+        return;
+    }
     u8 saved[0x1020];
     memcpy(saved, end, sizeof saved);
     memset(end + 0x20, 0x5A, 0x1000);  // a pattern past the end, to see whether it is written
@@ -209,6 +261,132 @@ static void ringClampTestFrame() {
     mtspr(c, 922, u);
     mtspr(c, 923, l & ~3u);  // (no trigger)
     logf("test", "ring clamp test (ring %08X-%08X): %s", lo, hi, untouched ? "PASS: nothing written past the ring's end" : "FAIL: the store ran past the ring's end");
+}
+
+// The ring's mode (R2_RING: ext, the default; pad; off) and R2_RING_SCALE (ext: the ring's size as
+// a multiple of the level's, 1 to 4, default 2)
+static RingMode ringMode() {
+    static const RingMode m = [] {
+        const char* e = getenv("R2_RING");
+        if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) return kRingOff;
+        if (e && !strcmp(e, "pad")) return kRingPad;
+        return kRingExt;
+    }();
+    return m;
+}
+static double ringScale() {
+    static const double s = [] {
+        const char* e = getenv("R2_RING_SCALE");
+        const double v = e ? atof(e) : 2.0;
+        return v >= 1.0 && v <= 4.0 ? v : 2.0;
+    }();
+    return s;
+}
+
+// 0x8000AAB0 (size r3), from the level load 0x7F313448 (0x7F3136F8). Run with interrupts off
+// (the original turns them on again at its end, and installs the ring's GX callback 0x8000AA84).
+void hle_GpuRingCreate(Ctx& c) {
+    const u32 lr = c.lr, size = c.r[3];
+    RingMode mode = ringMode();
+    if (size == 0 || size > kMem1Size / 2 || (size & 0x1F)) mode = kRingOff;  // (not a size this fix knows)
+    u32 ringSize = size;
+    if (mode == kRingExt) {
+        constexpr u32 kCap = (kMem1Ext - 0x20u - kRingExtPad) & ~0x7FFu;
+        ringSize = std::min<u32>(u32(double(size) * ringScale()) & ~0x7FFu, kCap);
+        if (ringSize < size) mode = kRingPad;  // (cannot happen with Rebel Strike's sizes)
+    }
+    c.lr = lr;
+    f_80022F20(c);  // OSDisableInterrupts
+    const u32 msr = c.r[3];
+    wr32(kRingHdr + 4, 0);  // (the header describes no ring until it is set below)
+    c.r[3] = mode == kRingExt ? 0x1000u : mode == kRingPad ? size + kRingHeapPad : size;
+    c.lr = lr;
+    f_8000AAB0_orig(c);
+    // (the object is the game's, in MEM1 or its virtual memory: read and written as its code does,
+    // on the game thread)
+    const u32 ring = rd32(c.r[13] - 0x7FE0u);
+    const bool ringOk = ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring);
+    u32 base = ringOk ? rd32(ring + 0x34) : 0, pad = 0;
+    if (!ringOk || !base) {
+        logf("ring", "GPU ring not made (object %08X, buffer %08X, %s): left as it is", ring, base,
+             mode == kRingExt ? "ext" : mode == kRingPad ? "pad" : "off");
+        mode = kRingOff;
+    } else if (mode == kRingExt) {
+        // the ring as 0x8000A744 resets it, at the new base (+0x2C/+0x30 are 0 already)
+        wr32(kRingHdr + 0, base);  // the stub the game's heap gave (hle_GpuRingDestroy)
+        base = kRingExtBase, pad = kRingExtPad;
+        wr32(ring + 0x34, base);
+        wr32(ring + 0x38, base);
+        wr32(ring + 0x3C, base);
+        wr32(ring + 0x40, ringSize);
+        wr32(ring + 0x44, ringSize);
+        // (the bytes the ring and its pad start with, as a fresh heap block: no stale data)
+        if (u8* h = physPtr(base & 0x01FFFFFFu, ringSize + pad)) memset(h, 0, ringSize + pad);
+    } else if (mode == kRingPad) {
+        pad = kRingHeapPad;
+        wr32(ring + 0x40, size);
+        wr32(ring + 0x44, size);
+        wr32(kRingHdr + 0, 0);
+    }
+    if (mode != kRingOff) {
+        wr32(kRingHdr + 8, base);
+        wr32(kRingHdr + 0xC, pad);
+        wr32(kRingHdr + 0x10, size);
+        wr32(kRingHdr + 0x14, mode);
+        wr32(kRingHdr + 4, kRingMagic);
+    }
+    c.r[3] = msr;
+    c.lr = lr;
+    f_80022F48(c);  // OSRestoreInterrupts
+    c.lr = lr;
+    const u32 end = base + (mode == kRingOff ? size : mode == kRingPad ? size : ringSize);
+    static int logged = 0;
+    if (logged++ < 64) {
+        char stub[40] = "";
+        if (mode == kRingExt) snprintf(stub, sizeof stub, ", heap stub %08X+1000", rd32(kRingHdr));
+        logf("ring", "GPU ring %08X-%08X (%s, game size %X); pad %X after it%s", base, end,
+             mode == kRingExt ? "ext" : mode == kRingPad ? "pad" : "off", size, pad, stub);
+    }
+}
+
+// 0x8000AB4C, from the level's end (0x7F315D54): the game frees +0x34, so it gets the heap stub
+// back first when the ring is in the extension (whatever R2_RING says now: a state saved with it).
+void hle_GpuRingDestroy(Ctx& c) {
+    const u32 lr = c.lr;
+    f_80022F20(c);  // OSDisableInterrupts (the original's own turn them off and back to off)
+    const u32 msr = c.r[3];
+    const u32 ring = rd32(c.r[13] - 0x7FE0u);
+    bool freeBuffer = true;
+    if ((ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring)) && rd32(ring + 0x34) == kRingExtBase) {
+        const u32 stub = rd32(kRingHdr);
+        if (rd32(kRingHdr + 4) == kRingMagic && rd32(kRingHdr + 8) == kRingExtBase && stub - 0x80000000u < kMem1Size) {
+            wr32(ring + 0x34, stub);
+        } else {
+            // (no stub to give back: the original without its free of the buffer, never the
+            // extension's address to the game's heap; the stub's 0x1000 bytes stay lost)
+            logf("ring", "GPU ring in the extension without its heap stub (header %08X %08X): buffer not freed",
+                 rd32(kRingHdr + 4), stub);
+            freeBuffer = false;
+        }
+    }
+    wr32(kRingHdr + 4, 0);
+    wr32(kRingHdr, 0);
+    if (freeBuffer) {
+        c.lr = lr;
+        f_8000AB4C_orig(c);
+    } else {
+        c.r[3] = 0, c.lr = 0x8000AB78u;
+        f_7F637E20(c);  // (the GX callback off)
+        c.r[3] = 0, c.lr = 0x8000AB80u;
+        f_80021D04(c);
+        c.r[3] = ring, c.lr = 0x8000AB90u;
+        f_800049B0(c);  // the object
+        wr32(c.r[13] - 0x7FE0u, 0);
+    }
+    c.r[3] = msr;
+    c.lr = lr;
+    f_80022F48(c);  // OSRestoreInterrupts
+    c.lr = lr;
 }
 
 // Crash in versus "Death Star Rampage" with the wide view at 21:9 ("guest read of unmapped

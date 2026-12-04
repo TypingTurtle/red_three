@@ -64,3 +64,8 @@ hle     TileCellNext
 hle     PSMTXConcat
 hle     PSMTXMultVec
 hle     Mtx43ToMtxScaled
+
+# Issue #9 (v0.3.2): the level's GPU ring is made in MEM1's extension, larger and with a pad past
+# its end that the matrix streams' 4 KiB stores may run into (R2_RING=ext|pad|off, hle_game_glre64.cpp)
+hle     GpuRingCreate
+hle     GpuRingDestroy
