@@ -1950,7 +1950,7 @@ void pageDisc() {
         drawText(dl, s_fontBig ? s_fontBig : s_font, 30.f * s_ui, ImVec2(tx, p.y + 14.f * s_ui), ready ? kGold : kAmber,
                  title, 3.f * s_ui);
         const std::string line1 = ready ? s_discWhat
-                                  : s_discPath.empty() ? std::string("Choose your Rogue Leader disc image below.")
+                                  : s_discPath.empty() ? std::string(gameText("Choose your Rogue Leader disc image below."))
                                                        : s_discProblem;
         const float px1 = ImGui::GetFontSize() * 0.8f, px2 = ImGui::GetFontSize() * 0.7f;
         dl->AddText(ImGui::GetFont(), px1, ImVec2(tx, p.y + 56.f * s_ui), kText,
@@ -1960,8 +1960,8 @@ void pageDisc() {
         ImGui::Dummy(ImVec2(w, h + 6.f * s_ui));
     }
     const std::string message = !s_discError.empty() ? s_discError
-                                : s_discChanged     ? std::string("Red Two starts with this disc from the next start "
-                                                                  "(Back to launcher restarts now).")
+                                : s_discChanged     ? std::string(gameText("Red Two starts with this disc from the next start "
+                                                                           "(Back to launcher restarts now)."))
                                                     : s_discNote;
     if (!message.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, vec(!s_discError.empty() ? kAmber : kHolo));
@@ -2056,8 +2056,13 @@ void pageBrowse(settings::Settings& s) {
         ImGui::PushID(int(i));
         // (the help is discProblem's sentence or the disc's own name: renaming Rogue Leader in it
         // would turn the Rogue Leader warning into nonsense)
+        static const std::string okTag = [] {  // the game's name in capitals ("REBEL STRIKE")
+            std::string t = game::kGame.title;
+            for (auto& ch : t) ch = char(toupper(static_cast<unsigned char>(ch)));
+            return t;
+        }();
         const bool picked =
-            folderRow(e.name.c_str(), e.ok ? "ROGUE LEADER" : "NOT THIS ONE", e.help.c_str(), e.ok ? kAmber : kDim, true);
+            folderRow(e.name.c_str(), e.ok ? okTag.c_str() : "NOT THIS ONE", e.help.c_str(), e.ok ? kAmber : kDim, true);
         ImGui::PopID();
         if (picked && discChoose(e.path)) {
             browseClose();
