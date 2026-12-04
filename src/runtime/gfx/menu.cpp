@@ -594,9 +594,10 @@ const char* gameText(const char* s) {
 
 void bodyFont(float px) { ImGui::SetWindowFontScale(px / kFontPx); }
 
-bool rowBegin(const char* text, const char* help) {
+// literalHelp: a description that already names the right game (discProblem's), kept as is
+bool rowBegin(const char* text, const char* help, bool literalHelp = false) {
     text = gameText(text);
-    help = gameText(help);
+    if (!literalHelp) help = gameText(help);
     const int idx = s_row++;
     int& selRow = s_rowSel[s_section];
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1781,10 +1782,10 @@ void browseClose() {
 }
 
 // a full-width row: a name (shortened to fit) and a tag at the right; true when picked
-bool folderRow(const char* text, const char* tag, const char* help, ImU32 tagCol = kText) {
+bool folderRow(const char* text, const char* tag, const char* help, ImU32 tagCol = kText, bool literalHelp = false) {
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float rowW = ImGui::GetContentRegionAvail().x, h = ImGui::GetFrameHeight();
-    const bool sel = rowBegin("", help);
+    const bool sel = rowBegin("", help, literalHelp);
     ImGui::SetCursorScreenPos(p);
     ImGui::PushID(text);
     const bool clicked = ImGui::InvisibleButton("##folder", ImVec2(rowW, h));
@@ -2053,8 +2054,10 @@ void pageBrowse(settings::Settings& s) {
         const BrowseEntry& e = s_browseList[i];
         if (!e.file) continue;
         ImGui::PushID(int(i));
+        // (the help is discProblem's sentence or the disc's own name: renaming Rogue Leader in it
+        // would turn the Rogue Leader warning into nonsense)
         const bool picked =
-            folderRow(e.name.c_str(), e.ok ? "ROGUE LEADER" : "NOT THIS ONE", e.help.c_str(), e.ok ? kAmber : kDim);
+            folderRow(e.name.c_str(), e.ok ? "ROGUE LEADER" : "NOT THIS ONE", e.help.c_str(), e.ok ? kAmber : kDim, true);
         ImGui::PopID();
         if (picked && discChoose(e.path)) {
             browseClose();
