@@ -210,6 +210,7 @@ void touchDraw();
 bool touchApply(void* padStatus);
 void setHudAnchoring(bool on);  // gfx/menu.cpp: widescreen HUD pieces at the screen edges (in flight)
 u32 lastFrameDraws();  // gfx/gx_bridge.cpp: draws in the last presented frame (a movie: one or two)
+float movieCenterAbove();  // gfx/gx_bridge.cpp: a movie is shown at 16:9 in windows wider than this (0: none)
 u32 widenedAspects(float* out, u32& count);  // gfx/menu.cpp: the list (at most 8) and its generation
 u32 widenedAspectsGen();
 void noteWidenedAspect(float aspect, bool deferred = false);  // gfx/menu.cpp: a projection aspect a camera was widened to (deferred: Aurora gets it at the next frame boundary; for game-thread hooks mid-frame)

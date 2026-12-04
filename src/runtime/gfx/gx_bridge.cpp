@@ -86,6 +86,7 @@ bool s_dumpVpStarted = false;
 u64 s_vblanks = 0;    // retraces seen (R2_GX_SKIP windows)
 u32 s_frameDraws = 0;  // draws so far in this presented frame (R2_GX_SKIP i<from>-<to>)
 bool s_movieInFrame = false;  // a movie quad was drawn in this frame (movieCenterFrame)
+float s_movieCenterAbove = 0.f;  // movieCenterFrame: the window aspect frames are centered above (0: not now)
 std::atomic<u32> s_lastFrameDraws{0};  // the last presented frame's (lastFrameDraws)
 bool s_topCopied = false;  // this frame already has a display copy at the XFB's first line
 // The last XFB shown, which also holds a texture copy of its picture (see the display copies):
@@ -2037,6 +2038,7 @@ void movieCenterFrame() {
     else if (moviePlaying()) center = true;
     if (center == sent) return;
     sent = center;
+    s_movieCenterAbove = center ? above : 0.f;
     logf("wide", "%s", center ? "movie frame: shown at 16:9 in the middle (windows wider than R2_MOVIE_CENTER_MIN)"
                               : "frame full width again (no movie)");
     aur(GX_AURORA_SET_PRESENT_ASPECT);
@@ -3566,6 +3568,7 @@ bool replayedBp(u32 reg) {
 
 void gpuDrain() { gpSync(); }
 u32 lastFrameDraws() { return s_lastFrameDraws.load(std::memory_order_relaxed); }
+float movieCenterAbove() { return s_movieCenterAbove; }
 
 // Before a save state: what the game's texture copies hold, read back into guest memory. They
 // live only on the GPU here (the hardware writes them to memory), and some are made once - in

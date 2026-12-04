@@ -3426,7 +3426,11 @@ void menuDraw() {
         const char* text = "HOLD B TO SKIP";
         const float px = 22.f * ui;
         const float tw = textWidth(s_font, px, text, 6.f * ui);
-        const ImVec2 at(io.DisplaySize.x - tw - 40.f * ui, io.DisplaySize.y - px - 46.f * ui);
+        // (a movie shown at 16:9 in the middle of a wider window: at its corner, not the window's)
+        float right = io.DisplaySize.x;
+        if (const float above = movieCenterAbove(); above > 0.f && io.DisplaySize.x > above * io.DisplaySize.y)
+            right = (io.DisplaySize.x + io.DisplaySize.y * 16.f / 9.f) * 0.5f;
+        const ImVec2 at(right - tw - 40.f * ui, io.DisplaySize.y - px - 46.f * ui);
         drawText(fg, s_font, px, at, alpha(kGold, 230), text, 6.f * ui, alpha(kAmber, 40));
         const float y = at.y + px + 8.f * ui;
         fg->AddRectFilled(ImVec2(at.x, y), ImVec2(at.x + tw, y + 3.f * ui), alpha(kGold, 60));
