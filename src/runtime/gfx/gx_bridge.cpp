@@ -1735,6 +1735,16 @@ bool widePictureDraw() {
 // the screen sits there whatever the ship or cockpit placement. A model inside the near plane or
 // farther than 1 (no cockpit part, for example a menu's 3D) gives no screen: the picture is
 // drawn as before. So does a picture with no 3D after it, and the sight's first frame.
+// Not on the z = 0 plane itself but a little in front of it (model z -0.0039, 0.2357 here): the
+// top and bottom arms' tubes (y +-0.0815, radius 0.007) dip below the frame's inner edge and
+// over the picture's top and bottom rows where they are 0.2366 deep or more (model z -0.0031),
+// right at the plane, so a screen at 0.24 left them showing: a light sliver with a dark notch
+// along the picture's top and bottom edges from the left corners (Sam, 5120x2160,
+// gx_frame_13110 #6350-#6368 over picture #6346; about a pixel at the GameCube's 224 lines, 6 at
+// 2160). The frame itself (#6370-#6411) lies between model z -0.0168 and -0.0047 (0.2348), and the
+// buttons in front of that, so they stay in front. The arm ends behind (0.248 deep and more)
+// stay hidden.
+constexpr float kWideScreenModelZ = -0.0039f;
 bool s_widePictureNow = false;  // this draw is a widened picture (screenSpace2D)
 bool s_perspKnown = false;      // the last perspective projection's depth terms
 float s_perspP4 = 0.f, s_perspP5 = 0.f;
@@ -1803,7 +1813,8 @@ void screenSpace2D() {
         s_widePictureAwait = false;
         const u32 m = (s_cpMtxA & 0x3F) * 4;
         if (m + 12 <= 256) {
-            s_wideFrameDist = -s_xfMtx[m + 11];
+            // (the view depth of the model's point (0, 0, kWideScreenModelZ): -(m10 z + m11))
+            s_wideFrameDist = -(s_xfMtx[m + 10] * kWideScreenModelZ + s_xfMtx[m + 11]);
             s_wideFrameDistFrame = s_frames;
         }
     }
