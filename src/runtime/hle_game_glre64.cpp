@@ -283,6 +283,8 @@ static double ringScale() {
     return s;
 }
 
+static void spanLevelReport();  // (below: the map span table's rows this level)
+
 // 0x8000AAB0 (size r3), from the level load 0x7F313448 (0x7F3136F8). Run with interrupts off
 // (the original turns them on again at its end, and installs the ring's GX callback 0x8000AA84).
 void hle_GpuRingCreate(Ctx& c) {
@@ -353,6 +355,7 @@ void hle_GpuRingCreate(Ctx& c) {
 // back first when the ring is in the extension (whatever R2_RING says now: a state saved with it).
 void hle_GpuRingDestroy(Ctx& c) {
     const u32 lr = c.lr;
+    spanLevelReport();
     f_80022F20(c);  // OSDisableInterrupts (the original's own turn them off and back to off)
     const u32 msr = c.r[3];
     const u32 ring = rd32(c.r[13] - 0x7FE0u);
@@ -400,11 +403,35 @@ void hle_GpuRingDestroy(Ctx& c) {
 // (0x8126DEC0) lay in the view object, whose frustum corner 1.0f was then followed as a pointer.
 // The iterator now passes over cells outside the map (as cells of type 31, which the loop
 // skips); in the map nothing changes. R2_NO_CELL_CLAMP=1 turns it off.
+static double displayAspectNow();  // (below: the aspect setGameAspect gave)
 static constexpr u32 kTileLoopRet = 0x7F35E2A0u;  // (the iterator's only call, in 0x7F35DEF0)
+// The map span table's use this level (hle_ViewMapRows, spanLevelReport)
+static s32 s_spanPeak = 0, s_spanRoom = 0, s_spanGameRoom = 0;
+static u32 s_spanExtra = 0;
+static bool s_spanLevel = false;
 void hle_TileCellNext(Ctx& c) {
     static const bool off = envFlag("R2_NO_CELL_CLAMP");
     const u32 map = c.r[21];  // (the loop's map descriptor, kept in r21 across the call)
     auto readable = [](u32 a) { return a - 0x80000000u < kMem1Size - 0x40u || (isVm(a) && vmMapped(a) && vmMapped(a + 0x3B)); };
+    // The view's span table (+0xD0: a min/max column pair per row) has room for +0xCC rows, worked
+    // out when the level loads from the game's own field of view (0x7F35CCE4 via 0x7F20C4CC, made
+    // larger by hle_ViewMapRows). The rasteriser (0x7F35D950) writes +0xC8 + 1 rows with no check
+    // against it, so a widened view whose outline crosses more rows writes the pairs past the
+    // table, into what the level's block keeps after it (the 48:9 crash: a column pair
+    // -1809..1425, F8EF0591, as an object index). Logged here, after the fact (the rows are known
+    // by the time the cells are walked); the most rows a level used go to spanLevelReport.
+    if (const u32 view = c.r[8]; c.lr == kTileLoopRet && readable(view) && readable(view + 0xC8)) {
+        const s32 rows = s32(rd32(view + 0xC8)) + 1, room = s32(rd32(view + 0xCC));
+        if (rows > s_spanPeak && rows < 0x100000) s_spanPeak = rows;
+        static s32 most = 0;
+        static int logged = 0;
+        if (room > 0 && rows > room && rows > most && logged < 12) {
+            most = rows;
+            logged++;
+            logf("wide", "map span table of view %08X overflowed: %d rows for room for %d (display %.3f)", view, rows, room,
+                 displayAspectNow());
+        }
+    }
     if (off || c.lr != kTileLoopRet || !readable(map)) return f_7F35F294_orig(c);
     const s32 w = s32(rd32(map + 0x30)), h = s32(rd32(map + 0x34));
     if (w <= 0 || h <= 0 || w > 0x1000 || h > 0x1000) return f_7F35F294_orig(c);
@@ -422,6 +449,63 @@ void hle_TileCellNext(Ctx& c) {
         if (logged++ < 3)
             logf("wide", "map cell (%d, %d) outside the %dx%d map (%08X) passed over", col, row, w, h, map);
     }
+}
+
+// The 48:9 crash's cause (v0.3.2 fix): at level load 0x7F35CCE4 asks 0x7F20C4CC (ViewMapRows,
+// from 0x7F35CD98) how many map rows a view's outline can cross with the game's own field of
+// view, N, and sizes one heap block by it (0x80004330 at 0x7F35CE28, kept at r13-0x6B10): per
+// view 0x254 bytes, then each view's span table of 4N bytes (+0xD0; N at +0xCC) and two bitmaps.
+// The rasteriser 0x7F35D950 writes +0xC8 + 1 rows through +0xD0 and never reads +0xCC, and the
+// rows grow with the view's width (about 4x at 48:9), so a wide view wrote over the next view's
+// data. ViewMapRows' answer is made R2_SPAN_SCALE times larger (default 8; 1: as the game) for
+// that call only (its return 0x7F35CD9C): the block and every table grow with it. Its other
+// callers (0x7F358338, 0x7F361A0C) get the game's answer unless R2_SPAN_ALL=1.
+static constexpr u32 kSpanSizeRet = 0x7F35CD9Cu;
+static u32 spanScale() {
+    static const u32 s = [] {
+        const char* e = getenv("R2_SPAN_SCALE");
+        const int v = e ? atoi(e) : 8;
+        return u32(v >= 1 && v <= 32 ? v : 8);
+    }();
+    return s;
+}
+
+// once per level (its end, or the next level's load): the most rows a view's span table took
+static void spanLevelReport() {
+    if (!s_spanLevel) return;
+    s_spanLevel = false;
+    static int logged = 0;
+    if (logged++ < 64)
+        logf("wide", "span rows peak %d of room %d (game's room %d), block +%X bytes (display %.3f)", s_spanPeak, s_spanRoom,
+             s_spanGameRoom, s_spanExtra, displayAspectNow());
+}
+
+void hle_ViewMapRows(Ctx& c) {
+    const u32 lr = c.lr;
+    f_7F20C4CC_orig(c);
+    c.lr = lr;
+    static const bool all = envFlag("R2_SPAN_ALL");
+    const bool sizing = lr == kSpanSizeRet;
+    if (!sizing && !all) return;
+    const u32 n = c.r[3], scale = spanScale();
+    if (s32(n) <= 0 || n > 0x4000) {
+        static int logged = 0;
+        if (logged++ < 4) logf("wide", "map rows %d from 0x7F20C4CC (lr %08X): left as the game's", s32(n), lr);
+        return;
+    }
+    const u32 rows = n * scale;
+    c.r[3] = rows;
+    if (!sizing) return;
+    spanLevelReport();  // (a level that loads without the last one's end: its report first)
+    const u32 views = c.r[29];  // (0x7F35CCE4's view count, kept in r29 across the call)
+    s_spanLevel = true;
+    s_spanPeak = 0;
+    s_spanRoom = s32(rows), s_spanGameRoom = s32(n);
+    s_spanExtra = views && views <= 16 ? views * 4u * (rows - n) : 0;
+    static int logged = 0;
+    if (logged++ < 64)
+        logf("wide", "map span tables: room for %u rows a view (the game's %u x %u), %u views, block +%X bytes", rows, n, scale,
+             views, s_spanExtra);
 }
 
 // (diagnostic, R2_HEAP_CHECK=1) The game's main heap, a dlmalloc 2.7 (malloc_state at 0x8005FC64,
@@ -781,6 +865,7 @@ void hleFrame() {
 // likely one of its fixed-size per-frame buffers overflowing with the extra objects, as Rogue
 // Leader's terrain tables did (hle_game_gswe64.cpp). It was a 9th texgen: hle_GXSetTexCoordGen2 below.
 static std::atomic<float> s_displayAspect{4.f / 3.f};
+static double displayAspectNow() { return s_displayAspect.load(std::memory_order_relaxed); }
 
 void setGameAspect(double aspect) {
     const float previous = s_displayAspect.exchange(float(aspect), std::memory_order_relaxed);

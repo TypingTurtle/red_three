@@ -39,3 +39,5 @@
 # GPU ring (issue #9: the 0.3.2 fix)
 8000aab0 GpuRingCreate            # (size r3): the level's GPU ring (from 0x7F313448 at 0x7F3136F8, size from the level descriptor +0x90): a 0x78-byte object (0x80004968) and the buffer from the main heap (0x80004330, flags 6): +0x34 base, +0x40 = +0x44 = size, reset by 0x8000A744 (+0x38 = +0x3C = base); the object at r13-0x7FE0. Reservations: 0x8000A2D4; the last bytes lent out by 0x8000A7A4
 8000ab4c GpuRingDestroy           # (none): frees +0x34 (0x80004B68) and the object (0x800049B0), clears r13-0x7FE0; from the level's end 0x7F315D54
+# Map span tables (the 48:9 crash)
+7f20c4cc ViewMapRows              # (f1, f2: the view's field of view) -> r3: the map rows a view's outline can cross. From the level load 0x7F35CCE4 (0x7F35CD98: N rows of room a view, +0xCC, table at +0xD0 in the block at r13-0x6B10), 0x7F358338 and 0x7F361A0C

@@ -69,3 +69,7 @@ hle     Mtx43ToMtxScaled
 # its end that the matrix streams' 4 KiB stores may run into (R2_RING=ext|pad|off, hle_game_glre64.cpp)
 hle     GpuRingCreate
 hle     GpuRingDestroy
+
+# 48:9 crash (v0.3.2): the views' map span tables get room for the rows a wide view crosses
+# (R2_SPAN_SCALE, hle_game_glre64.cpp)
+hle     ViewMapRows
