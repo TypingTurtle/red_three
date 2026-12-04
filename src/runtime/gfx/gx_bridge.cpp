@@ -2032,10 +2032,14 @@ void movieCenterFrame() {
     }();
     static bool sent = false;
     if (above <= 0.f) return;
+    // Only while the game streams a movie (hleFrame's "movie playing"): the menus' animated
+    // backgrounds are drawn as the same I8-plane quad and must stay full width (Sam, Dec 3 23:26).
+    const bool playing = moviePlaying();
     bool center = sent;
-    if (s_movieInFrame) center = true;
+    if (!playing) center = false;
+    else if (s_movieInFrame) center = true;
     else if (s_frameDraws > 2) center = false;
-    else if (moviePlaying()) center = true;
+    else center = true;
     if (center == sent) return;
     sent = center;
     s_movieCenterAbove = center ? above : 0.f;
