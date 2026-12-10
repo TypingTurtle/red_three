@@ -1,0 +1,397 @@
+Wide effect maps: Rebel Strike's glow (bloom) halos keep the console's shape on a wide screen.
+The glow copies the picture (or a split-screen player's half) at half size, draws it into a
+128x112 map (128x56 for a half) in a scratch area, blurs it with 7 taps a texel apart (texture
+matrices offset by 1/128 across, then 1/112 down) and adds it back over the picture. The scratch
+area was drawn at one scale on both axes (0041), so on a widened target the wide picture was
+squeezed into the 4:3-shaped map and stretched back out: halos k times wider than tall (1.33x at
+16:9, 1.78x at 21:9, 4x at 48:9). A scratch area whose effect passes are drawn from the wide
+picture (learned at its copies) is now drawn f times wider (f = k; k / v in a letterboxed picture
+presented v times taller; only when f > 1), its copies are f times wider at the logical height
+(0059), and draws sampling such a map get their texture matrices' sideways offsets (1 0 0 t only)
+divided by f. The map still covers the whole wide picture. 4:3 and the HUD panels' halos are
+unchanged. R2_STRETCHED_GLOW=1: as before.
+
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 75deb0e..708c6e9 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -113,6 +113,7 @@ aurora::gx::GXState::CopyTextureRef* enclosing_copy(const void* dest, u32 width,
+ namespace aurora::gx {
+ void copy_tex(const void* dest, GXBool clear) noexcept {
+   const bool fromCopy = texture::take_small_pass_from_copy();
++  const bool fromWide = texture::take_small_pass_from_wide();
+   {
+     // remembered: draws into this rectangle (from the next frame on) render a texture
+     const auto& src = g_gxState.texCopySrc;
+@@ -133,6 +134,8 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+       const u32 slot = g_gxState.scratchRectNext++ % scratch.size();
+       scratch[slot] = src;
+       g_gxState.scratchDrawn[slot] = false;
++      g_gxState.scratchWide[slot] = false;
++      g_gxState.scratchWideDrawn[slot] = 0.f;
+       if (g_gxState.scratchCurrent == static_cast<s32>(slot)) {
+         g_gxState.scratchCurrent = -1; // (the slot's old area is gone)
+       }
+@@ -141,16 +144,31 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   }
+   // a render-to-texture pass drawn at one scale on both axes is read back at that scale
+   const bool uniform = uniform_copy_rect(g_gxState.texCopySrc);
++  // Wide effect maps (gx.cpp): a scratch area drawn f times wider than at one scale is read back so
++  s32 scratchSlot = -1;
++  for (size_t i = 0; i < g_gxState.scratchRects.size(); ++i) {
++    if (g_gxState.scratchRects[i] == g_gxState.texCopySrc) {
++      scratchSlot = static_cast<s32>(i);
++      break;
++    }
++  }
++  const float wide = scratchSlot >= 0 ? g_gxState.scratchWideDrawn[static_cast<size_t>(scratchSlot)] : 0.f;
++  if (scratchSlot >= 0 && fromCopy) {
++    // an effect pass: its next passes are drawn wider if this one was drawn from the wide picture
++    g_gxState.scratchWide[static_cast<size_t>(scratchSlot)] = fromWide;
++  }
+   if (clear) {
+     // the area is empty again: its next copy reads at one scale only if drawn at it (gx.cpp)
+     const auto& scratch = g_gxState.scratchRects;
+     for (size_t i = 0; i < scratch.size(); ++i) {
+       if (scratch[i] == g_gxState.texCopySrc) {
+         g_gxState.scratchDrawn[i] = false;
++        g_gxState.scratchWideDrawn[i] = 0.f;
+       }
+     }
+   }
+-  const auto rect = map_logical_scissor(g_gxState.texCopySrc, uniform ? 1 : 0);
++  const auto rect = wide > 1.f ? map_wide_copy_rect(g_gxState.texCopySrc, wide)
++                               : map_logical_scissor(g_gxState.texCopySrc, uniform ? 1 : 0);
+   u32 firstRow = 0;
+   auto* outer = enclosing_copy(dest, g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, g_gxState.texCopyFmt,
+                                firstRow);
+@@ -212,6 +230,25 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+       Log.info("effect copy {}x{} at ({}, {}): kept at its logical size", src.width, src.height, src.x, src.y);
+     }
+   }
++  if (wide > 1.f) {
++    // drawn f times wider (wide effect maps, gx.cpp): an effect map f times wider than the
++    // console's at its logical height, otherwise the area as drawn at the render resolution
++    if (nativeSmall && fromCopy && !is_depth_format(g_gxState.texCopyFmt) && src.width <= 160 && src.height <= 120) {
++      dstWidth = std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(g_gxState.texCopyDstWidth) * wide)), 1);
++      dstHeight = g_gxState.texCopyDstHeight;
++    } else {
++      dstWidth = static_cast<u32>(std::max(rect.width, 1));
++      dstHeight = static_cast<u32>(std::max(rect.height, 1));
++    }
++    static std::array<std::array<s32, 4>, 16> logged{};
++    static u32 count = 0;
++    const std::array<s32, 4> key{src.x, src.y, src.width, src.height};
++    if (count < logged.size() && std::find(logged.begin(), logged.begin() + count, key) == logged.begin() + count) {
++      logged[count++] = key;
++      Log.info("effect area {}x{} at ({}, {}): drawn from the wide picture, its map {:.2f} times wider ({}x{})",
++               src.width, src.height, src.x, src.y, wide, dstWidth, dstHeight);
++    }
++  }
+   const auto texCopyFmt = g_gxState.texCopyFmt;
+   const auto copy = texture::resolve_copy_texture({
+       .dest = dest,
+@@ -223,6 +260,17 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   current.width = g_gxState.texCopyDstWidth;
+   current.height = g_gxState.texCopyDstHeight;
+   current.pixelFormat = g_gxState.pixelFmt;
++  // Wide effect maps (gx.cpp): whether it shows the wide picture - an effect map drawn from it, or
++  // a copy of it at the target's own scales spanning most of the frame's width (the glow's copy of
++  // the picture or of a split-screen player's half; not the HUD panels' halos) - and for a map
++  // drawn f times wider, its users' sideways tap offsets 1 / f
++  if (scratchSlot >= 0 && fromCopy) {
++    current.wideSource = fromWide;
++  } else {
++    current.wideSource = !uniform && wide <= 1.f && !is_depth_format(texCopyFmt) &&
++                         static_cast<u32>(src.width) * 20 >= logical_fb_size().x * 9;
++  }
++  current.tapScale = wide > 1.f && fromCopy ? 1.f / wide : 1.f;
+ 
+   const auto clearColor = clear && g_gxState.colorUpdate;
+   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index e4a89b5..644efd9 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1480,6 +1480,10 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
+   if (g_gxState.scratchCurrent >= 0) {
+     // drawn at a scratch area's one scale: its next copy reads at that scale (uniform_copy_rect)
+     g_gxState.scratchDrawn[static_cast<size_t>(g_gxState.scratchCurrent)] = true;
++    // ...or that much wider (wide effect maps, gx.cpp): its copies read it so
++    if (g_gxState.scratchCurrentWide > 1.f) {
++      g_gxState.scratchWideDrawn[static_cast<size_t>(g_gxState.scratchCurrent)] = g_gxState.scratchCurrentWide;
++    }
+   }
+   draw_prim(prim, fmt, reader.read<u16>(), reader);
+ }
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index 8045a7e..3dd55af 100644
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -418,6 +418,120 @@ bool uniform_copy_rect(const gfx::ClipRect& rect) noexcept {
+   return true; // (no longer among the scratch areas: as before)
+ }
+ 
++// Red Three: wide effect maps. Rebel Strike's glow (bloom) copies the picture (or a split-screen
++// player's half) at half size, draws it into a 128x112 map (128x56 for a half) in a scratch area
++// at the frame's top left, blurs that with 7 taps a texel apart (texture matrices offset by
++// 1/128 across, then 1/112 down; separate passes and copies) and adds the map back over the
++// picture. The area was drawn at one scale on both axes (render-to-texture, patch 0041), so on a
++// widened target the whole wide picture was squeezed into the 4:3-shaped map and stretched back
++// out: every halo k times wider than tall (1.33x at 16:9, 1.78x at 21:9, 4x at 48:9; a playtester's 48:9
++// versus crops, gx_frame_27154). An area whose effect passes are drawn from the wide picture is
++// now drawn f times wider (f = k, or k / v in a letterboxed picture the presentation stretches v
++// times taller; only when f > 1), its copies are f times wider (still at the logical height,
++// patch 0059), and draws that sample such a map get the sideways offsets of their texture
++// matrices (a translation only: 1 0 0 t) divided by f, so the taps stay a texel apart. The halo
++// is the console's shape on the screen, and the map still covers the whole wide picture. 4:3, and
++// the HUD panels' halos (drawn from copies of the panels, not of the picture), are unchanged.
++// R2_STRETCHED_GLOW=1: as before (the map at one scale, halos stretched k times wider).
++bool wide_effect_maps() noexcept {
++  static const bool stretched = [] {
++    const char* e = std::getenv("R2_STRETCHED_GLOW");
++    return e && *e == '1';
++  }();
++  return !stretched && g_gxState.viewportPolicy != AURORA_VIEWPORT_NATIVE && !gfx::is_offscreen();
++}
++
++float scratch_wide_factor(size_t slot) noexcept {
++  if (slot >= g_gxState.scratchWide.size() || !g_gxState.scratchWide[slot] || !wide_effect_maps()) {
++    return 1.f;
++  }
++  float scaleX = 1.f, scaleY = 1.f;
++  if (!target_scales(scaleX, scaleY) || scaleY <= 0.f) {
++    return 1.f;
++  }
++  float f = scaleX / scaleY;
++  // a letterboxed picture is presented v times taller (letterboxFill: letterbox_factor in
++  // command_processor.cpp): its pixels' own aspect on the screen
++  const auto& s = g_gxState;
++  if (s.letterboxFill && s.xfbHeight != 0) {
++    const float logicalHeight = static_cast<float>(logical_fb_size().y);
++    const float lines = static_cast<float>(s.xfbHeight);
++    if (lines < logicalHeight * 0.85f) {
++      f *= lines / logicalHeight;
++    }
++  }
++  return f > 1.01f ? std::min(f, 8.f) : 1.f;
++}
++
++gfx::ClipRect map_wide_copy_rect(const gfx::ClipRect& logicalRect, float f) noexcept {
++  float scaleX = 1.f, scaleY = 1.f;
++  if (!target_scales(scaleX, scaleY)) {
++    return map_logical_scissor(logicalRect, 1);
++  }
++  const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
++  // the place on each axis's own scale, the size at one scale, f times wider (map_logical_viewport)
++  const float uniform = std::min(scaleX, scaleY);
++  const float left = static_cast<float>(logicalRect.x) * scaleX;
++  const float top = static_cast<float>(logicalRect.y) * scaleY;
++  const float right = left + static_cast<float>(logicalRect.width) * uniform * f;
++  const float bottom = top + static_cast<float>(logicalRect.height) * uniform;
++  const auto l = std::clamp(static_cast<int32_t>(std::floor(left)), 0, static_cast<int32_t>(targetWidth));
++  const auto t = std::clamp(static_cast<int32_t>(std::floor(top)), 0, static_cast<int32_t>(targetHeight));
++  const auto r = std::clamp(static_cast<int32_t>(std::ceil(right)), l, static_cast<int32_t>(targetWidth));
++  const auto b = std::clamp(static_cast<int32_t>(std::ceil(bottom)), t, static_cast<int32_t>(targetHeight));
++  return {.x = l, .y = t, .width = r - l, .height = b - t};
++}
++
++const std::array<Mat3x4<float>, MaxTexMtx>& draw_tex_mtxs(const ShaderInfo& info) noexcept {
++  static std::array<Mat3x4<float>, MaxTexMtx> out;
++  std::array<float, MaxTexCoord> scale;
++  scale.fill(1.f);
++  bool any = false;
++  for (u32 i = 0; i < g_gxState.numTevStages && i < MaxTevStages; ++i) {
++    const auto& st = g_gxState.tevStages[i];
++    if (st.texCoordId == GX_TEXCOORD_NULL || st.texMapId == GX_TEXMAP_NULL) {
++      continue;
++    }
++    const auto tc = static_cast<u32>(st.texCoordId) & 7;
++    const auto map = static_cast<u32>(st.texMapId) & 7;
++    const auto it = g_gxState.copyTextures.find(g_gxState.loadedTextures[map].data);
++    if (it != g_gxState.copyTextures.end() && it->second.tapScale < 1.f) {
++      scale[tc] = it->second.tapScale;
++      any = true;
++    }
++  }
++  if (!any) {
++    return g_gxState.texMtxs;
++  }
++  out = g_gxState.texMtxs;
++  // XF rows 30-59 (GX_TEXMTX0 on) in order, 3 a matrix; a texgen's matrix may start at any row
++  const auto rowAt = [](u32 n) -> Vec4<float>& {
++    auto& m = out[n / 3];
++    return n % 3 == 0 ? m.m0 : n % 3 == 1 ? m.m1 : m.m2;
++  };
++  std::array<bool, MaxTexMtx * 3> done{};
++  for (u32 tc = 0; tc < MaxTexCoord; ++tc) {
++    const auto& t = g_gxState.tcgs[tc];
++    if (scale[tc] >= 1.f || t.type != GX_TG_MTX2x4 || t.src < GX_TG_TEX0 || t.src > GX_TG_TEX7 ||
++        info.indexAttr.test(GX_VA_TEX0MTXIDX + tc)) {
++      continue;
++    }
++    const auto r = static_cast<u32>(t.mtx);
++    if (r < GX_TEXMTX0 || r >= GX_IDENTITY || done[r - GX_TEXMTX0]) {
++      continue;
++    }
++    auto& row = rowAt(r - GX_TEXMTX0); // the matrix's first row: s
++    // only an offset: s' = s + t (the blur's taps); scales and turns (a zoom blur) are as drawn
++    if (row[0] != 1.f || row[1] != 0.f || std::abs(row[2] + row[3]) > 0.5f) {
++      continue;
++    }
++    done[r - GX_TEXMTX0] = true;
++    row[2] *= scale[tc];
++    row[3] *= scale[tc];
++  }
++  return out;
++}
++
+ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
+     return logicalViewport;
+@@ -434,6 +548,8 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
+   float left = logicalViewport.left * originX, top = logicalViewport.top * originY;
+   if (const auto* r = rtt_rect(logicalViewport)) {
+     scaleX = scaleY = std::min(scaleX, scaleY);
++    // an effect area drawn from the wide picture: f times wider (wide effect maps, above)
++    scaleX *= scratch_wide_factor(static_cast<size_t>(r - g_gxState.scratchRects.data()));
+     // It is the area's corner that keeps its place. The viewport's offset from that corner is
+     // part of the pass and takes the pass's scale: a caller that draws for a different viewport
+     // bias (Red Three: the SDK's 342 against 340 here, 2 pixels) moves the viewport by it and
+@@ -475,6 +591,13 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int unifo
+   if (uniform < 0) {
+     if (const auto* r = rtt_rect(g_gxState.logicalViewport)) {
+       scaleX = scaleY = std::min(scaleX, scaleY);
++      // (as the viewport was mapped: set_logical_viewport)
++      const auto slot = static_cast<s32>(r - g_gxState.scratchRects.data());
++      if (slot == g_gxState.scratchCurrent) {
++        scaleX *= std::max(g_gxState.scratchCurrentWide, 1.f);
++      } else {
++        scaleX *= scratch_wide_factor(static_cast<size_t>(slot));
++      }
+       // inside a render-to-texture area: from the area's corner, at the pass's scale (map_logical_viewport)
+       const auto rx = static_cast<float>(r->x), ry = static_cast<float>(r->y);
+       left = rx * originX + (static_cast<float>(logicalScissor.x) - rx) * scaleX;
+@@ -513,6 +636,9 @@ void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
+   // the scratch area this viewport draws at the area's one scale (as map_logical_viewport took it)
+   const auto* area = rtt_rect(viewport);
+   g_gxState.scratchCurrent = area != nullptr ? static_cast<s32>(area - g_gxState.scratchRects.data()) : -1;
++  // ...and how much wider than that it is drawn (wide effect maps): its copies read it so
++  const float wide = area != nullptr ? scratch_wide_factor(static_cast<size_t>(g_gxState.scratchCurrent)) : 1.f;
++  g_gxState.scratchCurrentWide = wide > 1.f ? wide : 0.f;
+   // the scissor follows the viewport's scale (one scale on both axes for render-to-texture)
+   set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
+   if (uniform_rtt_viewport(viewport)) {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index e0fb1b1..3f40f02 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -332,6 +332,11 @@ struct GXState {
+     u32 height = 0;
+     GXPixelFmt pixelFormat = GX_PF_RGB8_Z24;
+     uint64_t frame = 0; // texture::frame_count() when the whole texture was last copied
++    // Red Three (wide effect maps, gx.cpp): the copy shows the wide picture (a copy of it at the
++    // target's own scales, or an effect map made from one), and for an effect map drawn f times
++    // wider than the console's, 1 / f: what its users' sideways tap offsets are scaled by
++    bool wideSource = false;
++    float tapScale = 1.f;
+ 
+     operator bool() const noexcept { return handle.operator bool(); }
+   };
+@@ -472,6 +477,12 @@ struct GXState {
+   // scale (uniform_copy_rect, gx.cpp). scratchCurrent: the area the current viewport draws, or -1
+   std::array<bool, 32> scratchDrawn{};
+   s32 scratchCurrent = -1;
++  // Red Three (wide effect maps, gx.cpp): per scratch area, whether its last effect pass was drawn
++  // from the wide picture (learned at its copies); how much wider than at one scale it was drawn
++  // since its last clearing copy (0: not drawn widened); and that factor for the current viewport
++  std::array<bool, 32> scratchWide{};
++  std::array<float, 32> scratchWideDrawn{};
++  float scratchCurrentWide = 0.f;
+   GXTexFmt texCopyFmt;
+   u32 texCopyDstWidth = 0;
+   u32 texCopyDstHeight = 0;
+@@ -607,6 +618,14 @@ bool uniform_rtt_viewport(const gfx::Viewport& logicalViewport) noexcept;
+ // a row or column strip of a render-to-texture area, not the area itself (gx.cpp)
+ bool rtt_strip_viewport(const gfx::Viewport& logicalViewport) noexcept;
+ bool uniform_copy_rect(const gfx::ClipRect& logicalRect) noexcept;
++// Red Three: wide effect maps (gx.cpp). Off with R2_STRETCHED_GLOW=1.
++bool wide_effect_maps() noexcept;
++// how much wider than at one scale a scratch area's passes are drawn (1: not widened)
++float scratch_wide_factor(size_t slot) noexcept;
++// a copy of a scratch area drawn f times wider: its source rectangle on the target
++gfx::ClipRect map_wide_copy_rect(const gfx::ClipRect& logicalRect, float f) noexcept;
++// the texture matrices for the current draw: sideways tap offsets into wide effect maps scaled back
++const std::array<Mat3x4<float>, MaxTexMtx>& draw_tex_mtxs(const ShaderInfo& info) noexcept;
+ void set_logical_viewport(const gfx::Viewport& viewport) noexcept;
+ void set_render_viewport(const gfx::Viewport& viewport) noexcept;
+ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index 0bdca60..531f62c 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -566,8 +566,10 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+     buf.append(g_gxState.pnMtx[i].pos);
+   }
+ 
++  // (sideways tap offsets into wide effect maps scaled back: draw_tex_mtxs, gx.cpp)
++  const auto& texMtxs = draw_tex_mtxs(info);
+   for (int i = 0; i < MaxTexMtx; i++) {
+-    buf.append(g_gxState.texMtxs[i]);
++    buf.append(texMtxs[i]);
+   }
+   // XF row 60 (GX_IDENTITY) used as a position matrix
+   buf.append(Mat3x4<float>{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}});
+@@ -777,8 +779,9 @@ gfx::Range build_uber_uniform(const ShaderConfig& config, const ShaderInfo& info
+     u.postexMtx[i] = g_gxState.pnMtx[i].pos;
+     u.nrmMtx[i] = g_gxState.pnMtx[i].nrm;
+   }
++  const auto& texMtxs = draw_tex_mtxs(info); // (wide effect maps, gx.cpp)
+   for (u32 i = 0; i < MaxTexMtx; ++i) {
+-    u.postexMtx[MaxPnMtx + i] = g_gxState.texMtxs[i];
++    u.postexMtx[MaxPnMtx + i] = texMtxs[i];
+   }
+   u.postexMtx[MaxPnMtx + MaxTexMtx] = Mat3x4<float>{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+   for (u32 i = 0; i < GX::MaxLights; ++i) {
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+index 5adda91..6d7f47f 100644
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -826,9 +826,11 @@ void evict_copy_texture(const void* dest) noexcept {
+ 
+ namespace {
+ bool s_smallPassFromCopy = false;
++bool s_smallPassFromWide = false;
+ } // namespace
+ 
+ bool texture::take_small_pass_from_copy() noexcept { return std::exchange(s_smallPassFromCopy, false); }
++bool texture::take_small_pass_from_wide() noexcept { return std::exchange(s_smallPassFromWide, false); }
+ 
+ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
+   ZoneScoped;
+@@ -846,6 +848,11 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
+     if (smallViewport && !s_smallPassFromCopy && g_gxState.copyTextures.contains(obj.data)) {
+       s_smallPassFromCopy = true;
+     }
++    // ...from the wide picture (wide effect maps, gx.cpp)
++    if (smallViewport && !s_smallPassFromWide) {
++      const auto it = g_gxState.copyTextures.find(obj.data);
++      s_smallPassFromWide = it != g_gxState.copyTextures.end() && it->second.wideSource;
++    }
+     auto& textureBind = g_gxState.textures[i];
+     if (textureBind.generation == s_bindGeneration && obj.texObjId != 0 &&
+         obj.texObjId == textureBind.texObj.texObjId && obj.texDataVersion == textureBind.texObj.texDataVersion) {
+diff --git a/lib/gx/texture.hpp b/lib/gx/texture.hpp
+index cdbbbef..aeda1ed 100644
+--- a/lib/gx/texture.hpp
++++ b/lib/gx/texture.hpp
+@@ -44,6 +44,9 @@ uint64_t frame_count() noexcept; // frames ended so far (CopyTextureRef::frame)
+ // Red Three: whether a draw into a small viewport sampled a copied texture since the last texture
+ // copy (an effect pass over a copy of the picture); clears the mark
+ bool take_small_pass_from_copy() noexcept;
++// Red Three: whether such a draw sampled a copy of the wide picture (CopyTextureRef::wideSource) or
++// an effect map made from one since the last texture copy; clears the mark
++bool take_small_pass_from_wide() noexcept;
+ uint64_t current_bind_generation() noexcept;
+ void invalidate_replacement(uint64_t replacementId) noexcept;
+ void end_frame() noexcept;

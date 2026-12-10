@@ -1,0 +1,53 @@
+# Function names for GWXJ13 (Star Wars: Rebel Strike, Japan rev 0). Translated from config/GLRE64 by
+# tools/region_map.py (USA -> Japan, agreed with USA -> Europe -> Japan), then checked by hand.
+# Addresses inside the comments are the USA release's.
+# <address> <name>
+# Dolphin OS (main.dol text), found by their instruction patterns and laid out as in Rogue Leader
+80022fc0 OSDisableInterrupts     # mfmsr; clear EE; mtmsr; return the old EE
+80022fd4 OSEnableInterrupts
+80022360 OSSaveContext           # stmw r13,0x34(r3); GQRs; returns 0, then 1 when the context is loaded
+800223e0 OSLoadContext           # lmw r13,0x34(r3) ... rfi
+800224e4 OSInitContext           # stw r4,0x198(r3) (SRR0); stw r5,4(r3) (stack)
+80022914 OSReport                # printf-like; saves f1-f8 when cr1[6] is set (varargs)
+80023cd0 RealMode                # srr0 = r3 & 0x3FFFFFFF, MSR[IR,DR] off, rfi: runs Config24MB (80023b30) / Config48MB (80023bb0)
+80020090 PPCHalt                 # sync; nop; li r3,0; nop; b . (the end of every fatal path)
+# The loader's VM fault entry (DSI vector stub -> here): builds a 716-byte frame, calls the
+# pager kept at 0x800A1C28 as pager(2, frame) (game.h: pagerPtr), rfi
+8003d2d4 VMFaultEntry
+80026d3c OSGetTick               # mftb r3; blr
+8003ecec PSMTXConcat             # (a r4, b r5, ab r3): paired singles, (0, 1) at 0x8005F604; the hottest translated function (perf, R2_PERF_HLE)
+8003e8e4 PSMTXMultVec            # (m r4, src r5, dst r3)
+800414b0 Mtx43ToMtxScaled        # (src r3: 4 rows of 3 singles, scale at +0x40; dst r4): dst = the transpose (3x4), times the scale when it is not 1
+80031ea0 AIInitDMA               # AI DMA start/length registers (0xCC005030..)
+# MusyX, linked into the VM text (Rogue Leader has it in main.dol). r13 = 0x800A88A0.
+7f65ae0c salCallback             # AI DMA callback: AIInitDMA(next of 4 x 0x280 blocks at r13-24764), salLastTick r13-24780,
+                                 # salLogicIsWaiting r13-24772 / salLogicActive r13-24776 (game.h)
+7f65b138 salCtrlDsp              # salBuildCommandList + mails 0xBABE0000|size and the list
+7f664850 salBuildCommandList     # nsDelay (r4) < 200 -> base cycles, else more (10430 base, as Rogue Leader)
+# Cameras (found for widescreen: issue #1)
+7f3af738 ViewportAspect          # (viewport r3) -> f1: the viewport's width * the screen's pixel aspect (render mode +4) / its height; 4:3 for a 512x448 mission viewport. Callers: the camera update 0x7F3AA460 (0x7F3AA47C), 0x7F5BC93C (straight to MTXPerspective), 0x7F59EB10 (twice; stores it in small data)
+7f3aa76c CameraUpdate            # (camera r3, viewport r4): aspect +0x90 = ViewportAspect * factor +0x8C; fov +0x64/+0x68 -> tangents +0x6C/+0x70; projection at +0x244 (MTXPerspective); culling volume 0x7F3AA824 (side planes from the tangents)
+7f3aab30 CullingVolume           # (camera r3): the view volume's planes from the tangents +0x6C (horizontal) / +0x70 (vertical); what the scene and terrain are culled with
+# ^ checked against the disc (USA 7f3aa824): 222 instructions, 212 the same words; 8 calls (each to the mapped callee) and 2 constant
+#   addresses differ (0x7F76310C/3110 -> 0x7F76316C/70). r3 = camera, tangents +0x6C/+0x70 as in USA: the hook holds
+7f20b5f0 MTXPerspective          # (out r3, tan(fovY/2) f1, aspect f2, near f3, far f4): the SDK's, from the tangent
+7f637bd8 GXSetTexCoordGen2       # (dst r3, func r4, src r5, mtx r6, normalize r7, post mtx r8): the SDK's; its matrix-index switch reads a table of 8 by dst
+# HUD (found for the AT-ST's reticle: item 13)
+7f59e504 HudElementDraw          # (element r3, its pixel offset record r4, colour r5, matrix r6, alpha f1): one HUD piece with the 2D transform at 0x8009EEAC (x, y NDC, then the pixel scales; set by 0x7F59E200)
+7f59de5c HudPanels               # the HUD's 4:3 panels (radar, weapon box, shield ring and figure, wingman D-pad) and their additive flashes; from 0x7F3A8FF0 with its state at 0x7F863F50, only while +0x10 is set and +0x12 clear
+7f5b44c8 TargetingHud            # the aim reticles and target markers (mode at +4 of its state): each piece placed by 0x7F59E200 at a point projected with the scene's camera, drawn with HudElementDraw (calls from 0x7F5B4298-0x7F5B59AC)
+# ^ checked against the disc (USA 7f5b4298): 1,478 instructions, the same length; 53 calls and 106 displacements differ (constants
+#   +0xA8, data +0x1000) and one size: the array stepped by `mulli 9960` in USA is 9964 bytes an element here (+0xEC, +0xF10).
+#   The range the HudElementDraw hook tests is [0x7F5B44C8, 0x7F5B5BE0); the 21 calls are at the same offsets (+0x6F4..+0x16C8)
+# Graphics (the boot crash of v0.3)
+7f3b7630 GfxFifoSetup            # (FIFO size r3): the front end's new GX FIFO; hands the boot FIFO's memory to the VM (0x80007754)
+# ^ checked against the disc (USA 7f3b7324): 45 instructions, same frame and r13 slots; 9 calls (each to the mapped callee) and 5
+#   displacements differ: the FIFO objects are at 0x7F83912C / 0x7F8391AC (USA 0x7F83812C / 0x7F8381AC: bss starts 0x1000
+#   later). The hook's return addresses are this start + the USA offsets (+0x7C = 0x7F3B76AC, +0x8C = 0x7F3B76BC)
+# Map cells under the view (the versus crash at 21:9)
+7f35f50c TileCellNext             # (column out r3, row out r4, ..., view r8): the next map cell of the view's frustum outline rasterised over the map (span table at view +0xD0); 0 when done. Its only call is in the per-frame cell loop 0x7F35DEF0 (map descriptor r21: +0x30 width, +0x34 height, +0x38 one tile type byte a cell, 31 none; type records 0x58 bytes at [[r13-0x6B0C]+4], their count at [r13-0x6B0C]+0)
+# GPU ring (issue #9: the 0.3.2 fix)
+8000ab44 GpuRingCreate            # (size r3): the level's GPU ring (from 0x7F313448 at 0x7F3136F8, size from the level descriptor +0x90): a 0x78-byte object (0x80004968) and the buffer from the main heap (0x80004330, flags 6): +0x34 base, +0x40 = +0x44 = size, reset by 0x8000A744 (+0x38 = +0x3C = base); the object at r13-0x7FE0. Reservations: 0x8000A2D4; the last bytes lent out by 0x8000A7A4
+8000abe0 GpuRingDestroy           # (none): frees +0x34 (0x80004B68) and the object (0x800049B0), clears r13-0x7FE0; from the level's end 0x7F315D54
+# Map span tables (the 48:9 crash)
+7f20c4cc ViewMapRows              # (f1, f2: the view's field of view) -> r3: the map rows a view's outline can cross. From the level load 0x7F35CCE4 (0x7F35CD98: N rows of room a view, +0xCC, table at +0xD0 in the block at r13-0x6B10), 0x7F358338 and 0x7F361A0C

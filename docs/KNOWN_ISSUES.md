@@ -2,13 +2,25 @@
 
 Problems that are understood but not properly fixed yet. Once Issues are enabled on GitHub, these move there.
 
+## Other releases (Europe, France, Germany, Japan): new in 0.3.2
+
+- **Saves stay with their release.** Each release keeps its own memory card file (`GLRP64_A.raw`,
+  `GWXJ13_A.raw`, ...). A USA save does not carry over, and a card file copied across (renamed or
+  retagged) is reported by the game as corrupt.
+- **Language (European discs):** set it in Red Three's settings (Gameplay > Language); it takes effect
+  at the next start, as on a console. The game's own subtitle language option is separate, so the
+  menus and the subtitles can end up in different languages.
+- **Japan: button prompts on the craft-select screen** show GameCube buttons with Xbox and
+  PlayStation controllers until that screen's texture is added to the prompt list.
+
 ## Yavin base: Luke sometimes drawn black in a doorway
 
 On foot in the Yavin base, Luke can turn solid black when he stands right at the edge of a room, in a
 doorway. His light comes only from the room's lightmap, and at the door edge he reads its very last
 row, which is dark. This release fixes two causes that left wider dark bands in the lightmaps (Aurora
-patches 0095 and 0104; `R2_NO_RTT_STRIPS=1` and `R2_RTT_STRIPS_AS_2D=1` turn them off). Whether the
-last row is dark on a GameCube too is being checked; a step further into the room he's lit.
+patches 0095 and 0104; `R2_NO_RTT_STRIPS=1` and `R2_RTT_STRIPS_AS_2D=1` turn them off). Dolphin draws
+him lit at that spot, so the dark row is Red Three's; a fix is being worked on. A step further into the
+room he's lit.
 
 ## The picture jumps when a cinematic switches letterbox
 
@@ -27,13 +39,14 @@ With the whole wide view on, the bomb sight's picture fills its frame, also when
 this release; `R2_NO_WIDE_PICTURE_SS=1` brings back the old layout). The bomb picture still stutters
 (only the picture, not the game). Cause found (December 2026, 8-frame captures): the game's own bomb
 camera sits about 325 units ahead of the ship and that lead jumps by up to 1 unit a frame (once 11),
-while the ship moves evenly; Red Three shows the camera exactly. Whether a GameCube does the same is
-being checked in Dolphin. To capture it: fly level with the stutter visible, start with `R2_F10_FRAMES=8`, press F10
+while the ship moves evenly; Red Three shows the camera exactly. Dolphin shows no stutter, so the
+cause is in Red Three; a fix is being worked on. To capture it: fly level with the stutter visible, start with `R2_F10_FRAMES=8`, press F10
 once, and send the log and the `gx_frame_*` files.
 
 ## Hangar shadows flicker with the exact box offset / viewport placement
 
-The hangar's shadows (co-op and single-player ship select) flicker when drawing areas are placed exactly where the GameCube puts them. The water's ripple map needs that exact placement, so for now Red Three uses it for the ripple map only and the old placement everywhere else (commit 343ddb3).
+The hangar's shadows (co-op and single-player ship select, and the X-wing's shadow as it flies out of
+the Yavin hangar: Dolphin draws it steadily until it fades as the ship leaves the ground) flicker when drawing areas are placed exactly where the GameCube puts them. The water's ripple map needs that exact placement, so for now Red Three uses it for the ripple map only and the old placement everywhere else (commit 343ddb3).
 
 ### Background
 
@@ -120,7 +133,7 @@ Captures (text and picture) are in `Playtesting\user\logs`; the numbers are the 
 | Sky: a hard horizontal line, a flat band below the clouds (FIXED on fix-skyline, Aurora 0090; confirm on the test PC) | 80376 (flight), 104881, 110006 (intro cutscene), 129638 (AT-ST cockpit), 41837 | Cause: the cloud ceiling (a 21x21 grid of quads drawn after the sky dome, blend 0054AD) fades out with eye depth through texcoord 1: an STQ texgen from position whose post matrix (XF 0x5D8) has a zero q row, so q = 0, and s = -0.0003 z - 0.82 (flight) or -0.0045 z - 6.06 (Ralltiir, Dubrillion) into a 256x4 I8 ramp (0-255; alpha times 1 - ramp). The console does not divide by q = 0: s and t are halved and clamped to [-1, 1] (Dolphin: 'Rogue Squadron 3 (Hoth sky)'), so the fade runs from s = 0 to the projection's far plane (s / 2 = 0.99 there in Dubrillion). Aurora divided by 0: s jumped from -inf to +inf where it crosses 0 and the ceiling vanished beyond that depth in a straight line (the line in all five captures; the sky dome and band below it were the 'flat band'). Not depth: the earlier depth-at-the-seam lead was wrong. | Fixed by Aurora 0090 (specialized and uber shaders): halved and clamped per pixel for projected texgens. Dolphin clamps per vertex; that left a second hard line at the far plane (the ceiling's cells are ~2400 units against a ~450 unit fade), so it is per pixel here. Switches (tests): R2_TEXGEN_Q0=0 the old division, =v Dolphin's per-vertex clamp. Checked headless in Guns of Dubrillion's launch cutscene at 4:3 and 1.896 (keep/skyline/results). Untested: Deception's Y-wing section and Ralltiir (not reachable headless here); a Dolphin or GameCube picture of the same spot would confirm the fade. |
 | Cutscene: scenery missing at the picture's edge | 104245 (black wedge, bottom left), 104521 | Letterboxed frames keep the game's own 4:3 culling volume while the picture is opened to 16:9. | The wide-culling hook (`hle_game_glre64.cpp`) for letterboxed frames. |
 | Missile lock indicator away from its target; AT-ST crosshair moves between cockpit and chase view | 112901, 129638 | 2D sprites that follow a 3D point are placed by the HUD rules (kept 4:3, anchored) instead of over the widened picture. Same family as the on-foot target indicator and the targeting computer highlights. | Identify these draws and give them the screen-space rule (`screenSpace2D`). |
-| Shadows too dark (hangar floor black) | 156639 | The frame opens with two orthographic passes into the 256x256 area at the EFB's corner (shadow maps), each copied twice: as I8 without clearing, then at half size as I4 with clearing. These passes sit exactly on their area (no 2-pixel bias), so Aurora patch 0051 does not move them. Cause not found. | Look at the two copies themselves in a headless run (F10 saves each EFB), then at how the I4/I8 copies are converted. See also the hangar shadow entry above: the same passes. |
+| Shadows too dark (hangar floor black): not reproduced in 0.3.2 | 156639; headless Dec 4 (Relics of Geonosis craft select, frame 3236), Yavin hangar frame 5098 | The frame opens with orthographic passes into the 224x224 area at the EFB's corner (shadow maps, one per shadow caster: 17 in the craft-select hangar), each copied twice: a Z8 depth copy without clearing, then a half-size R4 (red channel) copy that clears to black. The floor patch uses both: alpha = (depth copy < 1 ? lit alpha : 0) x R4 squared, with lit alpha from material alpha 0x6E and one light, so a single layer darkens the floor by at most about 43% times the light's angle. The copy path matches the hardware (no luma conversion, quantization, gamma or clear-colour difference). In the Dec 4 run the floor shadows under the X-wing and Luke are of normal strength, not black. Probably fixed by later placement patches (0051 onward) or particular to the scene in 156639. Still open: the X-wing's engine intakes show blocky dark squares in the same frame (likely the low-resolution shadow map falling on the ship). | If the black floor comes back: note the mission and spot and press F10. For the blocky intakes: compare the same craft-select view in Dolphin. |
 
 Requests from the same session:
 

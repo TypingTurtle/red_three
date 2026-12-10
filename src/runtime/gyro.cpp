@@ -478,6 +478,11 @@ float inverseResponse(float f) {
 
 }  // namespace
 
+bool enabled() {
+    static const bool on = envFlag("R2_GYRO");
+    return on;
+}
+
 void init() {
     (void)aurora::input::register_layer({
         .label = "red_two.gyro",

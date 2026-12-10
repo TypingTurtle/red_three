@@ -26,6 +26,7 @@
 
 #include "runtime.h"
 #include "game.h"
+#include "hw/gx_fifo.h"
 #include "savestate.h"
 #include "table.h"
 
@@ -117,7 +118,7 @@ u32 s_addrInitContextOrig = 0, s_addrSaveContext = 0;
 u32 symAddr(const char* name) {
     for (const SymName* s = g_symNames; s->name; s++)
         if (!strcmp(s->name, name)) return s->addr;
-    fatal("symbol %s missing from config/%s/symbols.txt", name, game::kGame.id);
+    fatal("symbol %s missing from config/%s/symbols.txt", name, game::kConfigId);
 }
 
 IrqFrame* frameAlloc() {
@@ -439,10 +440,23 @@ bool currentContextReady() {
 
 void safepoint(Ctx& c, u32 pc) {
     g_safepoints++;
+    // the GP thread's interrupts (R2_PERF_GPTHREAD=2 and up), before a save state is taken
+    if (gpMailPending()) [[unlikely]] gpServiceMail();
     // a save state request: the snapshot is taken here, with only recompiled frames (and the
     // runtime's own exception / page fault frames) below
     if (state::g_pending) [[unlikely]] state::service(c);
-    g_irqPending = 0;
+    // Clear the flag, then look for mail once more. With a plain clear after the mail check above,
+    // mail the GP thread posted (gpPost) or a main job it asked for (GP_JOB) between that check
+    // and the clear had its wake erased: the game thread then took it only at the next timer
+    // event (up to a retrace later), and in R2_PERF_GPTHREAD=3 a GP thread waiting for a main job
+    // waited that long too. The exchange is a full barrier (an xchg on x86), so the check below
+    // cannot be done before the clear; the GP thread stores the mail before it raises the flag
+    // (both sequentially consistent: gpPost, gpSet, raisePending). So either this check sees the
+    // mail or the GP thread's raise comes after the clear and stays. Timer events need no such
+    // check: runDueEvents reads the clock after the clear, and the timer raises an overdue event
+    // again every 0.2 ms.
+    __atomic_exchange_n(&g_irqPending, 0u, __ATOMIC_SEQ_CST);
+    if (gpMailPending()) [[unlikely]] g_irqPending = 1;
     runDueEvents();
     if (!(c.msr & kMsrEE)) return;
     if ((piPending() || decPending()) && !currentContextReady()) [[unlikely]] {
@@ -454,6 +468,32 @@ void safepoint(Ctx& c, u32 pc) {
     } else if (decPending()) {
         decAck();
         deliverException(c, 8, pc);
+    }
+    // Audio catch-up: blocks that are due start here at once, each with its interrupt, instead of
+    // waiting for the timer thread (hw.cpp onAi: catch-up after a game-thread hitch, issue #21;
+    // from the Red Two Plus fork; R2_AI_CATCHUP=0: off). At most 24 blocks (120 ms) a safepoint.
+    // Each delivery checks OSCurrentContext as above (a check Red Two's safepoint does not have).
+    // GP mail and a save state request that come meanwhile are taken at the next safepoint (the
+    // handlers' own, or the next poll). Not while a cinematic is skipped (aiCatchUpPending wants
+    // normal speed); with R2_BENCH_UNCAP blocks are only ever due by the guest clock, as before.
+    // * Ported from Red Two (fee44ce, MIT, Copyright (c) 2026 fhclimited)
+    for (int n = 0; n < 24 && (c.msr & kMsrEE) && aiCatchUpPending(); n++) {
+        if (piPending()) {
+            if (!currentContextReady()) [[unlikely]] {
+                g_irqPending = 1;
+                return;
+            }
+            deliverException(c, 4, pc);
+            continue;
+        }
+        if (!aiCatchUpStep()) break;
+        if (piPending()) {
+            if (!currentContextReady()) [[unlikely]] {
+                g_irqPending = 1;
+                return;
+            }
+            deliverException(c, 4, pc);
+        }
     }
     // more to take once the handler is done (it runs with interrupts off)
     if (g_irqLine && (c.msr & kMsrEE)) g_irqPending = 1;

@@ -32,6 +32,10 @@ def main():
     rows = []
     with open(a.csv, newline="") as f:
         for r in csv.DictReader(f):
+            # (a row cut off when the run was stopped has missing fields: None. Skip it, or every
+            # column it lacks would drop out of the means below.)
+            if any(v is None or v == "" for v in r.values()):
+                continue
             try:
                 if a.start <= int(r["retrace"]) <= a.end:
                     rows.append(r)
@@ -64,6 +68,16 @@ def main():
         "frames_over_25ms": sum(1 for x in frame if x > 25.0),
         "frames_over_50ms": sum(1 for x in frame if x > 50.0),
     }
+    # GP thread columns (docs/PERF_GPTHREAD_STAGES.md), when the CSV has them: per-frame means;
+    # the *_us ones are 0 unless the run had R2_GP_PERF=1.
+    for col in (rows[0].keys() if rows else []):
+        if col and col.startswith("gp_"):
+            try:
+                out[col + "_mean"] = statistics.fmean(float(r[col]) for r in rows)
+            except (TypeError, ValueError):
+                pass
+    if "gp_exec_us_mean" in out and "gp_job_us_mean" in out:
+        out["gp_stage3_prize_ms"] = (out["gp_exec_us_mean"] - out["gp_job_us_mean"]) / 1000
     w = max(len(k) for k in out)
     for k, v in out.items():
         print(f"{k:<{w}}  {v:.2f}" if isinstance(v, float) else f"{k:<{w}}  {v}")

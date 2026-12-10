@@ -2,9 +2,11 @@
 //
 // Memory model: one host reservation `g_base` covers the guest's 4 GiB effective address
 // space; a guest address `a` lives at g_base + a, except:
-//   0x7E000000-0x7FFFFFFF  VM region. Rogue Leader pages its code and data in from ARAM with
-//                          its own hashed page table; accesses are translated through a
-//                          software TLB (vm.cpp) and page faults go to the game's DSI handler.
+//   0x7E000000-0x7FFFFFFF  VM region (kVmStart, from game_addr.h: where the game's pager
+//                          maps; it runs up to MEM1). Rogue Leader pages its code and data in
+//                          from ARAM with its own hashed page table; accesses are translated
+//                          through a software TLB (vm.cpp) and page faults go to the game's
+//                          DSI handler.
 //   0x80000000-0x817FFFFF  MEM1 (cached view)
 //   0xC0000000-0xC17FFFFF  MEM1 again (uncached view, same pages)
 //   0xC8000000-0xDFFFFFFF  EFB and hardware registers: routed to ioRead/ioWrite
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "game_addr.h"
 #include "sjlj.h"
 
 namespace rt {
@@ -38,7 +41,8 @@ u32 ioRead(u32 a, int size);
 void ioWrite(u32 a, u32 v, int size);
 
 // --- VM region (vm.cpp) --------------------------------------------------------------------
-constexpr u32 kVmStart = 0x7E000000u, kVmLen = 0x02000000u;
+// The game's pager decides where the region starts (game_addr.h); it runs up to MEM1.
+constexpr u32 kVmStart = game::kAddr.vmBase, kVmLen = 0x80000000u - kVmStart;
 u8* vmMiss(u32 a, bool write);       // may run the game's page fault handler
 inline bool isVm(u32 a) { return a - kVmStart < kVmLen; }
 inline bool crossesPage(u32 a, u32 n) { return ((a & 0xFFF) + n) > 0x1000; }
@@ -59,6 +63,9 @@ void wrSplit(u32 a, u32 v, int n);
 #define R2_WATCH_STORE(a, v, n) ((void)0)
 #endif
 
+#if defined(R2_VM_TEST_TWICE) && !defined(R2_FAST_MEM)
+#error "R2_VM_TEST_TWICE (the host-MMU gain probe) needs R2_FAST_MEM"
+#endif
 #ifndef R2_FAST_MEM
 extern u8* g_vmRead[kVmLen >> 12];   // host page for reads (null: walk the page table)
 extern u8* g_vmWrite[kVmLen >> 12];  // host page for writes (null: walk, set C, check PP)
@@ -129,7 +136,7 @@ inline void wr32(u32 a, u32 v) {
 //  - The VM software TLB holds host-minus-guest deltas indexed by the guest page number over the
 //    whole 4 GiB (only the VM's 8192 entries are ever touched; the rest stays untouched .bss):
 //    a hit is shift, load, test, access at delta + a. 0 is "not cached" (a real delta never is:
-//    frames are at kGuestBase + 0x80000000 + frame, VM pages at 0x7E000000-0x7FFFFFFF).
+//    frames are at kGuestBase + 0x80000000 + frame, VM pages at kVmStart (0x7E000000)-0x7FFFFFFF).
 //  - Misses and page-crossing VM accesses go to one out-of-line function per size and
 //    direction (vm.cpp), which does exactly what the default build's inline code does.
 // The entries are filled and cleared by vm.cpp exactly as g_vmRead/g_vmWrite are (same
@@ -170,6 +177,32 @@ template <int N>
     ioWrite(a, v, N);
 }
 
+// R2_VM_TEST_TWICE (CMake option, test only: the host-MMU gain probe): every guest access also
+// does the VM range test, the TLB load and the miss/page-crossing test a second time, result
+// discarded. The game behaves exactly the same (only reads, of tables it reads anyway); the
+// slowdown against the normal exe bounds what removing those tests (a host-MMU build) can gain.
+// The second test must not be folded into the first, which tests the same address. Compiler
+// barriers (std::atomic_signal_fence, _ReadWriteBarrier) order memory accesses but cannot hide a
+// value held in a register, and an empty GNU asm with a register operand is not portable to
+// every compiler this builds with, so the address goes through a volatile read of a zero
+// (g_vmProbeZero): the compiler must then test again. The table read is volatile so it is not
+// dropped as unused. The extra zero load (one L1 hit a guest access, off the access's own
+// dependency chain) makes the probe overstate the cost a little.
+#ifdef R2_VM_TEST_TWICE
+extern volatile u32 g_vmProbeZero;  // vm.cpp: always 0
+template <int N>
+[[clang::always_inline]] inline void vmProbe(const intptr_t* tlb, u32 a) {
+    const u32 b = a + g_vmProbeZero;
+    if (isVm(b)) {
+        const intptr_t d = static_cast<const volatile intptr_t*>(tlb)[b >> 12];
+        if (d == 0 || (N > 1 && crossesPage(b, N))) [[unlikely]] (void)g_vmProbeZero;
+    }
+}
+#define R2_VM_PROBE(tlb, a, n) vmProbe<n>(tlb, a)
+#else
+#define R2_VM_PROBE(tlb, a, n) ((void)0)
+#endif
+
 // VM fast path: true and the host-minus-guest delta when the n-byte access at a hits the TLB
 // and stays in its page (otherwise vmRdSlow/vmWrSlow)
 template <int N>
@@ -179,6 +212,7 @@ template <int N>
 }
 
 inline u32 rd8(u32 a) {
+    R2_VM_PROBE(g_vmReadDelta, a, 1);
     if (isVm(a)) {
         intptr_t d;
         if (!vmHit<1>(g_vmReadDelta, a, d)) [[unlikely]] return vmRdSlow(a, 1);
@@ -188,6 +222,7 @@ inline u32 rd8(u32 a) {
     return R2_GMEM[a];
 }
 inline u32 rd16(u32 a) {
+    R2_VM_PROBE(g_vmReadDelta, a, 2);
     u16 v;
     if (isVm(a)) {
         intptr_t d;
@@ -200,6 +235,7 @@ inline u32 rd16(u32 a) {
     return __builtin_bswap16(v);
 }
 inline u32 rd32(u32 a) {
+    R2_VM_PROBE(g_vmReadDelta, a, 4);
     u32 v;
     if (isVm(a)) {
         intptr_t d;
@@ -212,6 +248,7 @@ inline u32 rd32(u32 a) {
     return __builtin_bswap32(v);
 }
 inline void wr8(u32 a, u32 v) {
+    R2_VM_PROBE(g_vmWriteDelta, a, 1);
     R2_WATCH_STORE(a, v, 1);
     if (isVm(a)) {
         intptr_t d;
@@ -223,6 +260,7 @@ inline void wr8(u32 a, u32 v) {
     R2_GMEM[a] = u8(v);
 }
 inline void wr16(u32 a, u32 v) {
+    R2_VM_PROBE(g_vmWriteDelta, a, 2);
     R2_WATCH_STORE(a, v, 2);
     const u16 s = __builtin_bswap16(u16(v));
     if (isVm(a)) {
@@ -235,6 +273,7 @@ inline void wr16(u32 a, u32 v) {
     memcpy(R2_GMEM + a, &s, 2);
 }
 inline void wr32(u32 a, u32 v) {
+    R2_VM_PROBE(g_vmWriteDelta, a, 4);
     R2_WATCH_STORE(a, v, 4);
     const u32 s = __builtin_bswap32(v);
     if (isVm(a)) {
@@ -252,6 +291,7 @@ inline void wr32(u32 a, u32 v) {
 [[gnu::noinline]] u64 rd64Slow(u32 a);
 [[gnu::noinline]] void wr64Slow(u32 a, u64 v);
 [[clang::always_inline]] inline u64 rd64(u32 a) {
+    R2_VM_PROBE(g_vmReadDelta, a, 8);
     u64 v;
     if (crossesPage(a, 8)) [[unlikely]] return rd64Slow(a);
     if (isVm(a)) {
@@ -265,6 +305,7 @@ inline void wr32(u32 a, u32 v) {
     return __builtin_bswap64(v);
 }
 [[clang::always_inline]] inline void wr64(u32 a, u64 v) {
+    R2_VM_PROBE(g_vmWriteDelta, a, 8);
 #ifdef R2_STORE_WATCH
     if (g_watch) [[unlikely]] return wr64Slow(a, v);
 #endif
@@ -487,7 +528,41 @@ void psqStoreQ(Ctx& c, u32 fs, u32 addr, bool w, u32 gqr);
 
 // --- system ---------------------------------------------------------------------------
 using GuestFn = void (*)(Ctx&);
+#ifndef R2_FLAT_CALLS
 void dispatch(Ctx& c, u32 addr);  // indirect call through the function table
+#else
+// R2_FLAT_CALLS (CMake option, on by default, R2_FLAT_CALLS=0 at run time turns it off; the same for the runtime and the generated code,
+// whose every bctrl/blrl calls dispatch): the two code ranges with the most functions (the
+// game's main code at 0x7F2xxxxx and the DOL's) are indexed directly, inline at each call site,
+// instead of an out-of-line call that walks every region (cpu.cpp). The ranges are the region
+// tables themselves (cpu.cpp, tableInit), so replaceFn hooks are seen at once. Anything else
+// (another range, an unaligned address, no recompiled function there: heap code, interpreted)
+// goes to dispatchSlow, which is the default build's dispatch exactly. A size of 0 leaves a
+// range out: R2_FLAT_CALLS=0 or R2_FLAT_CALLS_CHECK=1 at run time empty both, so every call
+// takes dispatchSlow (which, with the check, compares the two lookups).
+struct FlatCalls {
+    u32 base, size;  // the range [base, base + size), in bytes
+    GuestFn* fns;    // one entry per word, nullptr where no function starts
+};
+extern FlatCalls g_flatCalls[2];
+void dispatchSlow(Ctx& c, u32 addr);  // cpu.cpp: the region walk, then the interpreter
+// The function the flat ranges give for addr; nullptr: none (not in them, unaligned, or no
+// function there), dispatchSlow then decides as the default build does
+[[clang::always_inline]] inline GuestFn flatLookup(const FlatCalls* t, u32 addr) {
+    const u32 o = addr - t[0].base, o1 = addr - t[1].base;
+    if (o < t[0].size) [[likely]]
+        return (o & 3) ? nullptr : t[0].fns[o >> 2];
+    if (o1 < t[1].size) return (o1 & 3) ? nullptr : t[1].fns[o1 >> 2];
+    return nullptr;
+}
+[[clang::always_inline]] inline void dispatch(Ctx& c, u32 addr) {
+    if (GuestFn f = flatLookup(g_flatCalls, addr)) [[likely]] {
+        f(c);
+        return;
+    }
+    dispatchSlow(c, addr);
+}
+#endif
 void safepoint(Ctx& c, u32 pc);   // deliver pending interrupts (loop back-edges, mtmsr)
 inline void poll(Ctx& c, u32 pc) {
     if (g_irqPending) [[unlikely]] safepoint(c, pc);

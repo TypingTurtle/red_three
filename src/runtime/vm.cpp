@@ -5,6 +5,11 @@
 // 4 KiB frames in from ARAM on demand. We walk that page table on a TLB miss, keep the
 // referenced/changed bits the game's pager relies on, and deliver page faults to the game's
 // own handler (exception 2) exactly where the access happens.
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <unordered_map>
 
 #include "runtime.h"
@@ -26,6 +31,9 @@ static inline void tlbClearAll() {
     memset(g_vmWrite, 0, sizeof g_vmWrite);
 }
 #else
+#ifdef R2_VM_TEST_TWICE
+volatile u32 g_vmProbeZero = 0;  // ctx.h vmProbe (the host-MMU gain probe build): never written
+#endif
 // R2_FAST_MEM (ctx.h): the same TLB as host-minus-guest deltas by guest page; only the VM's
 // entries are ever written.
 alignas(64) intptr_t g_vmReadDelta[1u << 20];
@@ -40,6 +48,22 @@ static inline void tlbClearAll() {
     memset(&g_vmWriteDelta[kVmStart >> 12], 0, (kVmLen >> 12) * sizeof(intptr_t));
 }
 #endif
+
+// R2_VM_STATS=1 (test, the cost side of a host-MMU decision): software TLB misses (read,
+// write), page faults, tlbie, full flushes and page-crossing VM accesses, per presented frame,
+// on the 30 s perf line (vmStatsText). Off: one predictable test of a constant on paths that
+// are already out of line.
+namespace {
+const bool s_vmStats = [] {
+    const char* e = getenv("R2_VM_STATS");
+    return e && *e && atoi(e) != 0;
+}();
+enum { VS_MISS_R, VS_MISS_W, VS_FAULT, VS_TLBIE, VS_FLUSH, VS_CROSS, VS_COUNT };
+std::atomic<u64> s_vs[VS_COUNT];
+inline void vmStat(int i) {
+    if (s_vmStats) [[unlikely]] s_vs[i].fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
 
 namespace {
 u32 s_sr[16];
@@ -163,32 +187,104 @@ void pageFault(Ctx& c) {
 }  // namespace
 
 // R2_VM_SLOTS: the pager's slots by state and, for slots holding a page, by 1 MiB of the VM
-// (0x7F0..0x7FF), with the 64 KiB regions that changed since the last report.
+// (Rogue Leader 0x7F0..0x7FF, Rebel Strike 0x7E0..0x7FF), with the 64 KiB regions that changed
+// since the last report.
 void vmAramReport() {
     if (s_aramLog <= 0) return;
     const u32 arr = rd32(kSlotArrayPtr);
     if (!arr) return;
-    u32 byState[16] = {}, byMiB[16] = {};
-    static u32 last64[256], cur64[256];
+    u32 byState[16] = {}, byMiB[32] = {};
+    static u32 last64[512], cur64[512];
     memset(cur64, 0, sizeof cur64);
     for (u32 i = 0; i < kSlots; i++) {
         const u32 st = rd16(arr + i * 12 + 4) >> 12, va = rd32(arr + i * 12 + 8);
         byState[st]++;
-        if (st && va >= kGsysVmBase) byMiB[(va - kGsysVmBase) >> 20]++, cur64[(va - kGsysVmBase) >> 16]++;
+        if (st && va >= kGsysVmBase && va - kGsysVmBase < (32u << 20))
+            byMiB[(va - kGsysVmBase) >> 20]++, cur64[(va - kGsysVmBase) >> 16]++;
     }
     std::string mib, diff;
     char b[48];
-    for (u32 i = 0; i < 16; i++)
-        if (byMiB[i]) snprintf(b, sizeof b, " %X:%u", 0x7F0 + i, byMiB[i]), mib += b;
-    for (u32 i = 0; i < 256; i++)
+    for (u32 i = 0; i < 32; i++)
+        if (byMiB[i]) snprintf(b, sizeof b, " %X:%u", (kGsysVmBase >> 20) + i, byMiB[i]), mib += b;
+    for (u32 i = 0; i < 512; i++)
         if (cur64[i] != last64[i])
-            snprintf(b, sizeof b, " %04X:%+d", 0x7F00 + i, int(cur64[i]) - int(last64[i])), diff += b;
+            snprintf(b, sizeof b, " %04X:%+d", (kGsysVmBase >> 16) + i, int(cur64[i]) - int(last64[i])), diff += b;
     memcpy(last64, cur64, sizeof last64);
     logf("vmslot", "slots: free %u, reclaimable %u/%u, held %u, written %u | by MiB:%s | changed:%s", byState[0],
          byState[0xC], byState[0x8], byState[0xF], byState[0x4], mib.c_str(), diff.empty() ? " none" : diff.c_str());
 }
 
-void vmFlushAll() { tlbClearAll(); }
+// R2_VM_PEAK=1: how close the pager comes to "FATAL VM ERROR: Out of ARAM memory", cheaply enough
+// for any run (one pass over the slot records a frame, a line every 30 s of game time). The game
+// stops when no slot is free or reclaimable (states 0, 8 and C): the rest are in use. The line
+// gives the most in use and the fewest free over those 30 s, the most since the start, and the
+// page faults taken (paging traffic: how often the game waits on ARAM).
+void vmSlotPeak() {
+    static const bool on = kSlotArrayPtr && envFlag("R2_VM_PEAK");
+    if (!on) return;
+    const u32 arr = rd32(kSlotArrayPtr);
+    if (!arr) return;
+    u32 inUse = 0, freeSlots = 0;
+    for (u32 i = 0; i < kSlots; i++) {
+        const u32 st = rd16(arr + i * 12 + 4) >> 12;
+        if (st == 0) freeSlots++;
+        else if (st != 0x8 && st != 0xC) inUse++;
+    }
+    static u32 peak = 0, peakEver = 0, fewestFree = ~0u;
+    static u64 lastTb = 0, lastFaults = 0;
+    peak = std::max(peak, inUse);
+    fewestFree = std::min(fewestFree, freeSlots);
+    if (inUse > peakEver) {
+        // a new high past 80%: said at once (a run that ends in the fatal error has it in the log)
+        if (inUse * 5 > kSlots * 4 && inUse >= peakEver + 16) logf("vmpeak", "new high: %u of %u slots in use", inUse, kSlots);
+        peakEver = inUse;
+    }
+    const u64 now = tbNow();
+    if (!lastTb) lastTb = now;
+    if (now - lastTb < 30 * kTbClock) return;
+    logf("vmpeak", "ARAM slots over the last %.0f s: most in use %u of %u (%.0f%%), fewest free %u; most since the start %u; %llu page faults",
+         double(now - lastTb) / double(kTbClock), peak, kSlots, 100.0 * peak / kSlots, fewestFree, peakEver,
+         (unsigned long long)(s_faults - lastFaults));
+    lastTb = now;
+    lastFaults = s_faults;
+    peak = 0;
+    fewestFree = ~0u;
+}
+
+void vmFlushAll() {
+    vmStat(VS_FLUSH);
+    tlbClearAll();
+}
+
+// Per presented frame (profiler.cpp diagFramePresented): the counts since the last frame, summed
+// for the perf line, with the most in one frame.
+static u64 s_vsLast[VS_COUNT], s_vsSum[VS_COUNT], s_vsMax[VS_COUNT], s_vsFrames;
+void vmStatsFrame() {
+    if (!s_vmStats) return;
+    for (int i = 0; i < VS_COUNT; i++) {
+        const u64 v = s_vs[i].load(std::memory_order_relaxed), d = v - s_vsLast[i];
+        s_vsLast[i] = v;
+        s_vsSum[i] += d;
+        s_vsMax[i] = std::max(s_vsMax[i], d);
+    }
+    s_vsFrames++;
+}
+// ", VM per frame: ..." for the 30 s perf line ("" without R2_VM_STATS); starts a new window.
+std::string vmStatsText() {
+    if (!s_vmStats || !s_vsFrames) return {};
+    const double n = double(s_vsFrames);
+    char b[320];
+    snprintf(b, sizeof b,
+             ", VM per frame (avg/max): misses %.1f/%llu read %.1f/%llu write, faults %.2f/%llu, tlbie %.1f/%llu, flushes %.2f/%llu, "
+             "page-crossing %.1f/%llu",
+             s_vsSum[VS_MISS_R] / n, (unsigned long long)s_vsMax[VS_MISS_R], s_vsSum[VS_MISS_W] / n,
+             (unsigned long long)s_vsMax[VS_MISS_W], s_vsSum[VS_FAULT] / n, (unsigned long long)s_vsMax[VS_FAULT],
+             s_vsSum[VS_TLBIE] / n, (unsigned long long)s_vsMax[VS_TLBIE], s_vsSum[VS_FLUSH] / n,
+             (unsigned long long)s_vsMax[VS_FLUSH], s_vsSum[VS_CROSS] / n, (unsigned long long)s_vsMax[VS_CROSS]);
+    for (int i = 0; i < VS_COUNT; i++) s_vsSum[i] = s_vsMax[i] = 0;
+    s_vsFrames = 0;
+    return b;
+}
 
 void vmSetSdr1(u32 v) {
     s_sdr1 = v;
@@ -204,6 +300,7 @@ void mtsr(Ctx&, u32 n, u32 v) {
 u32 mfsr(Ctx&, u32 n) { return s_sr[n & 15]; }
 
 void tlbie(Ctx&, u32 ea) {
+    vmStat(VS_TLBIE);
     if (isVm(ea)) tlbSet(ea, nullptr, nullptr);
 }
 
@@ -240,6 +337,7 @@ u8* vmMiss(u32 a, bool write) {
         return true;
     }();
     (void)rwInit;
+    vmStat(write ? VS_MISS_W : VS_MISS_R);
     if (!write && rwatchPage(a)) rwatchNote(a);
     for (int attempt = 0; attempt < 8; attempt++) {
         const Walk w = walk(a);
@@ -267,6 +365,7 @@ u8* vmMiss(u32 a, bool write) {
         c.dar = a;
         c.dsisr = dsisr;
         s_faults++;
+        vmStat(VS_FAULT);
         if (s_log) logf("vm", "DSI %s %08X (dsisr %08X), fault #%llu", write ? "write" : "read", a, dsisr, (unsigned long long)s_faults);
         pageFault(c);
     }
@@ -274,11 +373,13 @@ u8* vmMiss(u32 a, bool write) {
 }
 
 u32 rdSplit(u32 a, int n) {
+    vmStat(VS_CROSS);
     u32 v = 0;
     for (int i = 0; i < n; i++) v = (v << 8) | *vmr(a + u32(i));
     return v;
 }
 void wrSplit(u32 a, u32 v, int n) {
+    vmStat(VS_CROSS);
     for (int i = 0; i < n; i++) *vmw(a + u32(i)) = u8(v >> (8 * (n - 1 - i)));
 }
 
@@ -313,10 +414,14 @@ void vmWrSlow(u32 a, u32 v, int n) {
 }
 // rd64/wr64 that are not one access in one page: the default build's two 32-bit accesses
 u64 rd64Slow(u32 a) {
+    // (a word that crosses is counted in rdSplit/wrSplit instead)
+    if (isVm(a) && crossesPage(a, 8) && !crossesPage(a, 4) && !crossesPage(a + 4, 4)) vmStat(VS_CROSS);
     const u64 hi = rd32(a);
     return (hi << 32) | rd32(a + 4);
 }
 void wr64Slow(u32 a, u64 v) {
+    // (a word that crosses is counted in rdSplit/wrSplit instead)
+    if (isVm(a) && crossesPage(a, 8) && !crossesPage(a, 4) && !crossesPage(a + 4, 4)) vmStat(VS_CROSS);
     wr32(a, u32(v >> 32));
     wr32(a + 4, u32(v));
 }

@@ -1,0 +1,26 @@
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 7138b1b..c2aec2c 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -636,6 +636,21 @@ ProjScale ortho_scale(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize,
+   // A projected sprite keeps its 4:3 shape around its origin, which goes where the scene's
+   // projection was moved (as a screen-position sprite's center)
+   if (float ox, oy; g_gxState.projectedSprites && !g_gxState.hud2D && projected_sprite_origin(layout, ox, oy)) {
++    // Inside a projected-point bracket (GX_AURORA_SET_PROJECTED_2D: Rebel Strike's missile lock
++    // brackets and flight reticle, whose matrices carry the point too) the origin holds the
++    // projection's box-offset shift (m0[3], -1/128) as the projected 2D below does, and takes the
++    // same correction: the scene got that shift times its off-center scale (xOffset), so the point
++    // goes where the scene put it, not (1 - 1 / k) / 128 to the left (about 6 pixels at
++    // 3440x1440). Nothing changes at 4:3 or with the game's own camera (xOffset 1).
++    // R2_NO_SPRITE_BOX_OFFSET=1: as before.
++    static const bool noBoxOffset = [] {
++      const char* e = std::getenv("R2_NO_SPRITE_BOX_OFFSET");
++      return e && *e == '1';
++    }();
++    if (sProjected2D.on && !noBoxOffset) {
++      const float tx = sScenePersp.x * (ox - proj.m0[3] + proj.m0[3] * sScenePersp.xOffset);
++      return {1.f / k, 1.f / v, 1.f, tx - ox / k, oy * (sScenePersp.y - 1.f / v)};
++    }
+     return {1.f / k, 1.f / v, 1.f, ox * (sScenePersp.x - 1.f / k), oy * (sScenePersp.y - 1.f / v)};
+   }
+   // 2D at a point the game projected with its widened camera (GX_AURORA_SET_PROJECTED_2D) keeps

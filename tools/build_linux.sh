@@ -48,6 +48,7 @@ if [ $configure -eq 1 ] || [ ! -f "$build/build.ninja" ]; then
     args=(-S "$root" -B "$build" -G Ninja "-DCMAKE_BUILD_TYPE=$config"
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
         -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld)
+    args+=(-DR2_FLAT_CALLS=ON)  # (said outright: a build folder from before 0.3.2 has it OFF in its cache)
     [ -n "$disc" ] && args+=("-DR2_DOL=$disc")
     cmake "${args[@]}" "${cmake_args[@]}"
 fi

@@ -47,7 +47,7 @@
     },
     {
       "id": "aspect", "label": "Aspect ratio", "group": "Display",
-      "help": "4:3 is the GameCube's own. Wider fills a widescreen; Match window follows the window (up to 21:9).",
+      "help": "4:3 is the GameCube's own. Wider fills a widescreen; Match window follows the window (up to 52:9).",
       "choices": [
         { "label": "4:3 (original)", "set": { "aspect": "0" } },
         { "label": "16:9", "set": { "aspect": "1" } },

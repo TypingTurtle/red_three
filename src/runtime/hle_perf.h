@@ -16,6 +16,7 @@
 //    made by an operation (inf * 0, inf - inf): the default NaN, the same either way.
 #pragma once
 #include "ctx.h"
+#include "game_addr.h"
 
 #if defined(__FMA__) && defined(__SSSE3__)
 #include <immintrin.h>
@@ -107,15 +108,17 @@ inline bool sdkState(const Ctx& c) {
 
 // 0x8003EBA8 PSMTXConcat (a r4, b r5, ab r3; 3x4 matrices of singles). The translated function
 // first stores its stack frame (back chain, f14, f15, f31: the same values whenever it runs, so
-// a fallback after that changes nothing), then loads a, b and the (0, 1) at 0x8005F604, then
-// stores ab, then reloads f14, f15, f31 (ps0 only) from the frame.
+// a fallback after that changes nothing), then loads a, b and the (0, 1) at 0x8005F604
+// (game_addr.h's psMtxUnit01), then stores ab, then reloads f14, f15, f31 (ps0 only) from the
+// frame.
 inline bool perfMtxConcat(Ctx& c) {
     using namespace perf;
     if (!sdkState(c)) return false;
     const u32 sp = c.r[1] - 0x40;
     u8 *sr, *sw, *ar, *aw, *br, *bw, *kr, *kw, *dr, *dw;
     if (!perfHost(sp, 0x30, true, sr, sw) || !perfHost(c.r[4], 0x30, false, ar, aw) ||
-        !perfHost(c.r[5], 0x30, false, br, bw) || !perfHost(0x8005F604u, 8, false, kr, kw) ||
+        !perfHost(c.r[5], 0x30, false, br, bw) ||
+        !perfHost(game::kAddr.psMtxUnit01, 8, false, kr, kw) ||
         !perfHost(c.r[3], 0x30, true, dr, dw))
         return false;
     wrBE32(sw, c.r[1]);
@@ -177,7 +180,7 @@ inline bool perfMtxConcat(Ctx& c) {
     c.f[14] = bdbl(rdBE64(sr + 0x08));  // (after the stores: ab may overlap the frame)
     c.f[15] = bdbl(rdBE64(sr + 0x10));
     c.f[31] = bdbl(rdBE64(sr + 0x28));
-    c.r[6] = 0x8005F604u;
+    c.r[6] = game::kAddr.psMtxUnit01;
     return true;
 }
 

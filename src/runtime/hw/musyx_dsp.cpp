@@ -47,7 +47,6 @@ enum : int {
     PB_COEFS = 63, PB_GAIN = 79, PB_PS = 80, PB_YN1 = 81, PB_YN2 = 82,
     PB_RATIO_HI = 83, PB_RATIO_LO = 84, PB_FRAC = 85, PB_LAST = 86,
     PB_LOOP_PS = 90, PB_LOOP_YN1 = 91, PB_LOOP_YN2 = 92,
-#if defined(R2_GAME_GLRE64)
     // Rebel Strike's newer MusyX: a one-pole low-pass filter per voice (on, its last output and
     // two coefficients) before the loop counter, which moved to the end (0xC2). Its CPU reads that
     // counter to learn a stream voice reached its first end and looped into its ring buffer, and
@@ -55,10 +54,6 @@ enum : int {
     // music played on past the ring into unrelated sound memory - static after a second or two.
     PB_LPF_ON = 93, PB_LPF_YN1 = 94, PB_LPF_A0 = 95, PB_LPF_B0 = 96, PB_STREAM_LOOPS = 97,
     PB_WORDS = 98,
-#else
-    PB_STREAM_LOOPS = 93,
-    PB_WORDS = 94,
-#endif
 };
 
 // buses: main L/R/S, aux A L/R/S, aux B L/R/S
@@ -326,11 +321,7 @@ void voiceLogFlush() {
                           " | vol L %04X R %04X S %04X aL %04X aR %04X aS %04X bL %04X bR %04X bS %04X | ve %04X d %04X | lpf %u/%u a0 %04X b0 %04X",
                  addr, std::sqrt(st.rawSq / st.n), br(0), br(1), br(2), br(3), br(4), br(5), br(6), br(7), br(8), w(PB_VL), w(PB_VR),
                  w(PB_VS), w(PB_VAL), w(PB_VAR), w(PB_VAS), w(PB_VBL), w(PB_VBR), w(PB_VBS), w(PB_VE_VOL), w(PB_VE_DELTA),
-#if defined(R2_GAME_GLRE64)
                  w(PB_LPF_ON), st.lpfOn, w(PB_LPF_A0), w(PB_LPF_B0)
-#else
-                 0u, 0u, 0u, 0u
-#endif
             );
         }
         if (zcr > 0.3 && lines < 4000) {  // the whole block, to compare with a clean voice
@@ -384,16 +375,12 @@ void processVoice(u32 pbAddr) {
     //  Speeder Bike Pursuit, ~25 times the 0x0700 they started at (playtest: far louder than on a
     //  GameCube; the split-screen race, without the rear, was right). R2_MUSYX_MIXCTRL=0: the
     //  old reading.
-#if defined(R2_GAME_GLRE64)
     static const bool newMixCtrl = [] {
         const char* e = getenv("R2_MUSYX_MIXCTRL");
         const bool on = !(e && *e == '0');
         logf("dsp", "MusyX mixer control: %s layout%s", on ? "2.0.1" : "old", on ? "" : " (R2_MUSYX_MIXCTRL=0)");
         return on;
     }();
-#else
-    constexpr bool newMixCtrl = false;
-#endif
     bool enabled[9], ramp[9];
     auto decodeMix = [&](u16 m) {
         if (newMixCtrl) {
@@ -430,20 +417,16 @@ void processVoice(u32 pbAddr) {
         if (v.w[PB_STATE] != 1) continue;
         s32 smp[kSub];
         resample(v, smp);
-#if defined(R2_GAME_GLRE64)
         if (v.w[PB_LPF_ON]) {  // y = (a0 x + b0 y[-1]) >> 15, as AX's voice low-pass filter
             const s64 a0 = v.w[PB_LPF_A0], b0 = v.w[PB_LPF_B0];
             s32 y = s16(v.w[PB_LPF_YN1]);
             for (int i = 0; i < kSub; i++) smp[i] = y = clamp16((a0 * smp[i] + b0 * y) >> 15);
             v.w[PB_LPF_YN1] = u16(y);
         }
-#endif
         if (voiceLogOn()) {
             VoiceStats& st = s_voiceStats[pbAddr];
             for (int i = 0; i < kSub; i++) st.rawSq += double(smp[i]) * smp[i];
-#if defined(R2_GAME_GLRE64)
             if (v.w[PB_LPF_ON]) st.lpfOn++;
-#endif
         }
         // R2_VOICE_DUMP=<folder>: each sample's decoded sound (before volumes) to <folder>/<end>.s16 (32 kHz,
         // up to 10 s per sample), for telling what a voice in the log is

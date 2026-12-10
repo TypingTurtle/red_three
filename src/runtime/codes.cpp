@@ -743,7 +743,7 @@ std::string codesPath() {
     if (const char* p = getenv("R2_CODES")) return p;
     if (envFlag("R2_BACKGROUND") || envFlag("R2_HEADLESS") || getenv("R2_INPUT")) return {};
     const std::string u = userDir();
-    return u.empty() ? std::string() : u + "codes.ini";
+    return u.empty() ? std::string() : u + R2_GAME_CODES_FILE;  // (codes.ini; another release's own: game.h)
 }
 
 void codesInit() {

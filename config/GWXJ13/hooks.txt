@@ -1,0 +1,79 @@
+# Hooks for GWXJ13 (Japan rev 0). Translated from config/GLRE64 by tools/region_map.py; the two
+# hooks by address were read on the disc. Addresses inside the comments are the USA release's.
+# <kind> <name|address>   (see config/GSWE64/hooks.txt for the kinds)
+#   hle     replace with hle_<name> (src/runtime); the translated body stays as <fn>_orig
+#   savectx the function returns twice (its callers keep a jump buffer)
+#   entry   extra function entry the analysis cannot see
+#   noentry drop a false-positive entry
+#   idle    head of a spin-wait loop: its back-edge blocks the host thread until an event
+#           is due instead of spinning (the loop can only end through an interrupt)
+
+# OS context switching runs on host fibers (src/runtime/threads.cpp)
+savectx OSSaveContext
+hle     OSSaveContext
+hle     OSLoadContext
+hle     OSInitContext
+
+# Debug output and fatal paths (src/runtime/hle_os.cpp)
+hle     OSReport
+hle     PPCHalt
+
+# The SDK's memory setup runs Config24MB/Config48MB in real mode through rfi (BATs); the runtime
+# maps memory itself (src/runtime/hle_os.cpp)
+hle     RealMode
+
+# OS idle loop (after OSEnableInterrupts at 0x8002601C): no runnable thread, interrupts
+# enabled, spins on RunQueueBits (r13-26048) until an interrupt handler readies a thread
+# (Japan: after OSEnableInterrupts at 0x800260BC; the same three instructions)
+idle    800260c0
+
+# MusyX: the DSP is emulated as infinitely fast, so a late command list costs it nothing.
+# The CPU-side estimate (time since the AI interrupt) can look like several ms when the
+# host is busy, which made MusyX kill voices as "DSP overload" (src/runtime/hle_musyx.cpp).
+hle     salBuildCommandList
+
+# 0x8003BD44 (hand-written locked-cache vertex loop) puts 0x8003C194, inside itself, into lr
+# and jumps to DMA-wait helpers whose blr continues the loop there: a label, not a function
+# (analysis.cpp: lr labels)
+# (Japan: the loop is 0x8003BE88 and its label 0x8003C2D8, loaded by `addi r31,r31,-15656`)
+noentry 8003c2d8
+
+# Widescreen: the game's cameras render and cull for the display's aspect (hle_game_glre64.cpp)
+hle     ViewportAspect
+hle     CullingVolume
+
+# Wide culling: more objects in view give some draws more than 8 texgens; the SDK's
+# GXSetTexCoordGen2 then jumped through a table entry past its 8 (src/runtime/hle_game_glre64.cpp)
+hle     GXSetTexCoordGen2
+
+# Widescreen: the aim reticles stay where the game projected them with its widened camera, with
+# their 4:3 shape (hle_game_glre64.cpp, gfx/gx_bridge.cpp: projected2D)
+hle     HudElementDraw
+
+# Widescreen: the HUD panels' additive flashes stay with the HUD; other additive 2D quads (the
+# engine glows) stay screen-position sprites (hle_game_glre64.cpp, gfx/gx_bridge.cpp: hud2D)
+hle     HudPanels
+
+# Boot crash (v0.3): the boot GX FIFO's memory goes to the VM only after the switch to the new
+# FIFO; the GPU wait in between wrote commands over the VM's frame records (hle_game_glre64.cpp)
+hle     GfxFifoSetup
+
+# Wide view: the map cell loop's iterator passes over cells outside the map; the 21:9 frustum went
+# past the map's last row in versus Death Star Rampage and a byte past the map was read as a tile
+# type (hle_game_glre64.cpp)
+hle     TileCellNext
+
+# R2_PERF_HLE (perf trial, off by default): the SDK matrix leaves at the top of the profile as
+# native code with the same bits out (src/runtime/hle_perf.h, tools/hle_test)
+hle     PSMTXConcat
+hle     PSMTXMultVec
+hle     Mtx43ToMtxScaled
+
+# Issue #9 (v0.3.2): the level's GPU ring is made in MEM1's extension, larger and with a pad past
+# its end that the matrix streams' 4 KiB stores may run into (R2_RING=ext|pad|off, hle_game_glre64.cpp)
+hle     GpuRingCreate
+hle     GpuRingDestroy
+
+# 48:9 crash (v0.3.2): the views' map span tables get room for the rows a wide view crosses
+# (R2_SPAN_SCALE, hle_game_glre64.cpp)
+hle     ViewMapRows

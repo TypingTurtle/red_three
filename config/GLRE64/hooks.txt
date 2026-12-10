@@ -1,4 +1,4 @@
-# <kind> <name|address>   (see config/GSWE64/hooks.txt for the kinds)
+# <kind> <name|address>   (kinds below)
 #   hle     replace with hle_<name> (src/runtime); the translated body stays as <fn>_orig
 #   savectx the function returns twice (its callers keep a jump buffer)
 #   entry   extra function entry the analysis cannot see
@@ -64,3 +64,12 @@ hle     TileCellNext
 hle     PSMTXConcat
 hle     PSMTXMultVec
 hle     Mtx43ToMtxScaled
+
+# Issue #9 (v0.3.2): the level's GPU ring is made in MEM1's extension, larger and with a pad past
+# its end that the matrix streams' 4 KiB stores may run into (R2_RING=ext|pad|off, hle_game_glre64.cpp)
+hle     GpuRingCreate
+hle     GpuRingDestroy
+
+# 48:9 crash (v0.3.2): the views' map span tables get room for the rows a wide view crosses
+# (R2_SPAN_SCALE, hle_game_glre64.cpp)
+hle     ViewMapRows

@@ -231,8 +231,12 @@ struct Baked {
     float x0, y0, x1, y1;
     float stretch;
 };
+// The hashes are the USA disc's art (Europe's matching row not checked either). Japan's row
+// carries Japanese text, so its hash (and maybe the icon's place) is another: until a texture
+// dump of that screen from a Japanese run gives them (docs/REGIONS.md, the Japan tests), a
+// Japanese build shows the GameCube icon there. The four kIcons are probably the same pixels.
 constexpr Baked kBaked[] = {
-    {0x8ce44bb872a52261ull, 608, 48, 14, 2, 12.f, 17.f, 43.f, 43.f, 1.25f},  // X > pilot
+    {0x8ce44bb872a52261ull, 608, 48, 14, 2, 12.f, 17.f, 43.f, 43.f, 1.25f},  // X > pilot (USA)
 };
 
 struct BakedState {

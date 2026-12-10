@@ -1,7 +1,16 @@
-// Game-side hooks for Rebel Strike (GLRE64): the game's cameras widened for the display
-// (hle_ViewportAspect), the hold-to-skip for cutscenes and the passcode unlocks (unlocks::,
-// below). Rogue Leader's other cheats (invincibility, infinite bombs, ...) are not here yet.
+// Game-side hooks for Rebel Strike (every release: GLRE64, and the European discs GLRP64, GLRF64,
+// GLRD64): the game's cameras widened for the display (hle_ViewportAspect), the hold-to-skip for
+// cutscenes and the passcode unlocks (unlocks::, below). Rogue Leader's other cheats
+// (invincibility, infinite bombs, ...) are not here yet.
+// The game addresses this file uses come from game_addr.h (kAddr: this release's column), and the
+// generated functions it calls from game_fns.h (gfn::<name>: this release's f_<address>) or from
+// funcs.h (orig_<name>: a hooked function's own body). The addresses in its comments are the USA
+// release's (GLRE64); the other releases' are in those two tables.
 #include "funcs.h"
+#include "game.h"
+#include "game_fns.h"
+#include "hotas.h"
+#include "stick_hold.h"
 #include "runtime.h"
 #include "savestate.h"
 #include "settings.h"
@@ -18,6 +27,8 @@
 #include <vector>
 
 namespace rt {
+// The game's addresses: this release's column of game_addr.h.
+using game::kAddr;
 
 // Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch
 // scenes before Destrillion and Dubrillion play to the end), so holding B for a second in a
@@ -43,12 +54,24 @@ static u32 s_hleFrames = 0;
 static u32 s_sceneSeen = 0, s_sceneSeenFlags = 0, s_sceneSeenTime = 0;  // the scene noteScene last saw (the skip's progress lines)
 static float s_holdProgress = 0.f;
 bool cinematicSkip() { return s_skip; }
+static std::atomic<bool> s_moviePlaying{false};  // hleFrame: a movie is streaming (its frames bare)
+bool moviePlaying() { return s_moviePlaying.load(std::memory_order_relaxed); }
+// (the flight stick's throttle lever, playModeFrame: a letterboxed cinematic, a movie or a real-time
+// cutscene is shown; set by hleFrame below, so it is the last frame's when playModeFrame reads it)
+static bool s_cinematic = false;
+static bool cutsceneShown() {
+    const u32 lines = viXfbLines();
+    return s_cinematic || (lines > 0 && lines < 400) || s_moviePlaying.load(std::memory_order_relaxed);
+}
 float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
 
 static void endSkippedMovie(u32 r13);  // (below)
+static void armNoFade(u32 scene);      // (below: no fade-out after a skipped cutscene)
+static void skipNoFade();
 
 static void unlocksFrame();  // (below)
 static void hangarFrame();
+static void timeOfDayFrame();
 
 // Widescreen: the HUD's corner pieces at the screen's edges (settings hud_edges, as Rogue
 // Leader's flight HUD: hle_game_gswe64.cpp). The HUD's 4:3 panels - radar, weapon box, shield
@@ -58,7 +81,7 @@ static void hangarFrame();
 // camera (the figure's, the radar's), to that edge (AuroraSetHudAnchoring). Not in letterboxed
 // cinematics or while one is skipped.
 static void hudEdgesFrame() {
-    constexpr u32 kHudPanels = 0x7F863F50u;
+    constexpr u32 kHudPanels = kAddr.hudPanelState;
     const auto& s = settings::get();
     const u32 lines = viXfbLines();
     // (bss in the game's virtual memory: not mapped at boot, and the retrace must not take the
@@ -82,28 +105,57 @@ static void hudEdgesFrame() {
 // DMA store that starts inside the ring is cut at the ring's end (what lies past it is the
 // heap's, never the stream's): the ring itself keeps the game's behavior. The ring object is the
 // game's (r13 - 0x7FE0, made by 0x8000AAB0): +0x34 base, +0x44 size.
+// Since v0.3.2 the ring has room past its end for such a store (hle_GpuRingCreate below: a pad the
+// ring is never told about); this cut stays as the backstop, for stores past the pad.
 // R2_NO_RING_CLAMP=1 turns the cut off (tests: R2_TEST_RING_CLAMP below).
 // (The object lives in the VM heap: read only when its page is mapped, which never runs the
 // game's pager; otherwise the bounds last read, taken again at every retrace.)
-static constexpr u32 kRingObjPtr = 0x800A88A0u - 0x7FE0u;
+static constexpr u32 kRingObjPtr = kAddr.sdaBase - kAddr.sdaGpuRing;
 static u32 s_ringLo = 0, s_ringHi = 0;
 // The ring's end in use (+0x40). 0x8000A7A4 lends the ring's last bytes to another user (the
 // pool set up by 0x7F37DE2C: +0x40 shrinks by that much and the ring wraps there) until
 // 0x8000A824 takes them back (+0x40 = +0x44 again); +0x44 never changes.
 static u32 s_ringUseHi = 0;
+// Bytes past the ring's end (+0x44) that are the ring's but that it is never told about
+// (hle_GpuRingCreate: the 0.3.2 fix); a matrix stream's store that runs into them is let through.
+static u32 s_ringPad = 0;
+
+// Issue #9's fix (v0.3.2): the ring is made by 0x8000AAB0 (GpuRingCreate, from the level load
+// 0x7F313448 with the size in the level's descriptor +0x90) as a 0x78-byte object and a buffer of
+// that size from the main heap (0x80004330, flags 6); 0x8000AB4C (GpuRingDestroy) frees it. The
+// matrix stream flush stores a whole 4 KiB block before it checks that the stream is full, so a
+// store can run up to 0x1000 bytes past its reservation, and past the ring when the reservation is
+// the ring's last. R2_RING picks what the ring gets:
+//   ext (default): the ring lives in MEM1's extension (0x81800020, kMem1Ext: mapped, saved in
+//     states; no Rebel Strike code uses it otherwise), twice the level's size (R2_RING_SCALE=<n>),
+//     at most 8 MiB less a 0x4000-byte pad after its end that the ring is never told about. The
+//     game's own heap buffer shrinks to a 0x1000-byte stub, kept at kRingHdr + 0 so a save state
+//     carries it, and put back before the game frees it.
+//   pad: the ring stays in the heap, its buffer 0x1000 bytes longer than the ring is told.
+//   off: as v0.3.1 (the heap buffer at the game's size, stores cut at its end).
+// The header at kRingHdr (guest memory, so states carry it): +0 the stub (ext), +4 kRingMagic,
+// +8 the ring base it describes, +0xC the pad, +0x10 the game's size, +0x14 the mode.
+static constexpr u32 kRingHdr = 0x80000000u + kMem1Size, kRingExtBase = kRingHdr + 0x20u;
+static constexpr u32 kRingMagic = 0x52335247u;  // "R3RG"
+static constexpr u32 kRingExtPad = 0x4000u, kRingHeapPad = 0x1000u;
+enum RingMode : u32 { kRingOff = 0, kRingExt = 1, kRingPad = 2 };
 
 static bool ringBounds(u32& lo, u32& hi) {
     const u32 ring = rd32(kRingObjPtr);
     bool ok = false;
     if (ring && ((ring - 0x80000000u < kMem1Size - 0x48u) || (isVm(ring) && vmMapped(ring) && vmMapped(ring + 0x47)))) {
         const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44), use = rd32(ring + 0x40);
-        if (base - 0x80000000u < kMem1Size && !(base & 0x1F) && size && !(size & 0x7FF) && size <= kMem1Size) {
+        if (base - 0x80000000u < kMem1Mapped && !(base & 0x1F) && size && !(size & 0x7FF) && size <= kMem1Size) {
             s_ringLo = base & 0x01FFFFFFu, s_ringHi = s_ringLo + size;
             s_ringUseHi = use && use <= size ? s_ringLo + use : s_ringHi;
+            u32 pad = 0;
+            if (rd32(kRingHdr + 4) == kRingMagic && rd32(kRingHdr + 8) == base) pad = std::min(rd32(kRingHdr + 0xC), kRingExtPad);
+            if (s_ringHi + pad > kMem1Mapped) pad = kMem1Mapped - s_ringHi;
+            s_ringPad = pad;
             ok = true;
         }
     } else if (!ring) {
-        s_ringLo = s_ringHi = s_ringUseHi = 0;
+        s_ringLo = s_ringHi = s_ringUseHi = s_ringPad = 0;
     }
     lo = s_ringLo, hi = s_ringHi;
     return ok || s_ringHi;
@@ -116,8 +168,10 @@ static void ringLogFrame() {
     static int n = 0;
     if ((s_ringLo == lastLo && s_ringHi == lastHi && s_ringUseHi == lastUse) || n >= 40) return;
     n++;
-    logf("ring", "GPU ring %08X-%08X (%X bytes), in use to %08X%s", s_ringLo, s_ringHi, s_ringHi - s_ringLo, s_ringUseHi,
-         s_ringUseHi < s_ringHi ? " (its last bytes lent out: 0x8000A7A4)" : "");
+    char lent[48] = "";
+    if (s_ringUseHi < s_ringHi) snprintf(lent, sizeof lent, " (its last bytes lent out: 0x%08X)", kAddr.ringLendFn);
+    logf("ring", "GPU ring %08X-%08X (%X bytes, pad %X), in use to %08X%s", s_ringLo, s_ringHi, s_ringHi - s_ringLo, s_ringPad,
+         s_ringUseHi, lent);
     lastLo = s_ringLo, lastHi = s_ringHi, lastUse = s_ringUseHi;
 }
 
@@ -131,7 +185,7 @@ static bool peekable(u32 a) {
 // master stream is the manager's +0x14, the others are its sub-streams), +8 the element stride
 // (0 once full), +0xC its reservation (the master's from the ring), +0x10 where the next store
 // goes, +0x14 the reservation's end, +0x3A the bytes a store advances (0x1000 for the master).
-static constexpr u32 kStreamFlushLr = 0x7F3A95DCu;
+static constexpr u32 kStreamFlushLr = kAddr.streamFlushLr;
 
 u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
     static const bool off = envFlag("R2_NO_RING_CLAMP");
@@ -149,19 +203,31 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
         u32 res = 0;
         if (peekable(st + 0xC)) res = rd32(st + 0xC) & 0x01FFFFFFu;
         if (res >= lo && res < hi) {
-            const u32 end = s_ringUseHi > lo && s_ringUseHi <= hi ? s_ringUseHi : hi;
+            const bool lent = s_ringUseHi > lo && s_ringUseHi < hi;
+            const u32 end = lent ? s_ringUseHi : hi;
+            // (the pad past the ring's end takes what runs past it; the bytes lent out do not)
+            const u32 limit = lent ? end : hi + s_ringPad;
             if (p >= lo && p + bytes <= end) return bytes;
+            const bool mapped = peekable(st + 0x3C);
+            if (p >= lo && p + bytes <= limit) {
+                static int n = 0;
+                if (n++ < 20)
+                    logf("ring", "matrix stream %08X: store to %08X (%X bytes) runs %X bytes past the GPU ring's end %08X: "
+                         "absorbed by its pad (to %08X); stream reservation %08X-%08X, next %08X",
+                         st, mem, bytes, p + bytes - end, hi, limit, mapped ? rd32(st + 0xC) : 0,
+                         mapped ? rd32(st + 0x14) : 0, mapped ? rd32(st + 0x10) : 0);
+                return bytes;
+            }
             static int n = 0;
             if (n++ < 20) {
-                const bool mapped = peekable(st + 0x3C);
-                logf("ring", "matrix stream %08X: store to %08X (%X bytes) %s the GPU ring %08X-%08X (in use to %08X): %s; "
-                     "stream reservation %08X-%08X, next %08X, stride %d",
-                     st, mem, bytes, p >= end ? "starts past" : p < lo ? "starts before" : "runs past", lo, hi, end,
-                     p >= end || p < lo ? "dropped" : "cut", mapped ? rd32(st + 0xC) : 0, mapped ? rd32(st + 0x14) : 0,
+                logf("ring", "matrix stream %08X: store to %08X (%X bytes) %s the GPU ring %08X-%08X (in use to %08X, pad to %08X): "
+                     "%s; stream reservation %08X-%08X, next %08X, stride %d",
+                     st, mem, bytes, p >= limit ? "starts past" : p < lo ? "starts before" : "runs past", lo, hi, end, limit,
+                     p >= limit || p < lo ? "dropped" : "cut", mapped ? rd32(st + 0xC) : 0, mapped ? rd32(st + 0x14) : 0,
                      mapped ? rd32(st + 0x10) : 0, mapped ? s16(rd16(st + 8)) : 0);
             }
-            if (p >= end || p < lo) return 0;
-            return end - p;
+            if (p >= limit || p < lo) return 0;
+            return limit - p;
         }
         // a sub-stream (its own heap block, 0x7F3A985C): reported only, if it ever leaves its slot
         if (g_heapCheck && peekable(st + 0x14)) {
@@ -174,15 +240,22 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
         return bytes;
     }
     if (p < lo || p >= hi || p + bytes <= hi) return bytes;
+    if (p + bytes <= hi + s_ringPad) {
+        static int n = 0;
+        if (n++ < 20)
+            logf("ring", "locked cache DMA store to %08X (%X bytes) runs %X bytes past the GPU ring's end %08X: absorbed by its pad",
+                 mem, bytes, p + bytes - hi, hi);
+        return bytes;
+    }
     static int n = 0;
     if (n++ < 5)
-        logf("ring", "locked cache DMA store to %08X (%X bytes) cut at the GPU ring's end %08X (%X bytes past it dropped)",
-             mem, bytes, hi, p + bytes - hi);
-    return hi - p;
+        logf("ring", "locked cache DMA store to %08X (%X bytes) cut at the GPU ring's pad end %08X (%X bytes past it dropped)",
+             mem, bytes, hi + s_ringPad, p + bytes - hi - s_ringPad);
+    return hi + s_ringPad - p;
 }
 
 // R2_TEST_RING_CLAMP=1 (tests): once the ring exists, a 128-line locked cache store is issued to
-// 0x20 bytes before its end (as the game's 0x7F3A9570 does), with the ring's last 0x20 bytes and
+// 0x20 bytes before its end (its pad's end when it has one) (as the game's 0x7F3A9570 does), with the ring's last 0x20 bytes and
 // the 0x1000 bytes after it saved and put back; logs "ring clamp test: PASS" when the memory
 // past the ring's end is unchanged (with R2_NO_RING_CLAMP=1 the same test shows the overrun).
 static void ringClampTestFrame() {
@@ -194,8 +267,12 @@ static void ringClampTestFrame() {
     static int wait = 0;
     if (wait++ < 120) return;  // (a couple of seconds into the mission: the ring in use)
     done = true;
+    hi += s_ringPad;  // (what the clamp lets through: the ring and its pad, hle_GpuRingCreate)
     u8* end = physPtr(hi - 0x20, 0x1020);
-    if (!end) return;
+    if (!end) {
+        logf("test", "ring clamp test: no memory past the ring's pad end %08X to test with", hi);
+        return;
+    }
     u8 saved[0x1020];
     memcpy(saved, end, sizeof saved);
     memset(end + 0x20, 0x5A, 0x1000);  // a pattern past the end, to see whether it is written
@@ -211,6 +288,135 @@ static void ringClampTestFrame() {
     logf("test", "ring clamp test (ring %08X-%08X): %s", lo, hi, untouched ? "PASS: nothing written past the ring's end" : "FAIL: the store ran past the ring's end");
 }
 
+// The ring's mode (R2_RING: ext, the default; pad; off) and R2_RING_SCALE (ext: the ring's size as
+// a multiple of the level's, 1 to 4, default 2)
+static RingMode ringMode() {
+    static const RingMode m = [] {
+        const char* e = getenv("R2_RING");
+        if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) return kRingOff;
+        if (e && !strcmp(e, "pad")) return kRingPad;
+        return kRingExt;
+    }();
+    return m;
+}
+static double ringScale() {
+    static const double s = [] {
+        const char* e = getenv("R2_RING_SCALE");
+        const double v = e ? atof(e) : 2.0;
+        return v >= 1.0 && v <= 4.0 ? v : 2.0;
+    }();
+    return s;
+}
+
+static void spanLevelReport();  // (below: the map span table's rows this level)
+
+// 0x8000AAB0 (size r3), from the level load 0x7F313448 (0x7F3136F8). Run with interrupts off
+// (the original turns them on again at its end, and installs the ring's GX callback 0x8000AA84).
+void hle_GpuRingCreate(Ctx& c) {
+    const u32 lr = c.lr, size = c.r[3];
+    RingMode mode = ringMode();
+    if (size == 0 || size > kMem1Size / 2 || (size & 0x1F)) mode = kRingOff;  // (not a size this fix knows)
+    u32 ringSize = size;
+    if (mode == kRingExt) {
+        constexpr u32 kCap = (kMem1Ext - 0x20u - kRingExtPad) & ~0x7FFu;
+        ringSize = std::min<u32>(u32(double(size) * ringScale()) & ~0x7FFu, kCap);
+        if (ringSize < size) mode = kRingPad;  // (cannot happen with Rebel Strike's sizes)
+    }
+    c.lr = lr;
+    gfn::OSDisableInterrupts(c);  // OSDisableInterrupts
+    const u32 msr = c.r[3];
+    wr32(kRingHdr + 4, 0);  // (the header describes no ring until it is set below)
+    c.r[3] = mode == kRingExt ? 0x1000u : mode == kRingPad ? size + kRingHeapPad : size;
+    c.lr = lr;
+    orig_GpuRingCreate(c);
+    // (the object is the game's, in MEM1 or its virtual memory: read and written as its code does,
+    // on the game thread)
+    const u32 ring = rd32(c.r[13] - kAddr.sdaGpuRing);
+    const bool ringOk = ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring);
+    u32 base = ringOk ? rd32(ring + 0x34) : 0, pad = 0;
+    if (!ringOk || !base) {
+        logf("ring", "GPU ring not made (object %08X, buffer %08X, %s): left as it is", ring, base,
+             mode == kRingExt ? "ext" : mode == kRingPad ? "pad" : "off");
+        mode = kRingOff;
+    } else if (mode == kRingExt) {
+        // the ring as 0x8000A744 resets it, at the new base (+0x2C/+0x30 are 0 already)
+        wr32(kRingHdr + 0, base);  // the stub the game's heap gave (hle_GpuRingDestroy)
+        base = kRingExtBase, pad = kRingExtPad;
+        wr32(ring + 0x34, base);
+        wr32(ring + 0x38, base);
+        wr32(ring + 0x3C, base);
+        wr32(ring + 0x40, ringSize);
+        wr32(ring + 0x44, ringSize);
+        // (the bytes the ring and its pad start with, as a fresh heap block: no stale data)
+        if (u8* h = physPtr(base & 0x01FFFFFFu, ringSize + pad)) memset(h, 0, ringSize + pad);
+    } else if (mode == kRingPad) {
+        pad = kRingHeapPad;
+        wr32(ring + 0x40, size);
+        wr32(ring + 0x44, size);
+        wr32(kRingHdr + 0, 0);
+    }
+    if (mode != kRingOff) {
+        wr32(kRingHdr + 8, base);
+        wr32(kRingHdr + 0xC, pad);
+        wr32(kRingHdr + 0x10, size);
+        wr32(kRingHdr + 0x14, mode);
+        wr32(kRingHdr + 4, kRingMagic);
+    }
+    c.r[3] = msr;
+    c.lr = lr;
+    gfn::OSRestoreInterrupts(c);  // OSRestoreInterrupts
+    c.lr = lr;
+    const u32 end = base + (mode == kRingOff ? size : mode == kRingPad ? size : ringSize);
+    static int logged = 0;
+    if (logged++ < 64) {
+        char stub[40] = "";
+        if (mode == kRingExt) snprintf(stub, sizeof stub, ", heap stub %08X+1000", rd32(kRingHdr));
+        logf("ring", "GPU ring %08X-%08X (%s, game size %X); pad %X after it%s", base, end,
+             mode == kRingExt ? "ext" : mode == kRingPad ? "pad" : "off", size, pad, stub);
+    }
+}
+
+// 0x8000AB4C, from the level's end (0x7F315D54): the game frees +0x34, so it gets the heap stub
+// back first when the ring is in the extension (whatever R2_RING says now: a state saved with it).
+void hle_GpuRingDestroy(Ctx& c) {
+    const u32 lr = c.lr;
+    spanLevelReport();
+    gfn::OSDisableInterrupts(c);  // OSDisableInterrupts (the original's own turn them off and back to off)
+    const u32 msr = c.r[3];
+    const u32 ring = rd32(c.r[13] - kAddr.sdaGpuRing);
+    bool freeBuffer = true;
+    if ((ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring)) && rd32(ring + 0x34) == kRingExtBase) {
+        const u32 stub = rd32(kRingHdr);
+        if (rd32(kRingHdr + 4) == kRingMagic && rd32(kRingHdr + 8) == kRingExtBase && stub - 0x80000000u < kMem1Size) {
+            wr32(ring + 0x34, stub);
+        } else {
+            // (no stub to give back: the original without its free of the buffer, never the
+            // extension's address to the game's heap; the stub's 0x1000 bytes stay lost)
+            logf("ring", "GPU ring in the extension without its heap stub (header %08X %08X): buffer not freed",
+                 rd32(kRingHdr + 4), stub);
+            freeBuffer = false;
+        }
+    }
+    wr32(kRingHdr + 4, 0);
+    wr32(kRingHdr, 0);
+    if (freeBuffer) {
+        c.lr = lr;
+        orig_GpuRingDestroy(c);
+    } else {
+        c.r[3] = 0, c.lr = kAddr.ringDestroyRetGxCallback;
+        gfn::RingCallbackOff(c);  // (the GX callback off)
+        c.r[3] = 0, c.lr = kAddr.ringDestroyRetSecond;
+        gfn::RingDestroySecond(c);
+        c.r[3] = ring, c.lr = kAddr.ringDestroyRetFreeObject;
+        gfn::FreeObject(c);  // the object
+        wr32(c.r[13] - kAddr.sdaGpuRing, 0);
+    }
+    c.r[3] = msr;
+    c.lr = lr;
+    gfn::OSRestoreInterrupts(c);  // OSRestoreInterrupts
+    c.lr = lr;
+}
+
 // Crash in versus "Death Star Rampage" with the wide view at 21:9 ("guest read of unmapped
 // address 3F800000", lr 7F35E8E8, ~20 s into the match; never with the wide view off). The
 // per-frame loop 0x7F35DEF0 (from 0x7F35F858) walks the map cells under the view: its cell
@@ -222,21 +428,45 @@ static void ringClampTestFrame() {
 // (0x8126DEC0) lay in the view object, whose frustum corner 1.0f was then followed as a pointer.
 // The iterator now passes over cells outside the map (as cells of type 31, which the loop
 // skips); in the map nothing changes. R2_NO_CELL_CLAMP=1 turns it off.
-static constexpr u32 kTileLoopRet = 0x7F35E2A0u;  // (the iterator's only call, in 0x7F35DEF0)
+static double displayAspectNow();  // (below: the aspect setGameAspect gave)
+static constexpr u32 kTileLoopRet = kAddr.tileLoopRet;  // (the iterator's only call, in 0x7F35DEF0)
+// The map span table's use this level (hle_ViewMapRows, spanLevelReport)
+static s32 s_spanPeak = 0, s_spanRoom = 0, s_spanGameRoom = 0;
+static u32 s_spanExtra = 0;
+static bool s_spanLevel = false;
 void hle_TileCellNext(Ctx& c) {
     static const bool off = envFlag("R2_NO_CELL_CLAMP");
     const u32 map = c.r[21];  // (the loop's map descriptor, kept in r21 across the call)
     auto readable = [](u32 a) { return a - 0x80000000u < kMem1Size - 0x40u || (isVm(a) && vmMapped(a) && vmMapped(a + 0x3B)); };
-    if (off || c.lr != kTileLoopRet || !readable(map)) return f_7F35F294_orig(c);
+    // The view's span table (+0xD0: a min/max column pair per row) has room for +0xCC rows, worked
+    // out when the level loads from the game's own field of view (0x7F35CCE4 via 0x7F20C4CC, made
+    // larger by hle_ViewMapRows). The rasteriser (0x7F35D950) writes +0xC8 + 1 rows with no check
+    // against it, so a widened view whose outline crosses more rows writes the pairs past the
+    // table, into what the level's block keeps after it (the 48:9 crash: a column pair
+    // -1809..1425, F8EF0591, as an object index). Logged here, after the fact (the rows are known
+    // by the time the cells are walked); the most rows a level used go to spanLevelReport.
+    if (const u32 view = c.r[8]; c.lr == kTileLoopRet && readable(view) && readable(view + 0xC8)) {
+        const s32 rows = s32(rd32(view + 0xC8)) + 1, room = s32(rd32(view + 0xCC));
+        if (rows > s_spanPeak && rows < 0x100000) s_spanPeak = rows;
+        static s32 most = 0;
+        static int logged = 0;
+        if (room > 0 && rows > room && rows > most && logged < 12) {
+            most = rows;
+            logged++;
+            logf("wide", "map span table of view %08X overflowed: %d rows for room for %d (display %.3f)", view, rows, room,
+                 displayAspectNow());
+        }
+    }
+    if (off || c.lr != kTileLoopRet || !readable(map)) return orig_TileCellNext(c);
     const s32 w = s32(rd32(map + 0x30)), h = s32(rd32(map + 0x34));
-    if (w <= 0 || h <= 0 || w > 0x1000 || h > 0x1000) return f_7F35F294_orig(c);
+    if (w <= 0 || h <= 0 || w > 0x1000 || h > 0x1000) return orig_TileCellNext(c);
     const u32 lr = c.lr, colAt = c.r[3], rowAt = c.r[4];
     u32 args[6];
     for (int i = 0; i < 6; i++) args[i] = c.r[3 + i];
     for (int n = 0;; n++) {
         for (int i = 0; i < 6; i++) c.r[3 + i] = args[i];
         c.lr = lr;
-        f_7F35F294_orig(c);
+        orig_TileCellNext(c);
         if (c.r[3] == 0 || n > 0x10000) return;
         const s32 col = s32(rd32(colAt)), row = s32(rd32(rowAt));
         if (col >= 0 && col < w && row >= 0 && row < h) return;
@@ -244,6 +474,63 @@ void hle_TileCellNext(Ctx& c) {
         if (logged++ < 3)
             logf("wide", "map cell (%d, %d) outside the %dx%d map (%08X) passed over", col, row, w, h, map);
     }
+}
+
+// The 48:9 crash's cause (v0.3.2 fix): at level load 0x7F35CCE4 asks 0x7F20C4CC (ViewMapRows,
+// from 0x7F35CD98) how many map rows a view's outline can cross with the game's own field of
+// view, N, and sizes one heap block by it (0x80004330 at 0x7F35CE28, kept at r13-0x6B10): per
+// view 0x254 bytes, then each view's span table of 4N bytes (+0xD0; N at +0xCC) and two bitmaps.
+// The rasteriser 0x7F35D950 writes +0xC8 + 1 rows through +0xD0 and never reads +0xCC, and the
+// rows grow with the view's width (about 4x at 48:9), so a wide view wrote over the next view's
+// data. ViewMapRows' answer is made R2_SPAN_SCALE times larger (default 8; 1: as the game) for
+// that call only (its return 0x7F35CD9C): the block and every table grow with it. Its other
+// callers (0x7F358338, 0x7F361A0C) get the game's answer unless R2_SPAN_ALL=1.
+static constexpr u32 kSpanSizeRet = kAddr.spanSizeRet;
+static u32 spanScale() {
+    static const u32 s = [] {
+        const char* e = getenv("R2_SPAN_SCALE");
+        const int v = e ? atoi(e) : 8;
+        return u32(v >= 1 && v <= 32 ? v : 8);
+    }();
+    return s;
+}
+
+// once per level (its end, or the next level's load): the most rows a view's span table took
+static void spanLevelReport() {
+    if (!s_spanLevel) return;
+    s_spanLevel = false;
+    static int logged = 0;
+    if (logged++ < 64)
+        logf("wide", "span rows peak %d of room %d (game's room %d), block +%X bytes (display %.3f)", s_spanPeak, s_spanRoom,
+             s_spanGameRoom, s_spanExtra, displayAspectNow());
+}
+
+void hle_ViewMapRows(Ctx& c) {
+    const u32 lr = c.lr;
+    orig_ViewMapRows(c);
+    c.lr = lr;
+    static const bool all = envFlag("R2_SPAN_ALL");
+    const bool sizing = lr == kSpanSizeRet;
+    if (!sizing && !all) return;
+    const u32 n = c.r[3], scale = spanScale();
+    if (s32(n) <= 0 || n > 0x4000) {
+        static int logged = 0;
+        if (logged++ < 4) logf("wide", "map rows %d from 0x%08X (lr %08X): left as the game's", s32(n), kAddr.viewMapRowsFn, lr);
+        return;
+    }
+    const u32 rows = n * scale;
+    c.r[3] = rows;
+    if (!sizing) return;
+    spanLevelReport();  // (a level that loads without the last one's end: its report first)
+    const u32 views = c.r[29];  // (0x7F35CCE4's view count, kept in r29 across the call)
+    s_spanLevel = true;
+    s_spanPeak = 0;
+    s_spanRoom = s32(rows), s_spanGameRoom = s32(n);
+    s_spanExtra = views && views <= 16 ? views * 4u * (rows - n) : 0;
+    static int logged = 0;
+    if (logged++ < 64)
+        logf("wide", "map span tables: room for %u rows a view (the game's %u x %u), %u views, block +%X bytes", rows, n, scale,
+             views, s_spanExtra);
 }
 
 // (diagnostic, R2_HEAP_CHECK=1) The game's main heap, a dlmalloc 2.7 (malloc_state at 0x8005FC64,
@@ -259,7 +546,7 @@ void hle_TileCellNext(Ctx& c) {
 // boundary or a free chunk (the chunks the last full check saw are kept to find them): the first
 // write after which the heap is broken is named as it happens, with the guest call chain.
 namespace heapcheck {
-constexpr u32 kAv = 0x8005FC64u;
+constexpr u32 kAv = kAddr.heapMallocState;
 bool s_failed = false, s_suspect = false;
 u64 s_lastGoodTb = 0;
 u32 s_frames = 0;
@@ -451,7 +738,37 @@ void heapCheckAfterWrite(u32 phys, u32 len, const char* who) {
     report(why, bad, when);
 }
 
+static u32 s_aimFrames = 0;  // frames, for the aiming options (below)
+// The European discs' refresh rate. They boot at 60 Hz (EURGB60: main.cpp, hw.cpp), and the game
+// switches itself to 50 Hz (PAL 640x528) when the player picks it: in the options' video row, or
+// on the 50/60 Hz screen the front end shows when B is held on controller 1 at its first tick (the
+// console's own way in; docs/REGIONS.md). Either way it calls SetRefreshRate (0x7F2071AC), which
+// writes hz (r13 - sdaRefreshHz) as 50.0 or 59.94 and its time step from it. The retrace follows
+// the game: 50 Hz while hz reads 50.0, the settings' rate otherwise, so the game runs at its own
+// speed. A cutscene skip runs its own rate and comes back to playRate(). USA: always the settings'.
+static bool s_hz50 = false;
+static int playRate() { return game::kPal && s_hz50 ? 50 : settings::get().fps; }
+static void palRateFrame() {
+    if constexpr (game::kPal) {
+        float hz = 0.f;
+        const u32 bits = rd32(kAddr.sdaBase - kAddr.sdaRefreshHz);
+        memcpy(&hz, &bits, 4);
+        const bool hz50 = hz == 50.f;
+        if (hz50 != s_hz50) {
+            s_hz50 = hz50;
+            logf("vi", "the game switched to %s: retraces at %d Hz%s", hz50 ? "50 Hz (PAL)" : "60 Hz (EURGB60)", playRate(),
+                 s_skip ? " after the cutscene skip" : "");
+            if (!s_skip) viSetRate(playRate());
+        } else if (hz50 && !s_skip && viRate() != 50.0) {
+            viSetRate(50);  // (the menu's apply sets the settings' rate)
+        }
+    }
+}
+
+static void playModeFrame();  // (the flight stick's throttle lever: below)
 void hleFrame() {
+    palRateFrame();
+    s_aimFrames++;  // (first: counted whatever returns early below)
     {
         u32 lo, hi;
         ringBounds(lo, hi);  // (issue #9: the GPU ring's bounds, taken while its object is mapped)
@@ -461,9 +778,12 @@ void hleFrame() {
     ringClampTestFrame();
     unlocksFrame();
     hangarFrame();
+    timeOfDayFrame();
     hudEdgesFrame();
+    playModeFrame();
     static const bool off = envFlag("R2_NO_HOLD_SKIP");
     if (off) return;
+    skipNoFade();  // (also once the skip itself has stopped: the transition can come later)
     static u64 lastTb = 0;
     const u64 tb = tbNow();
     const double real = lastTb ? std::min(std::max(double(tb - lastTb) / double(kTbClock), 0.0), 0.25) : 1.0 / 60.0;
@@ -477,6 +797,7 @@ void hleFrame() {
     static int bareFrames = 0;
     bareFrames = gfx::lastFrameDraws() <= 2 ? bareFrames + 1 : 0;
     const bool movie = bareFrames >= 30 && secondsSinceMovieRead() < 2.0;
+    s_moviePlaying.store(movie, std::memory_order_relaxed);  // (movies on the middle screen: gx_bridge.cpp)
     static bool wasMovie = false;
     if (movie != wasMovie) {
         logf("skip", "movie %s", movie ? "playing" : "over");
@@ -494,6 +815,7 @@ void hleFrame() {
     }();
     const bool scene = sceneSkip && s_sceneFrames >= 30 && s_hleFrames - s_sceneLast < 10;
     const bool cinematic = (lines > 0 && lines < 400) || movie || scene;
+    s_cinematic = cinematic;
     s_skipMovie = s_skip && movie;
     if (s_skipMovie && s_r13) [[unlikely]] endSkippedMovie(s_r13);
     static u32 lastLines = 0;
@@ -510,6 +832,7 @@ void hleFrame() {
         s_holdProgress = float(std::min(held / kHoldSeconds, 1.0));
         if (held >= kHoldSeconds) {
             s_skip = true;
+            gpViChanged();  // (R2_PERF_GPTHREAD=3: the GP's VI snapshot holds the skip)
             held = 0;
             s_holdProgress = 0.f;
             logf("skip", "B held: skipping to the end of the cutscene");
@@ -573,13 +896,14 @@ void hleFrame() {
         progMovie = false;
         held = 0;
         s_holdProgress = 0.f;
+        if (s_skip) gpViChanged();
         s_skip = false;
         s_skipMovie = false;
         g_injectButtons = 0;
         fullFrames = 0;
         skipping = 0;
         lastReport = 0;
-        viSetRate(settings::get().fps);
+        viSetRate(playRate());
         setDvdBoost(1.0);
         setAudioSpeed(1.0, false);
     }
@@ -603,14 +927,15 @@ void hleFrame() {
 // likely one of its fixed-size per-frame buffers overflowing with the extra objects, as Rogue
 // Leader's terrain tables did (hle_game_gswe64.cpp). It was a 9th texgen: hle_GXSetTexCoordGen2 below.
 static std::atomic<float> s_displayAspect{4.f / 3.f};
+static double displayAspectNow() { return s_displayAspect.load(std::memory_order_relaxed); }
 
 void setGameAspect(double aspect) {
     const float previous = s_displayAspect.exchange(float(aspect), std::memory_order_relaxed);
     if (previous != float(aspect)) logf("wide", "game camera aspect: the display's, %.4f", aspect);
 }
 
-constexpr u32 kCameraUpdateRet = 0x7F3AA480u;  // 0x7F3AA47C in the camera update (camera r31)
-constexpr u32 kSceneCameraRet = 0x7F5BC940u;   // 0x7F5BC93C: its aspect goes straight to MTXPerspective
+constexpr u32 kCameraUpdateRet = kAddr.cameraUpdateRet;  // 0x7F3AA47C in the camera update (camera r31)
+constexpr u32 kSceneCameraRet = kAddr.sceneCameraRet;   // 0x7F5BC93C: its aspect goes straight to MTXPerspective
 
 static void endSkippedCutscene(Ctx& c);  // (below)
 static void noteScene(Ctx& c);
@@ -637,7 +962,7 @@ void hle_ViewportAspect(Ctx& c) {
     const u32 lr = c.lr;
     const u32 camera = c.r[31];  // (the camera update keeps its camera there; preserved by the call)
     const u32 viewport = c.r[3];
-    f_7F3AF42C_orig(c);
+    orig_ViewportAspect(c);
     struct DiagOut { ~DiagOut() { if (fn) fn(); } std::function<void()> fn; } diagOut;
     static const bool diag = envFlag("R2_WIDE_DIAG");
     if (diag) {
@@ -660,6 +985,7 @@ void hle_ViewportAspect(Ctx& c) {
     // not moved to its end, no A taps, and every skip counts as stalled)
     static const bool stallTest = envFlag("R2_SKIP_STALL_TEST");
     if (s_skip && !s_skipMovie && !stallTest) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
+    skipNoFade();
     if (lr != kCameraUpdateRet && lr != kSceneCameraRet) return;
     // R2_WIDE_CULLING=1: the camera update only; 2: 0x7F5BC93C too (it builds small render-to-
     // texture views - the crash came right after a 96x96 one)
@@ -672,6 +998,11 @@ void hle_ViewportAspect(Ctx& c) {
     const double display = s_displayAspect.load(std::memory_order_relaxed);
     const double aspect = c.f[1];
     const u32 lines = pictureLines(aspect);
+    // Aurora draws the frame for those lines too (its letterbox factor; gx_bridge.cpp
+    // pictureLinesInOrder). With the VI off, a camera of the 4:3 aspect is a full picture's;
+    // others that tell nothing (a render-to-texture view's) leave them as they were.
+    if (lines) gfx::notePictureLines(lines);
+    else if (std::abs(aspect / (4.0 / 3.0) - 1.0) < 0.01) gfx::notePictureLines(480);
     if (gameCulling || display < 4.0 / 3.0 + 0.01 || !(aspect > 0.5 && aspect < 8.0)) return;
     // The picture's shape as the game draws it: 4:3, or in a letterboxed frame (the 304-line
     // cinematics, the turn-around at a map's edge) 4:3 stretched by 480 / lines, which Aurora
@@ -734,7 +1065,7 @@ void hle_CullingVolume(Ctx& c) {
         else if (static int m = 0; display < picture && m++ < 3)
             logf("wide", "cinematic culling left as it is for a camera of aspect %.3f (picture %.3f)", aspect, picture);
     }
-    if (open == 1.0) return f_7F3AA824_orig(c);
+    if (open == 1.0) return orig_CullingVolume(c);
     const u32 saved = rd32(camera + 0x70);
     float tanY;
     memcpy(&tanY, &saved, 4);
@@ -742,7 +1073,7 @@ void hle_CullingVolume(Ctx& c) {
     u32 w;
     memcpy(&w, &wider, 4);
     wr32(camera + 0x70, w);
-    f_7F3AA824_orig(c);
+    orig_CullingVolume(c);
     wr32(camera + 0x70, saved);
     static int n = 0;
     if (n++ < 3) logf("wide", "cinematic culling opened %.3fx vertically (%u lines, picture %.3f, display %.3f)", open, lines, 4.0 / 3.0 * 480.0 / lines, display);
@@ -764,7 +1095,7 @@ void hle_CullingVolume(Ctx& c) {
 // own frame (hleFrame), so the game's code needs no new hook (a new hook regenerates all of it).
 // Found by the code-search agents.
 static void endSkippedMovie(u32 r13) {
-    const u32 mgr = rd32(r13 - 0x7AA0);
+    const u32 mgr = rd32(r13 - kAddr.sdaMovieManager);
     if (mgr < 0x7E000000u || mgr >= 0x81800000u || rd32(mgr + 0x94) == 0xFFFFFFFFu || rd8(mgr + 0x89) || rd8(mgr + 1)) return;
     logf("skip", "movie marked ended (stream %d)", int(rd32(mgr + 0x94)));
     wr8(mgr + 1, 1);
@@ -780,16 +1111,16 @@ static void endSkippedMovie(u32 r13) {
 // whether a real-time cutscene is playing, its time moving (for full-frame ones: hleFrame)
 static void noteScene(Ctx& c) {
     static u32 lastTime = 0;
-    const u32 game = rd32(c.r[13] - 0x7F98);
+    const u32 game = rd32(c.r[13] - kAddr.sdaGameObject);
     u32 scene = 0;
     if (game >= 0x7E000000u && game < 0x81800000u) scene = rd32(game + 4);
     s_sceneSeen = 0;
-    if (scene >= 0x7E000000u && scene < 0x81800000u && rd32(scene + 0x1014) == 0x7F756630u) {
+    if (scene >= 0x7E000000u && scene < 0x81800000u && rd32(scene + 0x1014) == kAddr.csSceneVtable) {
         s_sceneSeen = scene;
         s_sceneSeenFlags = rd32(scene + 0x1154);
         s_sceneSeenTime = rd32(scene + 0x1040);
     }
-    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != 0x7F756630u ||
+    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != kAddr.csSceneVtable ||
         (rd32(scene + 0x1154) & 0x20000000u)) {
         s_sceneFrames = 0;
         return;
@@ -803,10 +1134,10 @@ static void noteScene(Ctx& c) {
 }
 
 static void endSkippedCutscene(Ctx& c) {
-    const u32 game = rd32(c.r[13] - 0x7F98);
+    const u32 game = rd32(c.r[13] - kAddr.sdaGameObject);
     if (game < 0x7E000000u || game >= 0x81800000u) return;
     const u32 scene = rd32(game + 4);
-    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != 0x7F756630u) return;
+    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != kAddr.csSceneVtable) return;
     if (rd32(scene + 0x1154) & 0x20000000u) return;
     const u32 now = rd32(scene + 0x1040), end = rd32(scene + 0x103C);
     float fn, fe;
@@ -821,6 +1152,69 @@ static void endSkippedCutscene(Ctx& c) {
     }
     logf("skip", "cutscene %s (id %u) moved from frame %.0f to its end, %.0f", name, rd32(scene + 0x1068), fn, fe);
     wr32(scene + 0x1040, end);
+    armNoFade(scene);
+}
+
+// No fade-out after a skipped cutscene (a playtester: "If that's skipped it should be instant"). A
+// cutscene that leads on to another part of the game (the intro, L_01_Yavin.02c02) ends with the
+// game's screen transition, a state at kFade: +0x2C a transition is pending (0x7F20FCDC asks for
+// one, the level +0x3C at 1), +0x30 a playing scene holds it back (0x7F20F9E4), +0x34 the scene
+// lets it go on anyway (0x7F20FA74: in its last 7.2 frames and at its end), +0x48 no fade. Each
+// frame 0x7F20F738 lowers the level by 1.5 a second while one is pending and not held back,
+// unless +0x48, and the picture's brightness is the lowest of +0x3C, +0x40 and +0x44 (to
+// 0x7F3B027C). The main loop (0x7F2004E8: 0x7F20FD3C) moves on once the level is under -0.1, or
+// at once with +0x48. The game's own skip (A / Start in a scene the save has seen, 0x7F37F2A0)
+// sets the game object's byte +0x12, and the scene's finish (its vtable's 0x24, 0x7F38094C,
+// called when its update returns 0) turns that into +0x48 (0x7F20FDF8): it cuts straight to
+// what comes next. This skip moves the scene's time to its end instead - a scene that played
+// out, whose update clears +0x12 (0x7F37F1C4) - so the fade-out played. So from the frame a skip
+// moves a scene to its end, while that scene is still the game's (it is until the transition
+// goes through: its finish runs each frame meanwhile), a pending transition gets +0x48, as the
+// game's own skip gives it. Nothing else changes: a scene that wasn't skipped never arms this,
+// and +0x48 lasts until the next request (0x7F20FCDC) or the reset (0x7F20F8F4) puts it back.
+// R2_SKIP_FADE=1: the fade-out as before (A/B).
+constexpr u32 kFade = kAddr.fadeState;
+static u32 s_noFadeScene = 0;  // the scene a skip moved to its end (0: none)
+static u64 s_noFadeSince = 0;  // when (guest time base)
+
+static float fadeLevel() {
+    float level;
+    const u32 bits = rd32(kFade + 0x3C);
+    memcpy(&level, &bits, 4);
+    return level;
+}
+
+static void armNoFade(u32 scene) {
+    static const bool keepFade = envFlag("R2_SKIP_FADE");
+    if (keepFade) {
+        logf("skip", "R2_SKIP_FADE: the game's fade-out is kept");
+        return;
+    }
+    s_noFadeScene = scene;
+    s_noFadeSince = tbNow();
+    if (vmMapped(kFade) && vmMapped(kFade + 0x4F))
+        logf("skip", "transition state at the skip: pending %u held %u scene-end %u level %.2f no-fade %u",
+             rd32(kFade + 0x2C), rd32(kFade + 0x30), rd32(kFade + 0x34), fadeLevel(), rd32(kFade + 0x48));
+    skipNoFade();
+}
+
+static void skipNoFade() {
+    if (!s_noFadeScene) [[likely]] return;
+    // still the scene the skip ended (the game object r13-0x7F98, its scene +4), still at its end
+    const u32 game = s_r13 ? rd32(s_r13 - kAddr.sdaGameObject) : 0;
+    const u32 scene = game >= 0x7E000000u && game < 0x81800000u ? rd32(game + 4) : 0;
+    const bool same = scene == s_noFadeScene && rd32(scene + 0x1014) == kAddr.csSceneVtable &&
+                      rd32(scene + 0x1040) == rd32(scene + 0x103C);
+    if (!same || tbNow() - s_noFadeSince > 10 * kTbClock) {
+        logf("skip", "skipped cutscene gone (%s): no-fade watch ended",
+             !same ? "another scene or none" : "10 s");
+        s_noFadeScene = 0;
+        return;
+    }
+    if (!vmMapped(kFade) || !vmMapped(kFade + 0x4F)) return;
+    if (!rd32(kFade + 0x2C) || rd32(kFade + 0x48)) return;  // (no transition yet, or already no fade)
+    wr32(kFade + 0x48, 1);
+    logf("skip", "transition after the skipped cutscene: no fade-out, as the game's own skip (level was %.2f)", fadeLevel());
 }
 
 void hle_GXSetTexCoordGen2(Ctx& c) {
@@ -832,7 +1226,7 @@ void hle_GXSetTexCoordGen2(Ctx& c) {
         }
         return;
     }
-    f_7F6374AC_orig(c);
+    orig_GXSetTexCoordGen2(c);
 }
 
 // The aim reticles (the AT-ST's on Ralltiir and Dubrillion, item 13). TargetingHud (0x7F5B4298)
@@ -845,8 +1239,8 @@ void hle_GXSetTexCoordGen2(Ctx& c) {
 // bridge with the point (gfx/gx_bridge.cpp, projected2D): they keep their 4:3 shape around it
 // and it stays where the game put it. The rest of the HUD (drawn elsewhere) keeps its layout.
 // R2_NO_PROJECTED_SPRITES=1 turns this off too (A/B).
-constexpr u32 kTargetingHud = 0x7F5B4298u, kTargetingHudEnd = 0x7F5B59B0u;
-constexpr u32 kHudTransform = 0x8009EEACu;  // f32 x, y (NDC), x scale, y scale
+constexpr u32 kTargetingHud = kAddr.targetingHud, kTargetingHudEnd = kAddr.targetingHudEnd;
+constexpr u32 kHudTransform = kAddr.hudTransform;  // f32 x, y (NDC), x scale, y scale
 
 static void gatherBp(u32 v) {
     wr8(0xCC008000, 0x61);
@@ -879,18 +1273,18 @@ constexpr float kHudSideX = 0.3f;
 void hle_HudElementDraw(Ctx& c) {
     if (c.lr < kTargetingHud || c.lr >= kTargetingHudEnd) {
         static const bool off = envFlag("R2_HUD_PIECES_AS_SPRITES");
-        if (off) return f_7F59E2D4_orig(c);
+        if (off) return orig_HudElementDraw(c);
         float x;
         const u32 xb = rd32(kHudTransform);
         memcpy(&x, &xb, 4);
         const u32 side = x < -kHudSideX ? 1 : x > kHudSideX ? 2 : 3;
         gatherBp(0x7E5C5241 | (side << 1));
-        f_7F59E2D4_orig(c);
+        orig_HudElementDraw(c);
         gatherBp(0x7E5C5240);
         return;
     }
     static const bool off = envFlag("R2_NO_PROJECTED_SPRITES");
-    if (off) return f_7F59E2D4_orig(c);
+    if (off) return orig_HudElementDraw(c);
     static bool logged = false;
     if (!logged) {
         logged = true;
@@ -899,7 +1293,7 @@ void hle_HudElementDraw(Ctx& c) {
     gatherBp(0x7E5C5231);
     gatherBp(0x7E000000u | hudFixed(rd32(kHudTransform)));
     gatherBp(0x7E000000u | hudFixed(rd32(kHudTransform + 4)));
-    f_7F59E2D4_orig(c);
+    orig_HudElementDraw(c);
     gatherBp(0x7E5C5230);
 }
 
@@ -914,7 +1308,7 @@ void hle_HudElementDraw(Ctx& c) {
 // bridge (gfx/gx_bridge.cpp, hud2D): only additive quads inside go to Aurora as HUD 2D.
 void hle_HudPanels(Ctx& c) {
     gatherBp(0x7E5C5251);
-    f_7F59DC2C_orig(c);
+    orig_HudPanels(c);
     gatherBp(0x7E5C5250);
 }
 // --- Passcodes ---------------------------------------------------------------------------------
@@ -935,7 +1329,7 @@ void hle_HudPanels(Ctx& c) {
 // guest's retrace) and only while both pages of the block are in the game's page table, so
 // they end up in the game's save as if the codes had been entered.
 namespace {
-constexpr u32 kProgress = 0x7F824EA8u, kCheatBits = kProgress + 0x2AE8u;
+constexpr u32 kProgress = kAddr.progressBlock, kCheatBits = kProgress + 0x2AE8u;
 struct Unlock {
     const char* name;
     const char* help;
@@ -1111,7 +1505,7 @@ static void unlocksFrame() {
 // again after it.
 static void hle_ProgressLoad(Ctx& c) {
     s_saveLoading = true;
-    f_7F316454(c);
+    gfn::ProgressLoad(c);
     s_saveLoaded = true;
     s_applyRecord = true;
     s_saveLoading = false;
@@ -1134,9 +1528,78 @@ static void hle_ProgressLoad(Ctx& c) {
 // completed: player 2 flies it in place of the A-wing the first time. With the passcode off (the
 // Cheats tab) the bay holds the A-wing again. The save and the single-player hangars are not
 // touched.
+// --- Tatooine Training's time of day -------------------------------------------------------------
+// The front end (0x7F5EE8B0, 0x7F5EF444) calls 0x7F326940, which reads the console's clock
+// (OSGetTime, OSTicksToCalendarTime) and keeps one of four numbers at r13 - sdaTimeOfDay: 0 for
+// 6:00-9:59, 1 for 10:00-15:59, 2 for 16:00-19:59, 3 for 20:00-5:59. Tatooine Training's setup reads
+// it when the level loads: its fog and sky colors (0x7F325E24) and its resources (0x7F326760); the
+// mission's script (0x7F4F267C) and its end (0x7F316A38: a progress bit for each time of day flown)
+// read it during and after the mission. The slot is zero (bss) until the game's check runs.
+// The setting tatooine_time other than "clock" puts its choice in the slot, as if the clock had
+// shown an hour in that range, for this level alone (the game's other clock checks still follow
+// the clock: cpu.cpp timeBaseInit). It is written only while no level is loaded (the level's GPU
+// ring, r13 - sdaGpuRing, is 0 between levels) or at once after the game's own check has written
+// the slot (that runs only in the front end), never during a mission: the lighting, the script's
+// check and the progress bit always agree with the level as it was loaded. A change made during a
+// mission applies from the next level load.
+// The log line ("time of day: ...") comes only once the slot holds a value the game's check or
+// the setting put there: at boot the slot is set to kUnset, which the game's check overwrites
+// (before the check runs nothing reads it: its readers are Tatooine Training's, reached through
+// the front end). USA only (settings::kTatooineTimeVerified).
+static bool s_todAfterLoad = false;  // a save state was loaded (hleAfterLoad): the slot is the state's
+static void timeOfDayFrame() {
+    if constexpr (!settings::kTatooineTimeVerified) return;
+    constexpr u32 kSlot = kAddr.sdaBase - kAddr.sdaTimeOfDay;  // (main.dol small data: always mapped)
+    constexpr u32 kUnset = 0xFFFFFFFFu;
+    static const char* const kName[4] = {"morning", "day", "evening", "night"};
+    static bool armed = false;
+    static u32 lastSeen = kUnset;  // the slot as this function last left it
+    static int applied = -1;       // the setting last put in the slot (-1: the clock)
+    if (!armed) {
+        // the first retrace: long before the front end (the logos); the game's bss is cleared
+        armed = true;
+        if (rd32(kSlot) == 0) wr32(kSlot, kUnset);
+        lastSeen = rd32(kSlot);
+        return;
+    }
+    u32 v = rd32(kSlot);
+    // (only 0x7F326940 writes the slot besides this function; a save state's slot is the state's
+    // own, not a new reading of the clock: taken as it is, and logged)
+    const bool loaded = s_todAfterLoad;
+    s_todAfterLoad = false;
+    if (v > 3) {  // the game's check has not run yet
+        lastSeen = v;
+        return;
+    }
+    const bool gameWrote = v != lastSeen && !loaded;
+    const bool noLevel = rd32(kRingObjPtr) == 0;
+    const int forced = int(settings::get().tatooineTime) - 1;  // -1: the clock
+    const u32 clock = guestClockSeconds() % 86400;
+    const char* why = loaded ? "as the loaded save state holds it" : "from the game's clock check";
+    if (noLevel || gameWrote) {
+        if (forced >= 0 && v != u32(forced)) {
+            wr32(kSlot, u32(forced));
+            v = u32(forced);
+        } else if (forced < 0 && applied >= 0 && !gameWrote) {
+            // back to the clock: what the game's own check gives for the clock now
+            const u32 h = clock / 3600;
+            v = h >= 6 && h <= 9 ? 0 : h >= 10 && h <= 15 ? 1 : h >= 16 && h <= 19 ? 2 : 3;
+            wr32(kSlot, v);
+            why = "the setting back to clock: the game's ranges for the clock now";
+        }
+        applied = forced;
+    }
+    if (forced >= 0 && applied == forced && v == u32(forced)) why = "forced by the setting tatooine_time";
+    if (v != lastSeen || loaded) {
+        logf("hle", "time of day: Tatooine Training's lighting set %u (%s), %s; the game's clock %02u:%02u%s", v,
+             kName[v], why, clock / 3600, clock / 60 % 60, noLevel ? "" : " (in a level)");
+        lastSeen = v;
+    }
+}
+
 static void hangarFrame() {
-    constexpr u32 kShown = 0x7F66CE44u, kFlyable = 0x7F66CE88u, kOffered = 0x7F66CECCu;
-    constexpr u32 kPlayer2Craft = 0x800A88A0u - 0x5C94u;  // (r13 is 0x800A88A0)
+    constexpr u32 kShown = kAddr.hangarShown, kFlyable = kAddr.hangarFlyable, kOffered = kAddr.hangarOffered;
+    constexpr u32 kPlayer2Craft = kAddr.sdaBase - kAddr.sdaPlayer2Craft;  // (r13 is 0x800A88A0)
     constexpr u8 kJedi = 28, kEnd = 50;
     constexpr u32 kMax = 64;  // (each list has 68 bytes, the next one's start)
     if (!vmMapped(kShown)) return;  // (the three lists share a page)
@@ -1197,8 +1660,8 @@ static void hle_StreamReadDone(Ctx& c) {
         wr32(c.r[1], sp);
         c.r[3] = id;
         c.r[4] = c.r[1] + 8;
-        c.lr = 0x7F3E80C0u;
-        f_7F2064BC(c);
+        c.lr = kAddr.streamReadDoneRet;
+        gfn::StreamRecordLookup(c);
         if (c.r[3]) stream = rd32(c.r[1] + 8);
         c.r[1] = sp;
     }
@@ -1215,7 +1678,7 @@ static void hle_StreamReadDone(Ctx& c) {
     c.r[3] = status;
     c.r[4] = id;
     c.lr = lr;
-    f_7F3E80A0(c);
+    gfn::StreamReadDone(c);
     if (early && rd32(stream + 0x40) == kOurStop) wr32(stream + 0x40, 0);
 }
 
@@ -1235,7 +1698,7 @@ static u32 pausedObject(Ctx& c, u32 handle) {  // the game's handle lookup (0x7F
     const u32 r3 = c.r[3], lr = c.lr;
     c.r[3] = handle;
     c.lr = 0;
-    f_7F2FC4E0(c);
+    gfn::HandleLookup(c);
     const u32 obj = c.r[3];
     c.r[3] = r3;
     c.lr = lr;
@@ -1265,8 +1728,8 @@ static void pauseEventUpdate(Ctx& c, const char* what) {
     Orig(c);
     pauseEventDiag(what, ev, obj, state, c.r[3]);
 }
-static void hle_TextPauseUpdate(Ctx& c) { pauseEventUpdate<0x158, f_7F383450>(c, "text"); }
-static void hle_ObjectPauseUpdate(Ctx& c) { pauseEventUpdate<0x164, f_7F3854B0>(c, "object"); }
+static void hle_TextPauseUpdate(Ctx& c) { pauseEventUpdate<0x158, gfn::TextPauseUpdate>(c, "text"); }
+static void hle_ObjectPauseUpdate(Ctx& c) { pauseEventUpdate<0x164, gfn::ObjectPauseUpdate>(c, "object"); }
 
 // The front end's graphics FIFO switch (0x7F3B7324, FIFO size r3, from 0x7F313584 about 13 s
 // into the boot): the game hands the boot FIFO's memory (GXGetFifoBase(GXGetCPUFifo()), 0x10200
@@ -1289,42 +1752,42 @@ void hle_GfxFifoSetup(Ctx& c) {
     wr32(c.r[1] + 0xC, c.r[31]);
     wr32(sp + 4, lr);
     u32 size = c.r[3];
-    c.lr = 0x7F3B7340u;
-    f_7F6360A0(c);  // GXGetCPUFifo
-    wr32(c.r[13] - 0x7AE0, c.r[3]);
-    c.lr = 0x7F3B734Cu;
-    f_7F635D44(c);  // GXGetFifoBase
+    c.lr = kAddr.fifoSetupRetGetCpuFifo;
+    gfn::GXGetCPUFifo(c);  // GXGetCPUFifo
+    wr32(c.r[13] - kAddr.sdaCpuFifo, c.r[3]);
+    c.lr = kAddr.fifoSetupRetGetFifoBase;
+    gfn::GXGetFifoBase(c);  // GXGetFifoBase
     const u32 oldBase = c.r[3];
-    constexpr u32 kFifoState = 0x7F840000u - 0x7ED4u;  // the new FIFO object
+    constexpr u32 kFifoState = kAddr.fifoState;  // the new FIFO object
     c.r[3] = kFifoState, c.r[4] = 0x80;
-    c.lr = 0x7F3B7364u;
-    f_8003D410(c);
-    c.r[3] = 0x7F840000u - 0x7E54u, c.r[4] = 0x80;
-    c.lr = 0x7F3B7374u;
-    f_8003D410(c);
+    c.lr = kAddr.fifoSetupRetClear1;
+    gfn::ClearBytes(c);
+    c.r[3] = kAddr.fifoState2, c.r[4] = 0x80;
+    c.lr = kAddr.fifoSetupRetClear2;
+    gfn::ClearBytes(c);
     size = (size + 0x1F) & ~0x1Fu;
     c.r[3] = size + 0x40, c.r[4] = 0xE;
-    c.lr = 0x7F3B7388u;
-    f_80004330(c);  // the new FIFO's memory
+    c.lr = kAddr.fifoSetupRetAlloc;
+    gfn::HeapAlloc(c);  // the new FIFO's memory
     const u32 mem = c.r[3];
-    wr32(c.r[13] - 0x7ADC, mem);
+    wr32(c.r[13] - kAddr.sdaFifoMem, mem);
     c.r[3] = kFifoState, c.r[4] = mem, c.r[5] = size;
-    c.lr = 0x7F3B73A0u;
-    f_7F6357F8(c);  // GXInitFifoBase
+    c.lr = kAddr.fifoSetupRetInitBase;
+    gfn::GXInitFifoBase(c);  // GXInitFifoBase
     c.r[3] = kFifoState, c.r[4] = size - 0x4000, c.r[5] = size - 0x10000;
-    c.lr = 0x7F3B73B0u;
-    f_7F6358D4(c);  // watermarks
+    c.lr = kAddr.fifoSetupRetWatermarks;
+    gfn::GXFifoWatermarks(c);  // watermarks
     c.r[3] = kFifoState;
-    c.lr = 0x7F3B73B8u;
-    f_7F3B7528(c);  // waits for the GPU, then the CPU and GP use the new FIFO
+    c.lr = kAddr.fifoSetupRetSwitch;
+    gfn::FifoSwitch(c);  // waits for the GPU, then the CPU and GP use the new FIFO
     // (moved here from before the FIFO setup)
     static int logged = 0;
     if (logged++ < 4) logf("game", "boot FIFO %08X+10200 goes to the VM after the switch to %08X", oldBase, mem);
     c.r[3] = oldBase, c.r[4] = 0x10200;
-    c.lr = 0x7F3B7358u;
-    f_80007754(c);
-    wr32(c.r[13] - 0x7AD8, size);
-    wr32(c.r[13] - 0x7AD0, 1);
+    c.lr = kAddr.fifoSetupRetToVm;
+    gfn::MemToVm(c);
+    wr32(c.r[13] - kAddr.sdaFifoSize, size);
+    wr32(c.r[13] - kAddr.sdaFifoReady, 1);
     c.r[30] = rd32(c.r[1] + 8);
     c.r[31] = rd32(c.r[1] + 0xC);
     c.r[1] = sp;
@@ -1341,19 +1804,973 @@ void hle_PSMTXConcat(Ctx& c) {
 #ifdef R2_PERF_HLE_NATIVE
     if (s_perfHle && perfMtxConcat(c)) return;
 #endif
-    f_8003EBA8_orig(c);
+    orig_PSMTXConcat(c);
 }
 void hle_PSMTXMultVec(Ctx& c) {
 #ifdef R2_PERF_HLE_NATIVE
     if (s_perfHle && perfMtxMultVec(c)) return;
 #endif
-    f_8003E7A0_orig(c);
+    orig_PSMTXMultVec(c);
 }
 void hle_Mtx43ToMtxScaled(Ctx& c) {
 #ifdef R2_PERF_HLE_NATIVE
     if (s_perfHle && perfMtx43Scaled(c)) return;
 #endif
-    f_8004136C_orig(c);
+    orig_Mtx43ToMtxScaled(c);
+}
+
+// --- Aiming options (CONTROLS page, "AIMING") ---
+// The player's controls reach a game object through its input object: 0x7F843BCC + 0x530 * player,
+// +0 the pad port; the five axes (stick X / Y, C-stick X / Y, triggers) as the pad gives them at
+// +8 [n], smoothed at +0x50, with the per-axis inversion at +0x68 and as the objects read them at
+// +0x80 (getters 0x7F2DE0A4 = +0x68, 0x7F2DE0D0 = +0x80, the raw +8 when neither flag is set);
+// +0x138 is the index of "control 0" (vertical: stick Y, up +1 in +0x80) and +0x13C of "control 1"
+// (horizontal: stick X, right +1), 0xFFFF for none. An object finds its input with its vtable (at
+// +0x68C; 8-byte entries: this-adjust, function) slot 0x168: null for AI. The options change what
+// the game's function reads from these arrays while it runs and put the values back afterwards,
+// so nothing else in the frame sees them. The functions are vtable functions (no direct call in
+// the generated code), so replaceFn reaches every call.
+constexpr u32 kAxisArrays[] = {0x08, 0x50, 0x68, 0x80};
+static u32 objectInput(Ctx& c, u32 obj) {  // the object's vtable slot 0x168; 0 for none (AI)
+    const u32 vt = rd32(obj + 0x68C);
+    if (vt < 0x7E000000u || vt >= 0x81800000u) return 0;
+    const u32 fn = rd32(vt + 0x16C);
+    if (!fn) return 0;
+    u32 r[8];
+    double f[8], p[8];
+    for (int i = 0; i < 8; i++) r[i] = c.r[3 + i], f[i] = c.f[1 + i], p[i] = c.ps1[1 + i];  // (the arguments)
+    const u32 lr = c.lr;
+    c.r[3] = obj + u32(s32(s16(rd16(vt + 0x168))));
+    c.lr = 0;
+    dispatch(c, fn);
+    const u32 input = c.r[3];
+    for (int i = 0; i < 8; i++) c.r[3 + i] = r[i], c.f[1 + i] = f[i], c.ps1[1 + i] = p[i];
+    c.lr = lr;
+    return input >= 0x7E000000u && input < 0x81800000u && rd32(input) < 4u ? input : 0;
+}
+static u32 axisIndex(u32 input, bool vertical) {  // control 0 / 1's axis (0..4), or 5 for none
+    const u32 n = rd32(input + (vertical ? 0x138u : 0x13Cu));
+    return n < 5u ? n : 5u;
+}
+// R2_AIM_LOG=<n>: the options' numbers every n calls / frames (tests).
+static u32 aimLogEvery() {
+    static const u32 n = getenv("R2_AIM_LOG") ? u32(atoi(getenv("R2_AIM_LOG"))) : 0;
+    return n;
+}
+
+// AT-ST vertical aim (setting atst_aim_vertical, percent; the maintainer: a little too sensitive vertically).
+// The player's AT-ST (Guns of Dubrillion; resource Atst_ply) aims with 0x7F474C68, a vtable
+// function that 0x7F475838 calls every frame (r3 the walker, f1 the frame's time): it reads
+// control 1 and control 0 (+0x13C / +0x138 above), shapes the pair (0x7F3F1690) and moves the aim
+// by stick * time: the aim point +0xB44 (x, y; clamped to +-1) in one view, the gun's pitch +0xAB8
+// (stick y * time * the constant at 0x7F7A08C4; clamped to the walker's limits) in the other
+// (0x7F4755EC). 0x7F47A7EC is its twin for a walker whose fields sit 0x2C lower (aim +0xB18,
+// pitch +0xA8C). The stick's y is used for nothing else there. The setting scales control 0 while
+// the function runs: the aim moves up and down at that percent of the game's speed, in the cockpit
+// and the chase view; left and right, walking and turning are untouched. 100: the game's own
+// function, unchanged. AI walkers (no input object) are untouched.
+// The seat each port's player is in (s_aimFrames when its aim function last ran for the player's
+// object), for the flight stick (playModeFrame below): only looked at with the flight stick on, so
+// a controller's game takes the same path as before.
+static u32 s_turretFrame[4] = {}, s_walkerFrame[4] = {};
+static void noteSeat(Ctx& c, u32 obj, u32* frames) {
+    if (!settings::get().hotas) return;
+    if (const u32 input = objectInput(c, obj)) frames[rd32(input) & 3] = s_aimFrames;
+}
+
+template <u32 Addr, GuestFn Orig, u32 Pitch>
+static void hle_AtstAim(Ctx& c) {
+    constexpr u32 kAimY = Pitch + 0x90u;  // (the aim point's y: +0xB48 / +0xB1C)
+    noteSeat(c, c.r[3], s_walkerFrame);
+    const int pct = settings::get().atstAimVertical;
+    const u32 every = aimLogEvery();
+    if (pct == 100 && !every) {
+        Orig(c);
+        return;
+    }
+    static u32 calls = 0;
+    const bool log = every && calls++ % every == 0;
+    const u32 walker = c.r[3];
+    const u32 input = objectInput(c, walker);
+    const u32 n = input ? axisIndex(input, true) : 5u;
+    if (n > 4) {
+        if (log) logf("aim", "AT-ST %08X (%08X): no player input (input %08X, control 0 axis %u)", walker, Addr, input, n);
+        Orig(c);
+        return;
+    }
+    const float k = float(std::clamp(pct, 25, 150)) / 100.f;
+    u32 saved[4];
+    for (int a = 0; a < 4; a++) {
+        const u32 at = input + kAxisArrays[a] + 4u * n;
+        saved[a] = rd32(at);
+        if (pct != 100) wr32(at, fbits(bflt(saved[a]) * k));
+    }
+    const float y0 = bflt(rd32(walker + kAimY)), p0 = bflt(rd32(walker + Pitch));
+    Orig(c);
+    if (log)
+        logf("aim", "AT-ST %08X (%08X): stick y %+.3f x %.2f; aim y %+.4f -> %+.4f, pitch %+.4f -> %+.4f", walker, Addr,
+             bflt(saved[3]), k, y0, bflt(rd32(walker + kAimY)), p0, bflt(rd32(walker + Pitch)));
+    if (pct != 100)
+        for (int a = 0; a < 4; a++) wr32(input + kAxisArrays[a] + 4u * n, saved[a]);
+}
+
+// Turret aim that stays put (setting turret_aim_hold; the maintainer: gun turrets and the AT-AT spring back
+// to the center). The gun seats - the stationary turrets and the AT-AT - aim with one of five
+// vtable functions of the same shape: 0x7F4539E4, 0x7F455A5C, 0x7F45B2A8, 0x7F45D638 and
+// 0x7F46FDF8 (r3 the gun, f1 the frame's time). Each reads control 1 and control 0 (and the
+// C-stick, raw +8 [+0x14C / +0x148]), shapes them (0x7F3F12F4, 0x7F3F1690 in 0x7F45D638, then
+// 0x7F3F145C with the gun's curves) and makes the aim's target the stick's position times the
+// gun's reach (in 0x7F45B2A8: yaw -x * +0xAE4, pitch y * +0xAE8; the others have the same fields
+// elsewhere); the aim (+0x9CC / +0x9D0 there) then swings to that target (0x7F4456A0). So the
+// target is wherever the stick is, and back at the center when the stick is let go. The AT-ST's
+// aim instead moves by stick * time and stays (hle_AtstAim above).
+// With the setting on, these functions read a held stick instead: a position per pad port that
+// the stick moves at kHeldStickRate (full deflection: center to edge in a second; clamped to +-1)
+// and that stays where it is left, so the aim stays too; the game's shaping, reach and swing are
+// unchanged. The held position starts at the center whenever the player is on a different gun (or
+// after 10 frames without one, or a state load). Off: the game's own functions. AI gunners (no
+// input object) are untouched.
+constexpr float kHeldStickRate = 1.0f;  // held position per second at full deflection
+struct HeldStick {
+    u32 gun = 0, frame = 0;
+    float pos[4][2] = {};  // per axis array (as each holds the stick: raw, smoothed, inverted, final), x and y
+};
+static HeldStick s_held[4];  // per pad port
+// The flight stick's turret aim that keeps the gun where the stick leaves it (hotas_turret_aim=follow,
+// the default, or stay; a playtest, December 9: "the turret needs to stop moving when the stick stops
+// moving", and let go, the gun must stay where it was left, not go back to the center). Follow: the gun
+// follows the stick while it is held and the spring's return is not followed; stay: the gun moves as far
+// as the stick is pushed away from its center. stick_hold.h says how, and why not the held aim's stick x
+// time above (it kept moving while the hand rested off center).
+// Like the held aim, each of the input object's four arrays gets its own aim (the smoothed and the
+// inverted one follow the stick in their own way), the game's function reads those while it runs
+// and the stick's values are put back afterwards; the game's shaping, reach and swing are unchanged,
+// and the stick's deadzone, Response and Sensitivity have already shaped what the arrays hold
+// (hotas.cpp). In follow, the final array (+0x80, as the objects read it) decides for all four when the
+// stick is held, springing back or at its center, so they freeze and let go together.
+// The aim is kept as long as the seat is the same (stickhold::Seat): the same gun, level and mode, and no
+// fighter flown or AT-ST driven since. A pause (or any frames without the gun's aim function) keeps it
+// (the review, December 9: a pause over 10 frames sent the gun back to center). It starts again at the
+// center on another gun, another level, after flying / an AT-ST, when the gun is aimed without the player
+// (left, or the player died: its aim function ran with no input object), a state load (hleAfterLoad), a
+// controller taking over the port, or another mode. Only for a port the flight stick drives
+// (hotas::drivesMainStick): with a controller, or the flight stick off, the turrets are as before.
+struct StickAim {
+    stickhold::Seat seat;
+    stickhold::Axis axis[4][2];  // stay: per axis array (raw, smoothed, inverted, final), x and y
+    stickhold::Gate gate[2];     // follow: x and y, from the final array
+    stickhold::Aim aim[4][2];    // follow: per axis array, x and y
+};
+static StickAim s_stickAim[4];  // per pad port
+static u32 otherSeatFrame(int port);  // (the last frame the port's player flew a fighter or drove an AT-ST; below)
+template <u32 Addr>
+static void stickTurretAim(Ctx& c, GuestFn orig, u32 gun, u32 input, float dt, int mode) {
+    const int port = int(rd32(input) & 3);
+    StickAim& h = s_stickAim[port];
+    constexpr u32 kLevel = kAddr.sceneRowValue;  // (the game's level number now: 0x7F66C9F0)
+    const stickhold::Seat seat{gun, vmMapped(kLevel) ? rd32(kLevel) : 0u, otherSeatFrame(port), mode};
+    if (!(h.seat == seat)) {
+        h = StickAim{};
+        h.seat = seat;
+        // (opt-in, as 0.3.2 keeps new diagnostics: R2_HOTAS_LOG=1 or R2_AIM_LOG=<n>)
+        static const bool logOn = envFlag("R2_HOTAS_LOG");
+        if (logOn || aimLogEvery())
+            logf("aim", "turret %08X (%08X): the flight stick aims it, hotas_turret_aim=%s (the FLIGHT STICK page's Turret aim): %s, "
+                        "player port %d", gun, Addr, settings::hotasTurretAimKey(mode),
+                 mode == settings::kHotasTurretStay ? "each push moves the gun and it stays"
+                                                    : "the gun follows the stick and keeps its aim when the stick springs back",
+                 port);
+    }
+    const u32 n[2] = {axisIndex(input, false), axisIndex(input, true)};
+    u32 saved[4][2] = {};
+    stickhold::FollowStep st[2];
+    for (int i = 0; i < 2; i++)
+        if (n[i] <= 4 && mode != settings::kHotasTurretStay) st[i] = h.gate[i].step(bflt(rd32(input + 0x80 + 4u * n[i])), dt);
+    for (int a = 0; a < 4; a++)
+        for (int i = 0; i < 2; i++) {
+            if (n[i] > 4) continue;
+            const u32 at = input + kAxisArrays[a] + 4u * n[i];
+            saved[a][i] = rd32(at);
+            const float v = bflt(saved[a][i]);
+            wr32(at, fbits(mode == settings::kHotasTurretStay ? h.axis[a][i].step(v) : h.aim[a][i].apply(st[i], v)));
+        }
+    orig(c);
+    if (const u32 every = aimLogEvery(); every && s_aimFrames % every == 0)
+        logf("aim", "turret %08X (%08X): flight stick %+.3f %+.3f, aim %+.3f %+.3f (%s%s)", gun, Addr,
+             n[0] < 5 ? bflt(saved[3][0]) : 0.f, n[1] < 5 ? bflt(saved[3][1]) : 0.f,
+             mode == settings::kHotasTurretStay ? h.axis[3][0].aim : h.aim[3][0].aim,
+             mode == settings::kHotasTurretStay ? h.axis[3][1].aim : h.aim[3][1].aim, settings::hotasTurretAimKey(mode),
+             mode == settings::kHotasTurretStay ? "" : st[0].frozen || st[1].frozen ? ", spring: frozen" : st[0].rest && st[1].rest ? ", let go" : "");
+    for (int a = 0; a < 4; a++)
+        for (int i = 0; i < 2; i++)
+            if (n[i] <= 4) wr32(input + kAxisArrays[a] + 4u * n[i], saved[a][i]);
+}
+template <u32 Addr, GuestFn Orig>
+static void hle_TurretAim(Ctx& c) {
+    noteSeat(c, c.r[3], s_turretFrame);
+    // (the flight stick's turret, below, needs the input object even with turret_aim_hold off; with
+    // the flight stick off this is the same early return as before)
+    if (!settings::get().turretAimHold && !settings::get().hotas) {
+        Orig(c);
+        return;
+    }
+    const u32 gun = c.r[3];
+    const float dt = std::clamp(float(c.f[1]), 0.f, 0.1f);
+    const u32 input = objectInput(c, gun);
+    if (!input) {
+        // (the gun aimed without a player: one the flight stick aimed was left, or its player died)
+        for (StickAim& a : s_stickAim)
+            if (a.seat.gun == gun) a = StickAim{};
+        Orig(c);
+        return;
+    }
+    HeldStick& h = s_held[rd32(input) & 3];
+    // The flight stick with hotas_turret_aim=follow (the default) or stay: the gun keeps its aim when
+    // the stick is let go (stickTurretAim above). With =center, the position stick below (the game's own).
+    if (const int mode = settings::get().hotasTurretAim; mode != settings::kHotasTurretCenter && hotas::drivesMainStick(int(rd32(input) & 3))) {
+        h = HeldStick{};
+        stickTurretAim<Addr>(c, Orig, gun, input, dt, mode);
+        return;
+    }
+    s_stickAim[rd32(input) & 3] = StickAim{};  // (a controller on the port, or =center: the stick's aim starts again)
+    // A flight stick aiming (playtest, December 8: "it keeps moving after I stop moving my control"):
+    // the held aim moves by the stick's deflection times time, so a flight stick held a little off
+    // center (where the hand stops) kept the aim moving. A flight stick springs back to its center
+    // and is a position stick: the gun gets its position as it is, the game's own aim (target =
+    // stick x reach, as with the option off). The controller on the port keeps the held aim, from
+    // the center again (h reset) once it moves. (drivesMainStick is false with the flight stick off.)
+    if (hotas::drivesMainStick(int(rd32(input) & 3))) {
+        // (the line is opt-in, as 0.3.2 keeps new diagnostics: R2_HOTAS_LOG=1 or R2_AIM_LOG=<n>)
+        static const bool logOn = envFlag("R2_HOTAS_LOG");
+        static u32 loggedGun = 0;
+        if (gun != loggedGun) {
+            loggedGun = gun;
+            if (logOn || aimLogEvery())
+                logf("aim", "turret %08X (%08X): the flight stick aims it as a position stick (turret_aim_hold is for the controller)",
+                     gun, Addr);
+        }
+        h = HeldStick{};
+        // R2_AIM_LOG=<n>: the stick as the gun reads it and, for 0x7F455A5C (the playtest's guns), the
+        // two fields it reads after setting its target (+0xA6C / +0xA70, most likely its current aim;
+        // not traced further): whether the aim goes on moving once the stick is still (the game's own
+        // swing, the same with a controller).
+        const u32 every = aimLogEvery();
+        const bool log = every && s_aimFrames % every == 0;
+        const u32 nx = axisIndex(input, false), ny = axisIndex(input, true);
+        const float a0 = bflt(rd32(gun + 0xA6C)), b0 = bflt(rd32(gun + 0xA70));
+        Orig(c);
+        if (log)
+            logf("aim", "turret %08X (%08X): flight stick %+.3f %+.3f%s aim %+.4f %+.4f -> %+.4f %+.4f", gun, Addr,
+                 nx < 5 ? bflt(rd32(input + 0x80 + 4 * nx)) : 0.f, ny < 5 ? bflt(rd32(input + 0x80 + 4 * ny)) : 0.f,
+                 Addr == kAddr.turretAim2Fn ? "" : " (not 0x7F455A5C: the aim fields may be others)", a0, b0,
+                 bflt(rd32(gun + 0xA6C)), bflt(rd32(gun + 0xA70)));
+        return;
+    }
+    if (!settings::get().turretAimHold) {  // (the flight stick on, a controller aiming: the game's own)
+        Orig(c);
+        return;
+    }
+    if (h.gun != gun || s_aimFrames - h.frame > 10) {
+        h = HeldStick{};
+        h.gun = gun;
+        logf("aim", "turret aim held on gun %08X (%08X, vtable %08X), player port %u", gun, Addr, rd32(gun + 0x68C),
+             rd32(input));
+    }
+    h.frame = s_aimFrames;
+    const u32 n[2] = {axisIndex(input, false), axisIndex(input, true)};
+    u32 saved[4][2] = {};
+    for (int a = 0; a < 4; a++)
+        for (int i = 0; i < 2; i++) {
+            if (n[i] > 4) continue;
+            const u32 at = input + kAxisArrays[a] + 4u * n[i];
+            saved[a][i] = rd32(at);
+            float& p = h.pos[a][i];
+            p = std::clamp(p + bflt(saved[a][i]) * kHeldStickRate * dt, -1.f, 1.f);
+            wr32(at, fbits(p));
+        }
+    Orig(c);
+    if (const u32 every = aimLogEvery(); every && s_aimFrames % every == 0)
+        logf("aim", "turret %08X (%08X, vtable %08X): stick %+.3f %+.3f held %+.3f %+.3f", gun, Addr,
+             rd32(gun + 0x68C), n[0] < 5 ? bflt(saved[3][0]) : 0.f, n[1] < 5 ? bflt(saved[3][1]) : 0.f, h.pos[3][0],
+             h.pos[3][1]);
+    for (int a = 0; a < 4; a++)
+        for (int i = 0; i < 2; i++)
+            if (n[i] <= 4) wr32(input + kAxisArrays[a] + 4u * n[i], saved[a][i]);
+}
+
+// HOTAS flight sim controls (experimental, hotas.h flightSimRoll; docs/HOTAS_FLIGHT_MODEL.md).
+// The fighters' flight step each frame (the four fighter classes, vtables 0x7F770188, 0x7F772DF0,
+// 0x7F7766F8, 0x7F777840; both functions below are only ever called through them, so they are
+// replaced in the table and no code is regenerated):
+// - 0x7F43F5EC (slot 0x810) turns the controller into the craft's turn rates, degrees a second, at
+//   +0x3FC (pitch, about the craft's own right), +0x400 (yaw, about the world's up) and +0x404
+//   (roll, about its own nose). The main stick's X gives both yaw and roll there: the roll steers
+//   the bank toward the turn's (about 40 degrees at full), and nothing levels it afterwards.
+// - 0x7F441AB4 (slot 0x630, later in the same frame) adds the knocks (+0x6A4) into +0x3F0 (the
+//   step), lets 0x7F440FE4 (slot 0x618) limit it - a step that would bank the craft past the
+//   craft's limits (its handling data, slot 0x178: +0x4C / +0x50, -38.4 / 38.4 degrees for the
+//   B-wing; pitch +0x40 / +0x44) or that is tiny is zeroed - then rotates the orientation
+//   (quaternion +0x2DC, set by 0x7F42E5E4) by step * dt: roll, then pitch, then yaw.
+// With flight sim controls the main stick's X carries only the yaw axis (hotas.cpp); here the roll
+// rate becomes the stick's roll axis (rolling without turning, yawing without banking) and the bank
+// limit lets it through, so the craft rolls all the way round. Only the craft flown from the
+// stick's port (its input object, +0x524, holds the port at +0); AI craft have none.
+// degrees a second at full roll: the FLIGHT STICK page's "Roll speed" (hotas_roll_rate, default 180)
+static float simRollRate() { return float(std::clamp(settings::get().hotasRollRate, 60, 400)); }
+static bool simCraft(u32 craft, float& roll) {
+    int port = 0;
+    if (!hotas::flightSimRoll(port, roll)) return false;
+    const u32 input = rd32(craft + 0x524);
+    return input && rd32(input) == u32(port);
+}
+// R2_FS_LOG=<n> (tests): the rates' and limits' numbers for the stick's craft every n frames
+static u32 simLogEvery() {
+    static const u32 n = getenv("R2_FS_LOG") ? u32(atoi(getenv("R2_FS_LOG"))) : 0;
+    return n;
+}
+static u32 s_simFrame = 0;
+// Pitch and yaw at full strength together. Both reach the game as the pad's main stick (yaw its X,
+// pitch its Y), and the SDK's PADClamp (0x8002DA3C, region 15 / 72 / 40) holds the stick inside an
+// octagon: full pitch with full yaw comes out as about 0.56 of each, so pulling while yawing
+// weakened both (a playtest, November 29: "pitch interferes with yaw"). For the stick's craft, while the
+// game turns the stick into rates, its input object holds each axis as the pad would give it with
+// the other one centered (full at 87 / 127 of the travel, as PADClamp gives along an axis, but with
+// no dead zone of its own: the stick's is the only one), shaped by the stick's response curve; afterwards
+// the clamped values are put back for everything else. The game's own curves and rates still apply
+// to each axis. R2_FS_AXES=pad (tests): the clamped stick, as before.
+// the fighter flown from each port (it ran the fighters' rate step, below): its vtable as it was
+static u32 s_fighter[4] = {}, s_fighterVt[4] = {};
+static u32 s_fighterFrame[4] = {};  // (s_aimFrames when that port's fighter last ran its rate step: still flying)
+static void leverAttach(u32 craft, u32 input);  // (the speed lever and this craft's class: below)
+static void hle_FighterRates(Ctx& c) {
+    const u32 craft = u32(c.r[3]);
+    int port = 0;
+    float roll = 0.f, pitch = 0.f, yaw = 0.f;
+    const u32 input = rd32(craft + 0x524);
+    if (input && rd32(input) < 4u) s_fighter[rd32(input)] = craft, s_fighterVt[rd32(input)] = rd32(craft + 0x68C), s_fighterFrame[rd32(input)] = s_aimFrames;
+    if (input && rd32(input) < 4u) leverAttach(craft, input);
+    static const bool padAxes = getenv("R2_FS_AXES") && !strcmp(getenv("R2_FS_AXES"), "pad");
+    const bool sim = hotas::flightSimAxes(port, roll, pitch, yaw) && input && rd32(input) == u32(port);
+    // the input object's arrays (stick X at [0], Y at [1]): as read (+8), smoothed (+0x50), inverted
+    // (+0x68) and final (+0x80); each scaled by what the axis alone gives over what the pad gave
+    constexpr u32 kArrays[] = {0x08, 0x50, 0x68, 0x80};
+    u32 saved[4][2] = {};
+    bool scaled = false;
+    if (sim && !padAxes && port >= 0 && port < 4) {
+        const u32 rec = kAddr.padRecords + 36u * u32(port);
+        const float gotX = bflt(rd32(rec)), gotY = bflt(rd32(rec + 4));  // (Y: up negative)
+        // (review, December 8: the response curve before the pad clamp's map put its 15 / 127 floor over the
+        // curve's small values: 12-49 % of the travel did nothing. The stick's own dead zone is the
+        // only one: the axis maps to the pad's range with no floor, full where the pad clamp's map's is full
+        // (87 / 127 of the travel, as before), then the response curve shapes it)
+        const auto simAxis = [](float v) {
+            return hotas::simResponse(std::copysign(std::min(std::fabs(v) * 127.f / 87.f, 1.f), v));
+        };
+        const float wantX = simAxis(yaw), wantY = -simAxis(pitch);
+        const float kX = std::fabs(gotX) > 1e-6f ? wantX / gotX : 1.f, kY = std::fabs(gotY) > 1e-6f ? wantY / gotY : 1.f;
+        if (kX != 1.f || kY != 1.f) {
+            scaled = true;
+            for (int a = 0; a < 4; a++)
+                for (int i = 0; i < 2; i++) {
+                    const u32 at = input + kArrays[a] + 4u * u32(i);
+                    saved[a][i] = rd32(at);
+                    wr32(at, fbits(bflt(saved[a][i]) * (i ? kY : kX)));
+                }
+        }
+    }
+    gfn::FighterRates(c);
+    if (scaled)
+        for (int a = 0; a < 4; a++)
+            for (int i = 0; i < 2; i++) wr32(input + kArrays[a] + 4u * u32(i), saved[a][i]);
+    if (!sim) return;
+    if (const u32 n = simLogEvery(); n && s_simFrame % n == 0)
+        logf("hotas", "fs rates: axes p %+.2f y %+.2f r %+.2f pad %+.3f %+.3f in %+.3f %+.3f -> rates p %+.2f y %+.2f",
+             pitch, yaw, roll, bflt(rd32(kAddr.padRecords + 36u * u32(port))), bflt(rd32(kAddr.padRecords + 36u * u32(port) + 4)),
+             bflt(rd32(input + 0x80)), bflt(rd32(input + 0x84)), bflt(rd32(craft + 0x3FC)), bflt(rd32(craft + 0x400)));
+    static u32 logged = 0;
+    if (craft != logged) {
+        logged = craft;
+        logf("hotas", "flight sim controls fly craft %08X: its roll comes from the roll axis", craft);
+    }
+    wr32(craft + 0x404, fbits(roll * simRollRate()));
+    // Pitch and yaw speed (the FLIGHT STICK page, percent of the game's own rates)
+    const auto& st = settings::get();
+    const float kp = float(std::clamp(st.hotasPitchRate, 50, 200)) / 100.f, ky = float(std::clamp(st.hotasYawRate, 50, 200)) / 100.f;
+    wr32(craft + 0x3FC, fbits(bflt(rd32(craft + 0x3FC)) * kp));
+    wr32(craft + 0x400, fbits(bflt(rd32(craft + 0x400)) * ky));
+}
+// The pitch limit. The game's limiter (0x7F440FE4) zeroes the whole pitch step (+0x3F0) once the
+// craft's Euler pitch (slot 0x2C8 +0) is at the handling data's limit (slot 0x178: +0x40 / +0x44) and
+// the step's sign points further out. The game never banks past 38 degrees, so there a pitch step
+// is mostly a world pitch. With flight sim controls a pull at a steep bank is mostly a turn, yet a
+// nose a little past the limit still stops it dead (a playtest, November 29: "the controls hit a wall").
+// Here the pitch step is always kept, and the limit acts on the nose's true elevation instead
+// (hle_FighterRotate, after the rotation): only the part of the frame's rotation that would lift
+// (or drop) the nose past the limit is taken out; the rest of the turn goes on.
+// R2_FS_PITCH (tests): "game" the game's limiter as before, "free" no pitch limit at all.
+enum class SimPitch { Soft, Free, Game };
+static SimPitch simPitchMode() {
+    static const SimPitch m = [] {
+        const char* e = getenv("R2_FS_PITCH");
+        return !e ? SimPitch::Soft : !strcmp(e, "free") ? SimPitch::Free : !strcmp(e, "game") ? SimPitch::Game : SimPitch::Soft;
+    }();
+    return m;
+}
+// a virtual call on a fighter, the game's way (vtable at +0x68C; at the slot a this-adjust, at
+// slot + 4 the function); the result (r3). Only for getters the limiter itself calls.
+static u32 craftGet(Ctx& c, u32 craft, u32 slot) {
+    const u32 vt = rd32(craft + 0x68C), r3 = c.r[3], lr = c.lr;
+    const double f1 = c.f[1], p1 = c.ps1[1];
+    c.r[3] = craft + u32(s32(s16(rd16(vt + slot))));
+    c.lr = kAddr.fighterLimitsRet;
+    dispatch(c, rd32(vt + slot + 4));
+    const u32 out = c.r[3];
+    c.r[3] = r3, c.lr = lr, c.f[1] = f1, c.ps1[1] = p1;
+    return out;
+}
+struct SimLimits {
+    float pitchMin = 0, pitchMax = 0, eulerPitch = 0;
+    bool valid = false;
+};
+static SimLimits s_simLimits;  // (this frame's, for hle_FighterRotate)
+static bool s_qLayoutKnown = false;  // (hle_FighterRotate: the quaternion layout found)
+// Yaw as a rudder. The game turns the yaw step about the world's up (0x7F441AB4, after roll and pitch
+// about the craft's own axes). Banked 90 degrees, the world's up is the craft's pitch axis: yaw and
+// pitch then turn the craft about the same axis, and pulling while yawing the other way cancels
+// (a playtest, November 29: "I tried yawing while pitching the nose up and it refused to move"; measured
+// headless at 90 degrees of bank: pitch 48 deg/s, yaw 71.7 deg/s, both 23.9). With flight sim
+// controls the yaw step turns the craft about its own up instead (its nose left / right whatever
+// the attitude), with the same rate and sense as the game's when level: the three axes are each
+// the craft's own and act together at full rate. R2_FS_YAW=world (tests): the game's yaw.
+static bool simRudder() {
+    static const bool world = getenv("R2_FS_YAW") && !strcmp(getenv("R2_FS_YAW"), "world");
+    return !world && s_qLayoutKnown;
+}
+static float s_simYaw = 0;  // this frame's yaw step (degrees a second), for hle_FighterRotate
+static double s_simDt = 0;
+static void hle_FighterLimits(Ctx& c) {
+    const u32 craft = u32(c.r[3]);
+    float roll = 0.f;
+    if (!simCraft(craft, roll)) {
+        gfn::FighterLimits(c);  // (everything but the stick's craft with flight sim controls: the game's)
+        return;
+    }
+    const SimPitch mode = simPitchMode();
+    const double dt = c.f[1];
+    const u32 handling = craftGet(c, craft, 0x178), euler = craftGet(c, craft, 0x2C8);
+    // R2_FS_TEST_PITCH_LIMIT=<degrees> (tests): the craft's pitch limits as +-that for this call (the
+    // fighters in space have +-360, no limit; atmospheric missions have real ones)
+    static const char* testLimit = getenv("R2_FS_TEST_PITCH_LIMIT");
+    const u32 realMin = rd32(handling + 0x40), realMax = rd32(handling + 0x44);
+    if (testLimit) wr32(handling + 0x40, fbits(-float(atof(testLimit)))), wr32(handling + 0x44, fbits(float(atof(testLimit))));
+    SimLimits& L = s_simLimits;
+    L.pitchMin = bflt(rd32(handling + 0x40));
+    L.pitchMax = bflt(rd32(handling + 0x44));
+    L.eulerPitch = bflt(rd32(euler));
+    L.valid = true;
+    const u32 pitch = rd32(craft + 0x3F0), yaw = rd32(craft + 0x3F4), rollStep = rd32(craft + 0x3F8);
+    gfn::FighterLimits(c);
+    if (testLimit) wr32(handling + 0x40, realMin), wr32(handling + 0x44, realMax);
+    const u32 pitchAfter = rd32(craft + 0x3F0);
+    wr32(craft + 0x3F8, rollStep);  // the roll step, kept past the bank limit
+    if (mode != SimPitch::Game && pitchAfter == 0 && fabsf(bflt(pitch)) >= bflt(rd32(kAddr.fighterPitchFloor)))
+        wr32(craft + 0x3F0, pitch);  // the pitch step, kept past the game's pitch limit
+    // the yaw step: turned about the craft's own up by hle_FighterRotate, not the world's by the game
+    s_simYaw = 0;
+    if (simRudder()) {
+        s_simYaw = bflt(rd32(craft + 0x3F4)), s_simDt = dt;
+        wr32(craft + 0x3F4, 0);
+    }
+    if (const u32 n = simLogEvery(); n && s_simFrame++ % n == 0)
+        logf("hotas", "fs limits: step p %+.2f y %+.2f r %+.2f -> p %+.2f (game's %+.2f) | euler p %+.2f h %+.2f b %+.2f | "
+             "pitch limits %+.2f %+.2f bank %+.2f %+.2f | flags %08X | fwd %+.4f %+.4f %+.4f right.y %+.4f up.y %+.4f",
+             bflt(pitch), bflt(yaw), bflt(rollStep), bflt(rd32(craft + 0x3F0)), bflt(pitchAfter), L.eulerPitch,
+             bflt(rd32(euler + 4)), bflt(rd32(euler + 8)), L.pitchMin, L.pitchMax, bflt(rd32(handling + 0x4C)),
+             bflt(rd32(handling + 0x50)), rd32(craft + 0x2BC), bflt(rd32(craft + 0x328)), bflt(rd32(craft + 0x32C)),
+             bflt(rd32(craft + 0x330)), bflt(rd32(craft + 0x314)), bflt(rd32(craft + 0x320)));
+}
+
+// Orientation maths for the soft pitch limit. The game's quaternions (+0x2CC set, +0x2DC working)
+// are read in whichever of four layouts (x y z w or w x y z, the rotation or its inverse) rebuilds
+// the craft's matrix (rows right, up, forward at +0x310): found on the first frame that allows it.
+namespace fsq {
+constexpr double kPiD = 3.14159265358979323846;
+struct V3 {
+    double x, y, z;
+};
+static V3 sub(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+static double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+static V3 scale(V3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+static V3 norm(V3 a) {
+    const double l = std::sqrt(dot(a, a));
+    return l > 1e-9 ? scale(a, 1.0 / l) : a;
+}
+struct M3 {  // m[j]: the world direction of the craft's axis j (right, up, forward)
+    V3 m[3];
+};
+static void readQ(u32 at, int layout, double q[4]) {  // as x y z w of the rotation
+    const double a = bflt(rd32(at)), b = bflt(rd32(at + 4)), c = bflt(rd32(at + 8)), d = bflt(rd32(at + 12));
+    if (layout & 1) q[0] = b, q[1] = c, q[2] = d, q[3] = a;
+    else q[0] = a, q[1] = b, q[2] = c, q[3] = d;
+    if (layout & 2) q[0] = -q[0], q[1] = -q[1], q[2] = -q[2];
+}
+static void writeQ(u32 at, int layout, const double q[4], const double old[4]) {
+    double r[4] = {q[0], q[1], q[2], q[3]};
+    if (r[0] * old[0] + r[1] * old[1] + r[2] * old[2] + r[3] * old[3] < 0)  // (the same hemisphere as before)
+        r[0] = -r[0], r[1] = -r[1], r[2] = -r[2], r[3] = -r[3];
+    if (layout & 2) r[0] = -r[0], r[1] = -r[1], r[2] = -r[2];
+    const double o[4] = {(layout & 1) ? r[3] : r[0], (layout & 1) ? r[0] : r[1], (layout & 1) ? r[1] : r[2],
+                         (layout & 1) ? r[2] : r[3]};
+    for (int i = 0; i < 4; i++) wr32(at + 4 * i, fbits(float(o[i])));
+}
+static M3 fromQ(const double q[4]) {
+    double x = q[0], y = q[1], z = q[2], w = q[3];
+    const double l = std::sqrt(x * x + y * y + z * z + w * w);
+    if (l > 1e-9) x /= l, y /= l, z /= l, w /= l;
+    M3 r;  // (the columns of the rotation matrix)
+    r.m[0] = {1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)};
+    r.m[1] = {2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)};
+    r.m[2] = {2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)};
+    return r;
+}
+static void toQ(const M3& a, double q[4]) {  // fromQ's inverse
+    const double R00 = a.m[0].x, R11 = a.m[1].y, R22 = a.m[2].z;  // R[i][j]: component i of a.m[j]
+    const double R10 = a.m[0].y, R01 = a.m[1].x, R20 = a.m[0].z, R02 = a.m[2].x, R21 = a.m[1].z, R12 = a.m[2].y;
+    const double t = R00 + R11 + R22;
+    if (t > 0) {
+        const double s = std::sqrt(t + 1.0) * 2;
+        q[3] = 0.25 * s, q[0] = (R21 - R12) / s, q[1] = (R02 - R20) / s, q[2] = (R10 - R01) / s;
+    } else if (R00 > R11 && R00 > R22) {
+        const double s = std::sqrt(1.0 + R00 - R11 - R22) * 2;
+        q[3] = (R21 - R12) / s, q[0] = 0.25 * s, q[1] = (R01 + R10) / s, q[2] = (R02 + R20) / s;
+    } else if (R11 > R22) {
+        const double s = std::sqrt(1.0 + R11 - R00 - R22) * 2;
+        q[3] = (R02 - R20) / s, q[0] = (R01 + R10) / s, q[1] = 0.25 * s, q[2] = (R12 + R21) / s;
+    } else {
+        const double s = std::sqrt(1.0 + R22 - R00 - R11) * 2;
+        q[3] = (R10 - R01) / s, q[0] = (R02 + R20) / s, q[1] = (R12 + R21) / s, q[2] = 0.25 * s;
+    }
+}
+static V3 rotate(V3 v, V3 axis, double ang) {  // about a unit axis (Rodrigues)
+    const double c = std::cos(ang), s = std::sin(ang), d = dot(axis, v) * (1 - c);
+    const V3 x = cross(axis, v);
+    return {v.x * c + x.x * s + axis.x * d, v.y * c + x.y * s + axis.y * d, v.z * c + x.z * s + axis.z * d};
+}
+static V3 readV(u32 at) { return {bflt(rd32(at)), bflt(rd32(at + 4)), bflt(rd32(at + 8))}; }
+static double elevation(V3 fwd, V3 up) { return std::asin(std::clamp(dot(norm(fwd), up), -1.0, 1.0)); }
+}  // namespace fsq
+
+// The rotation step (0x7F441AB4, slot 0x630: limits the step, then rotates the working quaternion
+// +0x2DC by it). For the stick's craft with flight sim controls: if this frame's rotation took the
+// nose's elevation past the game's pitch limit, and further out than it was, the craft is turned back
+// to the limit about the world's horizontal axis across the nose. Heading and bank keep what the rest
+// of the step did to them, so a banked pull at the limit goes on turning.
+static int s_qLayout = -1;
+static int s_pitchSign = 0;  // the game's Euler pitch: +1 the nose's elevation, -1 minus it
+static u32 s_simCorrections = 0;
+static void hle_FighterRotate(Ctx& c) {
+    using namespace fsq;
+    const u32 craft = u32(c.r[3]);
+    float roll = 0.f;
+    if (!simCraft(craft, roll)) {
+        gfn::FighterRotate(c);
+        return;
+    }
+    s_simLimits.valid = false;
+    if (s_qLayout < 0) {  // the quaternion's layout: the one that rebuilds the matrix from +0x2CC
+        const M3 rows{{readV(craft + 0x310), readV(craft + 0x31C), readV(craft + 0x328)}};
+        double best = 1e9;
+        int bestLayout = -1;
+        for (int layout = 0; layout < 4; layout++) {
+            double q[4];
+            readQ(craft + 0x2CC, layout, q);
+            const M3 m = fromQ(q);
+            double e = 0;
+            for (int j = 0; j < 3; j++) e += dot(sub(m.m[j], rows.m[j]), sub(m.m[j], rows.m[j]));
+            if (e < best) best = e, bestLayout = layout;
+        }
+        if (best < 1e-4) {
+            s_qLayout = bestLayout;
+            s_qLayoutKnown = true;
+            logf("hotas", "flight sim pitch limit: the craft's quaternion has layout %d (off by %.2g)", s_qLayout, best);
+        }
+    }
+    const V3 up = norm(readV(kAddr.worldUp));  // the world's up (the yaw axis)
+    double q0[4] = {};
+    if (s_qLayout >= 0) readQ(craft + 0x2DC, s_qLayout, q0);
+    const double elev0 = s_qLayout >= 0 ? elevation(fromQ(q0).m[2], up) : 0;
+    const double dt = c.f[1];
+    s_simYaw = 0;
+    gfn::FighterRotate(c);  // (sets s_simLimits and s_simYaw, through hle_FighterLimits)
+    const SimLimits L = s_simLimits;
+    if (s_qLayout < 0 || !L.valid) return;
+    if (s_simYaw != 0) {  // the yaw, about the craft's own up (right-handed, as the game's about the world's)
+        double qy[4];
+        readQ(craft + 0x2DC, s_qLayout, qy);
+        const M3 m = fromQ(qy);
+        const double ang = double(s_simYaw) * s_simDt * kPiD / 180.0;
+        M3 r;
+        for (int j = 0; j < 3; j++) r.m[j] = rotate(m.m[j], norm(m.m[1]), ang);
+        double q[4];
+        toQ(r, q);
+        writeQ(craft + 0x2DC, s_qLayout, q, qy);
+        wr32(craft + 0x3F4, fbits(float(s_simYaw * s_simDt)));  // (the step as the game leaves it: this frame's degrees)
+    }
+    if (const u32 n = simLogEvery(); n && s_simFrame % n == 1) {  // this frame's rotation: axis (world, and the craft's own), rate
+        double q1[4];
+        readQ(craft + 0x2DC, s_qLayout, q1);
+        const double d[4] = {q1[3] * -q0[0] + q1[0] * q0[3] + q1[1] * -q0[2] - q1[2] * -q0[1],
+                             q1[3] * -q0[1] - q1[0] * -q0[2] + q1[1] * q0[3] + q1[2] * -q0[0],
+                             q1[3] * -q0[2] + q1[0] * -q0[1] - q1[1] * -q0[0] + q1[2] * q0[3],
+                             q1[3] * q0[3] - q1[0] * -q0[0] - q1[1] * -q0[1] - q1[2] * -q0[2]};  // q1 * conj(q0): world frame
+        const double sn = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        const V3 ax = sn > 1e-9 ? V3{d[0] / sn, d[1] / sn, d[2] / sn} : V3{0, 0, 0};
+        const double ang = 2 * std::atan2(sn, std::fabs(d[3])) * (d[3] < 0 ? -1 : 1);
+        const M3 m0 = fromQ(q0);
+        logf("hotas", "fs rotation: %.2f deg/s about world %+.3f %+.3f %+.3f = craft right %+.3f up %+.3f fwd %+.3f (dt %.4f, up %+.2f %+.2f %+.2f, 6D0 %X)",
+             dt > 0 ? ang * 180 / kPiD / dt : 0.0, ax.x, ax.y, ax.z, dot(ax, m0.m[0]), dot(ax, m0.m[1]), dot(ax, m0.m[2]), dt, up.x,
+             up.y, up.z, rd32(craft + 0x6D0));
+    }
+    if (simPitchMode() != SimPitch::Soft) return;
+    // the sign of the game's Euler pitch against the elevation, learned once the nose is clearly up or
+    // down (until then no limit applies: the game's limits are far from level)
+    const double elev0Deg = elev0 * 180.0 / kPiD;
+    if (!s_pitchSign && std::fabs(L.eulerPitch) > 10 && std::fabs(elev0Deg) > 10 &&
+        std::fabs(std::fabs(L.eulerPitch) - std::fabs(elev0Deg)) < 3) {
+        s_pitchSign = L.eulerPitch * elev0Deg > 0 ? 1 : -1;
+        logf("hotas", "flight sim pitch limit: the game's pitch is %sthe nose's elevation (%.1f, %.1f)",
+             s_pitchSign > 0 ? "" : "minus ", L.eulerPitch, elev0Deg);
+    }
+    if (!s_pitchSign) return;
+    const double a = s_pitchSign * L.pitchMin * kPiD / 180.0, b = s_pitchSign * L.pitchMax * kPiD / 180.0;
+    const double lo = std::min(a, b), hi = std::max(a, b);  // (as elevations)
+    double q1[4];
+    readQ(craft + 0x2DC, s_qLayout, q1);
+    const M3 m = fromQ(q1);
+    const double elev1 = elevation(m.m[2], up);
+    double target;
+    if (elev1 > hi && elev1 > elev0) target = std::max(hi, elev0);
+    else if (elev1 < lo && elev1 < elev0) target = std::min(lo, elev0);
+    else return;
+    const V3 axis = norm(cross(m.m[2], up));  // horizontal, across the nose
+    if (dot(axis, axis) < 0.5) return;
+    double ang = elev1 - target;
+    for (int tries = 0; tries < 2; tries++, ang = -ang) {  // (whichever sense brings the nose back)
+        M3 r;
+        for (int j = 0; j < 3; j++) r.m[j] = rotate(m.m[j], axis, ang);
+        const double e = elevation(r.m[2], up);
+        if (std::fabs(e - target) > std::fabs(elev1 - target) * 0.5 + 1e-6) continue;
+        double q[4];
+        toQ(r, q);
+        writeQ(craft + 0x2DC, s_qLayout, q, q1);
+        if (simLogEvery() && s_simCorrections++ % simLogEvery() == 0)
+            logf("hotas", "fs pitch limit: elevation %.2f -> %.2f, back to %.2f (limits %.1f..%.1f)", elev0Deg,
+                 elev1 * 180.0 / kPiD, e * 180.0 / kPiD, lo * 180.0 / kPiD, hi * 180.0 / kPiD);
+        return;
+    }
+}
+
+// HOTAS speed lever (hotas_throttle_mode=speed; hotas.h speedLever, docs/HOTAS_FLIGHT_MODEL.md "The
+// speed lever"). The fighters' speed step, 0x7F43E534 (craft, dt), each frame: the commanded speed
+// (slot 0x3B8 get, 0x3C0 set) moves by the triggers, read from the input object (+0x524) as the
+// digital "brake" (action 8, mask +0xD8) plus the raw analog axis that control 3 names (+0x144: the
+// L trigger) and "boost" (action 9, mask +0xDC; control 2, +0x140: R):
+// - brake alone (x): toward lerp(cruise, lowest, x) - cruise slot 0x3F8, lowest slot 0x3E8 - at
+//   the handling data's (slot 0x178) +0x28 a second;
+// - boost (x): straight to lerp(cruise, boost, x) - boost slot 0x3F0 - (+0x790 / +0x794 the boost's
+//   flags; the per-player object at 0x7F845158[+0x2B8] +0x48 gets -brake / +boost / 0: the
+//   engine's sound and look);
+// - neither: back to cruise at +0x24 a second; clamped to the boost speed at the end.
+// It is called directly (bl) by six small per-class speed steps, each called only through its
+// class's vtable: those are replaced here. For the stick's fighter only (the craft that ran the
+// fighters' rate step for the stick's port), the brake axis holds 1 - lever while the game's step
+// runs (put back afterwards), so the lever's place sets the speed the game steers to, from the
+// lowest (back) to cruise (the top of the lever's range); the boost zone is the R trigger on the
+// port itself (hotas.cpp), the game's own boost. Nothing reaches the pad's L: on foot nothing changes.
+// R2_SPEED_LOG=<n> (tests): the speed step's numbers for the stick's fighter every n frames.
+// The speed step's vtable slot, and the craft and frame for which the lever last reached a speed step
+// (leverAttach, below the six replaced steps).
+// The slot is 0x620 (December 10, proven on the PC): the run-time check below printed "the speed
+// step's slot is 0x620, not 0x800: craft ...'s class (vtable 7F771FE0) holds its speed step 7F4478EC
+// there" for the X-wing. The earlier guesses were both wrong:
+// - 0x808 (first version): the X-wing's slot 0x808 held 0x7F447CE0, the class's wing step, while its
+//   speed step (0x7F4478EC, one of the six) ran from somewhere else. Slot 0x808 is each class's own
+//   step for its speed factor (the wings, the surge of a full boost, the snowspeeder's flaps).
+// - 0x800 (vr2m-12 to vr2m-14, and this proposal before): the fighters' rate step (0x7F43F5EC,
+//   slot 0x810) calls two slots with the frame's time, 0x800 and then 0x620, both as (craft, frame time). 0x620 was thought to hold
+//   another base function (0x7F44148C) because of the order of the base class's code; that was never
+//   read from a vtable, and the vtable says otherwise. (Another class in the same log, vtable
+//   7F7ADF50, holds 0x7F489028 in 0x800: not a speed step.)
+// The six per-class steps all take (craft in r3, frame time in f1) and call the fighters' speed step
+// 0x7F43E534 with that time, the same call the rate step makes through 0x620. Still checked at run
+// time: when the stick flies a craft whose class has one of the six, its vtable says which slot that
+// step sits in (leverAttach); a different answer moves the slot and undoes what was replaced.
+constexpr u32 kSpeedSlotDefault = 0x620;
+static u32 s_speedSlot = kSpeedSlotDefault;
+static bool s_speedSlotProven = false;
+static u32 s_leverRanCraft = 0, s_leverRanFrame = 0;
+static float craftGetF(Ctx& c, u32 craft, u32 slot) {  // a float getter (f1), the game's way
+    const u32 vt = rd32(craft + 0x68C), r3 = c.r[3], lr = c.lr;
+    const double f1 = c.f[1], p1 = c.ps1[1];
+    c.r[3] = craft + u32(s32(s16(rd16(vt + slot))));
+    c.lr = kAddr.fighterLimitsRet;
+    dispatch(c, rd32(vt + slot + 4));
+    const float out = float(c.f[1]);
+    c.r[3] = r3, c.lr = lr, c.f[1] = f1, c.ps1[1] = p1;
+    return out;
+}
+static void fighterSpeed(Ctx& c, GuestFn orig, u32 fn) {
+    const u32 craft = u32(c.r[3]);
+    int port = 0;
+    float lever = 1.f;
+    bool boost = false;
+    // Is r3 the stick's craft? Asked before any guest memory is read through r3: leverAttach (below)
+    // may put this code in front of a function that other kinds of objects share (whatever their
+    // class's speed slot holds, s_speedSlot), and for those r3 + 0x524 is not an input pointer, so reading
+    // through it could touch any address (an I/O register, a page of the paged code). The stick's
+    // craft is known without reading memory (s_fighter, set by the rate step).
+    if (!hotas::speedLever(port, lever, boost) || port < 0 || port > 3 || !craft || craft != s_fighter[port]) {
+        orig(c);
+        return;
+    }
+    const u32 input = rd32(craft + 0x524);
+    if (!input || rd32(input) != u32(port) || rd32(craft + 0x68C) != s_fighterVt[port]) {
+        orig(c);
+        return;
+    }
+    const u32 idx = rd32(input + 0x144);  // (control 3: the brake's analog axis, 0xFFFF none)
+    const u32 at = input + 8 + 4 * idx;
+    const bool inject = idx < 6;
+    const u32 saved = inject ? rd32(at) : 0;
+    const float want = boost ? 0.f : std::clamp(1.f - lever, 0.f, 1.f);
+    if (inject) wr32(at, fbits(std::max(bflt(saved), want)));  // (a controller's L on the port: the more brake)
+    s_leverRanCraft = craft, s_leverRanFrame = s_aimFrames;  // (leverAttach's watch: the lever reached this craft)
+    static u32 logged = 0;
+    if (craft != logged) {
+        logged = craft;
+        const u32 vt = rd32(craft + 0x68C);
+        logf("hotas", "speed lever flies craft %08X (vtable %08X, speed step %08X, brake axis %u; speed get %08X set %08X, "
+             "lowest %08X, boost %08X, cruise %08X; the class's speed slot 0x%X (%s) holds %08X)", craft, vt, fn, idx,
+             rd32(vt + 0x3B8 + 4), rd32(vt + 0x3C0 + 4), rd32(vt + 0x3E8 + 4), rd32(vt + 0x3F0 + 4), rd32(vt + 0x3F8 + 4),
+             s_speedSlot, s_speedSlotProven ? "proven" : "assumed", rd32(vt + s_speedSlot + 4));
+    }
+    const double dt = c.f[1];
+    orig(c);
+    if (inject) wr32(at, saved);
+    static const u32 every = getenv("R2_SPEED_LOG") ? u32(atoi(getenv("R2_SPEED_LOG"))) : 0;
+    static u32 frame = 0;
+    if (every && frame++ % every == 0) {
+        const u32 handling = craftGet(c, craft, 0x178), motion = craftGet(c, craft, 0x228);
+        const u32 player = rd32(craft + 0x2B8), pobj = player < 4 ? rd32(kAddr.playerObjects + 4 * player) : 0;
+        logf("hotas", "speed: lever %.3f boost %d brake in %.3f | speed %.2f actual %.2f | lowest %.2f cruise %.2f boost %.2f | "
+             "rates +24 %.2f +28 %.2f +30 %u | flags 790 %u 794 %u | engine %.2f | axes L %u R %u raw %.3f %.3f | dt %.4f",
+             lever, boost, want, craftGetF(c, craft, 0x3B8), motion ? bflt(rd32(motion + 0x3C)) : 0.f, craftGetF(c, craft, 0x3E8),
+             craftGetF(c, craft, 0x3F8), craftGetF(c, craft, 0x3F0), bflt(rd32(handling + 0x24)), bflt(rd32(handling + 0x28)),
+             rd32(handling + 0x30), rd32(craft + 0x790), rd32(craft + 0x794), pobj ? bflt(rd32(pobj + 0x48)) : 0.f, idx,
+             rd32(input + 0x140), bflt(rd32(input + 8 + 4 * std::min<u32>(idx, 5))),
+             bflt(rd32(input + 8 + 4 * std::min<u32>(rd32(input + 0x140), 5))), dt);
+    }
+}
+template <u32 Fn, void (*Orig)(Ctx&)>
+static void hle_FighterSpeed(Ctx& c) {
+    fighterSpeed(c, Orig, Fn);
+}
+// Fighter classes without a speed step of their own (playtest, December 9: "throttle isn't working
+// despite being keyed in", in co-op's Hoth snowspeeder and Maw Y-wing; the X-wing missions before
+// them were fine). Only six fighter classes have a small speed step that calls the fighters' one
+// directly, and only those six were replaced above. About twenty more classes derive from the
+// same fighter class (their constructors call its constructor, 0x7F43A0A4) and have no such step:
+// their vtable's speed slot holds the fighters' speed step itself (or a step of the class's own),
+// which the game reaches only through the vtable, so no replaced function ran for those craft and
+// the lever did nothing in them while the roll axis (the rate step, shared by all) worked.
+// The slot is 0x620 (s_speedSlot, above: why, and why not 0x808 or 0x800 as first written).
+// So for the stick's craft, each frame its rate step runs: when its class's speed slot holds a
+// function that is not one of the six, that function is replaced in the function table too (once
+// for each such function, at most eight) by the same code as the six: the brake axis holds
+// 1 - lever while the game's own step runs, for the stick's craft only; every other craft of the
+// class (player 2's, the AI's) runs the game's step untouched. No address is needed: the slot is
+// the same in every release. The direct calls from the six steps do not go through the table, so
+// nothing is done twice.
+// R2_LEVER_SLOT=0 turns this off (the six steps only, as before). R2_LEVER_SLOT=<hex> names the
+// slot (808: the first version's, 800: vr2m-12 to vr2m-14's, for an A/B run). A slot named this way is kept even when a vtable
+// says otherwise (no run-time correction), so the A side of an A/B run really is the old behavior
+// for the whole session; the disagreement is logged once.
+// R2_HOTAS_LOG=1: a line for each craft the stick flies that says how the lever reaches it, or why
+// not. Without it: one line if the lever was attached and its speed step never ran in two seconds
+// of flying (then the slot is not what sets that craft's speed: the line lists the functions the
+// update and the rate step call with the frame's time, for the next look).
+constexpr int kLeverSteps = 8;
+static u32 s_leverStepAddr[kLeverSteps] = {};
+static GuestFn s_leverStepOrig[kLeverSteps] = {};
+template <int I>
+static void hle_FighterSpeedSlot(Ctx& c) {
+    fighterSpeed(c, s_leverStepOrig[I], s_leverStepAddr[I]);
+}
+static const GuestFn kLeverStepHooks[kLeverSteps] = {
+    hle_FighterSpeedSlot<0>, hle_FighterSpeedSlot<1>, hle_FighterSpeedSlot<2>, hle_FighterSpeedSlot<3>,
+    hle_FighterSpeedSlot<4>, hle_FighterSpeedSlot<5>, hle_FighterSpeedSlot<6>, hle_FighterSpeedSlot<7>};
+// Which slot of this vtable holds one of the six per-class speed steps (0: none of them is in it).
+// The fighters' vtables end below 0xA60 (the update's last call is slot 0xA58); an entry is eight
+// bytes, the function in its second word.
+static u32 leverSixSlot(u32 vt) {
+    for (u32 slot = 0x600; slot < 0xA60; slot += 8) {
+        const u32 fn = rd32(vt + slot + 4);
+        if (fn == kAddr.fighterSpeed1Fn || fn == kAddr.fighterSpeed2Fn || fn == kAddr.fighterSpeed3Fn ||
+            fn == kAddr.fighterSpeed4Fn || fn == kAddr.fighterSpeed5Fn || fn == kAddr.fighterSpeed6Fn) return slot;
+    }
+    return 0;
+}
+static void leverAttach(u32 craft, u32 input) {
+    int port = 0;
+    float lever = 1.f;
+    bool boost = false;
+    // (R2_LEVER_SLOT: 0 off, another hex number the slot to start from)
+    static const u32 slotEnv = [] { const char* e = getenv("R2_LEVER_SLOT"); return e && *e ? u32(strtoul(e, nullptr, 16)) : 1u; }();
+    static const bool slotOff = slotEnv == 0;
+    // (a slot named by R2_LEVER_SLOT is used as given: never moved by a vtable's answer, below)
+    static const bool slotFromEnv = [] {
+        if (slotEnv >= 0x600 && slotEnv < 0xA60 && !(slotEnv & 7)) {
+            s_speedSlot = slotEnv;
+            logf("hotas", "speed lever: slot 0x%X from R2_LEVER_SLOT, kept as given (no run-time correction)", slotEnv);
+            return true;
+        }
+        return false;
+    }();
+    static const bool logOn = envFlag("R2_HOTAS_LOG");
+    const bool leverOn = hotas::speedLever(port, lever, boost) && port >= 0 && port <= 3;
+    if (!leverOn && !logOn) return;  // (a controller's game, or another throttle mode: nothing here)
+    const u32 inPort = rd32(input);
+    if (leverOn && inPort != u32(port)) return;  // (another player's craft: never the lever's)
+    const u32 vt = rd32(craft + 0x68C);
+    const bool vtOk = vt >= 0x7E000000u && vt < 0x81800000u;
+    // The slot, proven or corrected by this class's own vtable, once for each vtable: a class with one
+    // of the six holds it in the speed slot. If that is not the slot in use, every function replaced
+    // through the wrong slot gets its own code back (it was some other step of its class).
+    static u32 sixVtOf[4] = {}, sixSlotOf[4] = {};  // (for each port: the two players' classes can differ)
+    if (vtOk && vt != sixVtOf[inPort & 3]) sixVtOf[inPort & 3] = vt, sixSlotOf[inPort & 3] = leverSixSlot(vt);
+    const u32 sixSlot = vtOk ? sixSlotOf[inPort & 3] : 0;
+    if (vtOk && sixSlot && slotFromEnv && sixSlot != s_speedSlot) {
+        static bool told = false;  // (once: the A/B run keeps the slot it was given)
+        if (!told) {
+            told = true;
+            logf("hotas", "speed lever: craft %08X's class (vtable %08X) holds its speed step %08X at slot 0x%X, not 0x%X; "
+                 "R2_LEVER_SLOT named 0x%X, so it is kept (not corrected)", craft, vt, rd32(vt + sixSlot + 4), sixSlot,
+                 s_speedSlot, s_speedSlot);
+        }
+    }
+    // (only for the stick's own craft: with the lever off - R2_HOTAS_LOG alone - this logs, never moves
+    // the slot or puts a function back)
+    if (leverOn && vtOk && sixSlot && !slotOff && !slotFromEnv && (!s_speedSlotProven || sixSlot != s_speedSlot)) {
+        if (sixSlot != s_speedSlot) {
+            int undone = 0;
+            for (int i = 0; i < kLeverSteps; i++)
+                if (s_leverStepAddr[i]) replaceFn(s_leverStepAddr[i], s_leverStepOrig[i]), s_leverStepAddr[i] = 0, s_leverStepOrig[i] = nullptr, undone++;
+            logf("hotas", "speed lever: the speed step's slot is 0x%X, not 0x%X: craft %08X's class (vtable %08X) holds its speed step "
+                 "%08X there; %d function%s replaced through the wrong slot put back", sixSlot, s_speedSlot, craft, vt,
+                 rd32(vt + sixSlot + 4), undone, undone == 1 ? "" : "s");
+            s_speedSlot = sixSlot;
+        } else
+            logf("hotas", "speed lever: slot 0x%X is the speed step's: craft %08X's class (vtable %08X) holds its speed step %08X there",
+                 s_speedSlot, craft, vt, rd32(vt + sixSlot + 4));
+        s_speedSlotProven = true;
+    }
+    const u32 fn = vtOk ? rd32(vt + s_speedSlot + 4) : 0;
+    // how the lever reaches this craft: 0 not (why), 1 one of the six, 2 its slot's function replaced
+    // before, 3 replaced now
+    int how = 0;
+    const char* why = "";
+    int slot = -1;
+    if (!leverOn) why = "the speed lever is off (the stick off or not in use, another throttle mode, or online)";
+    else if (!vtOk) why = "the craft's vtable is not a game address";
+    else if (sixSlot) how = 1;  // (wherever it sits: replaced at the start, and it calls the fighters' step itself)
+    else {
+        for (int i = 0; i < kLeverSteps && slot < 0; i++)
+            if (s_leverStepAddr[i] == fn) slot = i;
+        if (slot >= 0) how = 2;
+        else if (slotOff) why = "its class has none of the six speed steps and R2_LEVER_SLOT=0 keeps to those";
+        else if (GuestFn orig = lookupFn(fn); !orig) why = "its class's speed slot holds no recompiled function";
+        else {
+            for (int i = 0; i < kLeverSteps && slot < 0; i++)
+                if (!s_leverStepAddr[i]) slot = i;
+            if (slot < 0) why = "eight other classes' speed steps are replaced already (no room)";
+            else {
+                s_leverStepAddr[slot] = fn, s_leverStepOrig[slot] = orig;
+                replaceFn(fn, kLeverStepHooks[slot]);
+                how = 3;
+                logf("hotas", "speed lever: craft %08X's class (vtable %08X) has none of the six speed steps: its speed "
+                     "slot 0x%X (%s) holds %08X, replaced now (%d of %d)", craft, vt, s_speedSlot,
+                     s_speedSlotProven ? "proven" : "assumed", fn, slot + 1, kLeverSteps);
+            }
+        }
+    }
+    // (a line for each craft of each port, and again when what is said of it changes)
+    struct Said {
+        u32 craft = 0, vt = 0, steps = 0;
+        int how = -1;
+        const char* why = nullptr;
+        bool warned = false;
+    };
+    static Said saidOf[4];
+    Said& said = saidOf[inPort & 3];
+    const bool fresh = craft != said.craft || vt != said.vt;
+    if (fresh || how != said.how || why != said.why) {
+        if (fresh) said.steps = 0, said.warned = false;
+        said.craft = craft, said.vt = vt, said.how = how, said.why = why;
+        if (logOn) {
+            if (how == 0)
+                logf("hotas", "speed lever does not fly craft %08X (port %u, vtable %08X, speed slot 0x%X holds %08X): %s",
+                     craft, inPort + 1, vt, s_speedSlot, fn, why);
+            else
+                logf("hotas", "speed lever attached to craft %08X (port %u, vtable %08X): its speed slot 0x%X holds %08X, %s",
+                     craft, inPort + 1, vt, s_speedSlot, fn,
+                     how == 1 ? "one of the six per-class speed steps (replaced at the start)"
+                              : how == 2 ? "the class's own or the fighters' speed step (replaced earlier in this session)"
+                                         : "the class's own or the fighters' speed step (replaced now)");
+        }
+    }
+    // attached, yet no replaced speed step ran for this craft in its first 120 rate steps (two
+    // seconds of flying): said once for the craft
+    if (how != 0 && !said.warned && ++said.steps >= 120) {
+        said.warned = true;
+        if (s_leverRanCraft != craft || s_aimFrames - s_leverRanFrame > 10)
+            logf("hotas", "speed lever: craft %08X (vtable %08X) flew two seconds and its speed step %08X (slot 0x%X) never "
+                 "ran for it: the lever does not reach this craft. The rate step's functions: 0x620 %08X, 0x800 %08X; the "
+                 "update's: 0x808 %08X, 0x810 %08X, 0x818 "
+                 "%08X, 0x828 %08X, 0x728 %08X, 0x758 %08X, 0x9B8 %08X, 0xA18 %08X, 0xA38 %08X, 0xA40 %08X, 0xA50 %08X",
+                 craft, vt, fn, s_speedSlot, rd32(vt + 0x620 + 4), rd32(vt + 0x800 + 4), rd32(vt + 0x808 + 4), rd32(vt + 0x810 + 4),
+                 rd32(vt + 0x818 + 4), rd32(vt + 0x828 + 4),
+                 rd32(vt + 0x728 + 4), rd32(vt + 0x758 + 4), rd32(vt + 0x9B8 + 4), rd32(vt + 0xA18 + 4), rd32(vt + 0xA38 + 4),
+                 rd32(vt + 0xA40 + 4), rd32(vt + 0xA50 + 4));
+    }
+}
+
+// The flight stick's throttle lever (hotas.h setPlayMode; playtest, December 8: the lever held
+// forward fired a gun turret). Each frame, what each port's player is doing: flying a fighter (its
+// rate step ran within the last 10 frames: the same test as the speed lever's and the flight sim
+// controls' craft), in a gun turret or an AT-ST (their aim functions ran for the player), a cutscene
+// or movie, or anything else (on foot, another vehicle, the front end). The lever is muted only in a
+// turret, an AT-ST or a cutscene (hotas.cpp); elsewhere it acts as before, so a craft this does not
+// recognize as a fighter keeps its boost and brake. (noteSeat asks every gun for its input object,
+// AI guns too: a small getter, and a cache could miss the frame a player takes a gun.)
+static void playModeFrame() {
+    if (!settings::get().hotas) return;
+    const bool cutscene = cutsceneShown() || s_skip;
+    for (int p = 0; p < 4; p++) {
+        const auto recent = [&](u32 frame) { return frame && s_aimFrames - frame < 10; };
+        // the seat whose function ran last wins (review: a fighter stays "recent" for 10 frames after
+        // the player leaves it, and Flying first let the lever fire a turret's gun on the way in)
+        hotas::PlayMode m = hotas::PlayMode::Other;
+        u32 last = 0;
+        const auto seat = [&](u32 frame, bool ok, hotas::PlayMode mode) {
+            if (ok && recent(frame) && (m == hotas::PlayMode::Other || frame > last)) m = mode, last = frame;
+        };
+        seat(s_fighterFrame[p], s_fighter[p] != 0, hotas::PlayMode::Flying);
+        seat(s_turretFrame[p], true, hotas::PlayMode::Turret);
+        seat(s_walkerFrame[p], true, hotas::PlayMode::Walker);
+        if (cutscene) m = hotas::PlayMode::Cinematic;
+        hotas::setPlayMode(p, m);
+    }
 }
 
 void hleInit() {
@@ -1363,14 +2780,41 @@ void hleInit() {
 #else
     if (s_perfHle) logf("perf", "R2_PERF_HLE: not in this build (no FMA/SSSE3 target)");
 #endif
-    replaceFn(0x7F3E80A0u, hle_StreamReadDone);
-    replaceFn(0x7F316454u, hle_ProgressLoad);
-    replaceFn(0x7F383450u, hle_TextPauseUpdate);    // (the scene's pause events: indirect calls)
-    replaceFn(0x7F3854B0u, hle_ObjectPauseUpdate);
+    replaceFn(kAddr.streamReadDoneFn, hle_StreamReadDone);
+    replaceFn(kAddr.progressLoadFn, hle_ProgressLoad);
+    replaceFn(kAddr.textPauseUpdateFn, hle_TextPauseUpdate);    // (the scene's pause events: indirect calls)
+    replaceFn(kAddr.objectPauseUpdateFn, hle_ObjectPauseUpdate);
+    // aiming options (vtable functions)
+    replaceFn(kAddr.atstAimFn, hle_AtstAim<kAddr.atstAimFn, gfn::AtstAim, 0xAB8u>);
+    replaceFn(kAddr.atstAim2Fn, hle_AtstAim<kAddr.atstAim2Fn, gfn::AtstAim2, 0xA8Cu>);
+    replaceFn(kAddr.turretAim1Fn, hle_TurretAim<kAddr.turretAim1Fn, gfn::TurretAim1>);
+    replaceFn(kAddr.turretAim2Fn, hle_TurretAim<kAddr.turretAim2Fn, gfn::TurretAim2>);
+    replaceFn(kAddr.turretAim3Fn, hle_TurretAim<kAddr.turretAim3Fn, gfn::TurretAim3>);
+    replaceFn(kAddr.turretAim4Fn, hle_TurretAim<kAddr.turretAim4Fn, gfn::TurretAim4>);
+    replaceFn(kAddr.turretAim5Fn, hle_TurretAim<kAddr.turretAim5Fn, gfn::TurretAim5>);
+    // the flight stick's flight model (each passes through to the game's own unless a flight stick
+    // is in use: hotas.cpp)
+    replaceFn(kAddr.fighterRatesFn, hle_FighterRates);
+    replaceFn(kAddr.fighterLimitsFn, hle_FighterLimits);
+    replaceFn(kAddr.fighterRotateFn, hle_FighterRotate);
+    // the per-class speed steps around 0x7F43E534 (fighterSpeed)
+    replaceFn(kAddr.fighterSpeed1Fn, hle_FighterSpeed<kAddr.fighterSpeed1Fn, gfn::FighterSpeed1>);
+    replaceFn(kAddr.fighterSpeed2Fn, hle_FighterSpeed<kAddr.fighterSpeed2Fn, gfn::FighterSpeed2>);
+    replaceFn(kAddr.fighterSpeed3Fn, hle_FighterSpeed<kAddr.fighterSpeed3Fn, gfn::FighterSpeed3>);
+    replaceFn(kAddr.fighterSpeed4Fn, hle_FighterSpeed<kAddr.fighterSpeed4Fn, gfn::FighterSpeed4>);
+    replaceFn(kAddr.fighterSpeed5Fn, hle_FighterSpeed<kAddr.fighterSpeed5Fn, gfn::FighterSpeed5>);
+    replaceFn(kAddr.fighterSpeed6Fn, hle_FighterSpeed<kAddr.fighterSpeed6Fn, gfn::FighterSpeed6>);
 }
 
 void hleSaveState(state::Writer& w) { w.section("HLE "); }
 void hleLoadState(state::Reader& r) { r.section("HLE "); }
-void hleAfterLoad() {}
+static u32 otherSeatFrame(int port) { return std::max(s_fighterFrame[port & 3], s_walkerFrame[port & 3]); }
+void hleAfterLoad() {
+    s_todAfterLoad = true;  // (timeOfDayFrame: the slot came from the state)
+    for (HeldStick& h : s_held) h = HeldStick{};  // (a held turret aim starts again at the center)
+    for (StickAim& h : s_stickAim) h = StickAim{};  // (the flight stick's too)
+    // (the seats the flight stick's lever goes by: the loaded state's seat shows itself next frame)
+    for (int p = 0; p < 4; p++) s_fighterFrame[p] = s_turretFrame[p] = s_walkerFrame[p] = 0;
+}
 
 }  // namespace rt

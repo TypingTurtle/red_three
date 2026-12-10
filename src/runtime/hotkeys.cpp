@@ -24,6 +24,7 @@
 #include "runtime.h"
 #include "savestate.h"
 #include "settings.h"
+#include "hotas.h"
 
 namespace rt::hotkeys {
 namespace {
@@ -100,7 +101,7 @@ Set heldPad() {
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
     if (!ids) return last = s;
     for (int i = 0; i < n; i++) {
-        SDL_Gamepad* g = SDL_GetGamepadFromID(ids[i]);
+        SDL_Gamepad* g = hotas::stickGamepad(ids[i]) ? nullptr : SDL_GetGamepadFromID(ids[i]);  // (a flight stick: not a controller's hotkeys)
         if (!g) continue;
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; b++)
             if (SDL_GetGamepadButton(g, SDL_GamepadButton(b))) s.push_back(b);
@@ -141,6 +142,7 @@ const Set& combo(int action, int device) {
 bool s_was[settings::HkCount][kDevices] = {};
 Set s_modifiers;        // controller buttons that only serve as hotkey modifiers
 Set s_mutedUntilUp;     // a combination that fired: muted until all of it is up
+Set s_keysMutedUntilUp; // the same for a keyboard combination (its keys may play the game too)
 bool s_mute = false;
 const void* s_bindingsSeen = nullptr;
 std::string s_modifierKey;  // the combinations the modifiers were computed for
@@ -329,16 +331,39 @@ void tick() {
                                                    : "slot");
             fire(a);
             if (d == 0) s_mutedUntilUp = combo(a, d);
+            // A key that is a hotkey can be one of the keyboard's game keys too (Space is A, Left
+            // Shift B: input.cpp defaultKeyboard). The playtester bound the frame dump to Space, then to Left
+            // Shift (his fourth session), so each F10 also fired the craft's guns or pressed B. Muted
+            // like a controller's combination, until all its keys are up - opt-in,
+            // R2_HOTKEY_KEYS_MUTE=1 (it mutes the game's buttons while those keys are down); by
+            // default the keys play the game as well, as in 0.3.2.
+            static const bool keysMute = envFlag("R2_HOTKEY_KEYS_MUTE");
+            if (d == 1 && keysMute) s_keysMutedUntilUp = combo(a, d);
         }
     for (int d = 0; d < kDevices; d++)
         for (int a = 0; a < settings::HkCount; a++) s_was[a][d] = sat[a][d];
+    // the flight stick's frame dump button (FLIGHT STICK page, "F10 (frame dump)")
+    // (a press while hotkeys are off - the F1 menu open, a hotkey being set - is dropped: logged, so a
+    // capture that did not happen shows in the log; the Dec 3 playtest session)
+    if (hotas::takeFrameDumpPress()) {
+        if (enabled) {
+            logf("hotkey", "flight stick: frame dump");
+            fire(settings::HkFrameDump);
+        } else {
+            logf("hotkey", "flight stick: frame dump pressed while hotkeys are off (%s): no capture",
+                 gfx::menuOpen() ? "the F1 menu is open" : s_cap.active ? "a hotkey is being set" : "an automated run");
+        }
+    }
     // the game's buttons: muted while a modifier is down, or a fired combination is not all up
     bool any = false;
     for (int x : s_mutedUntilUp) any |= std::find(held[0].begin(), held[0].end(), x) != held[0].end();
     if (!any) s_mutedUntilUp.clear();
+    bool anyKey = false;
+    for (int x : s_keysMutedUntilUp) anyKey |= std::find(held[1].begin(), held[1].end(), x) != held[1].end();
+    if (!anyKey) s_keysMutedUntilUp.clear();
     bool mod = false;
     for (int x : s_modifiers) mod |= std::find(held[0].begin(), held[0].end(), x) != held[0].end();
-    s_mute = mod || !s_mutedUntilUp.empty();
+    s_mute = mod || !s_mutedUntilUp.empty() || !s_keysMutedUntilUp.empty();
 }
 
 bool muteGame() { return s_mute; }

@@ -21,6 +21,24 @@ endif()
 if(R2_NO_STORE_WATCH)
     list(APPEND R2_DEFS R2_NO_STORE_WATCH=1)
 endif()
+# R2_VM_TEST_TWICE (test only, the host-MMU gain probe): every guest access does its VM range
+# test and TLB load a second time, result discarded (src/runtime/ctx.h). Same game behavior; the
+# slowdown against a normal build bounds what a host-MMU build could gain. Needs R2_FAST_MEM.
+option(R2_VM_TEST_TWICE "test only: guest accesses test the VM twice (host-MMU gain probe)" OFF)
+if(R2_VM_TEST_TWICE)
+    if(NOT R2_FAST_MEM)
+        message(FATAL_ERROR "R2_VM_TEST_TWICE needs R2_FAST_MEM=ON")
+    endif()
+    list(APPEND R2_DEFS R2_VM_TEST_TWICE=1)
+endif()
+# R2_FLAT_CALLS: indirect calls (bctrl/blrl) index the two main code ranges inline at each call
+# site, the region walk only for the rest (src/runtime/ctx.h, cpu.cpp). Same game behavior;
+# changes every generated file. Built in, R2_FLAT_CALLS=0 at run time turns it off and
+# R2_FLAT_CALLS_CHECK=1 compares the two lookups on every call (logged).
+option(R2_FLAT_CALLS "indirect calls: inline direct index of the main code ranges" ON)
+if(R2_FLAT_CALLS)
+    list(APPEND R2_DEFS R2_FLAT_CALLS=1)
+endif()
 # CMake's RelWithDebInfo for MSVC-style compilers inlines only functions marked inline (/Ob1):
 # the bridge's small helpers (vertexSize, isPalette, cmdLength, ...) and Aurora's stayed calls
 # on paths taken for every draw. Full inlining, as in Release.
@@ -38,16 +56,97 @@ set(AURORA_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
 set(AURORA_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory(extern/aurora EXCLUDE_FROM_ALL)
 
-# The game this build is for, by disc ID: GSWE64 (Star Wars: Rogue Leader, USA) or GLRE64 (Star
-# Wars: Rebel Strike, USA). Picks config/<ID>/, the game's hooks (src/runtime/hle_game_<id>.cpp)
-# and the names and addresses in src/runtime/game.h.
-set(R2_GAME "GSWE64" CACHE STRING "disc ID of the game to build: GSWE64 (Rogue Leader) or GLRE64 (Rebel Strike)")
-set_property(CACHE R2_GAME PROPERTY STRINGS GSWE64 GLRE64)
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/config/${R2_GAME}")
-    message(FATAL_ERROR "R2_GAME=${R2_GAME}: no config/${R2_GAME}")
+# The game this build is for, by disc ID: GLRE64 (Star Wars: Rebel Strike, USA, the default),
+# the European discs GLRP64 (Europe), GLRF64 (France), GLRD64 (Germany), or GWXJ13 (Japan). Red Three plays Rebel
+# Strike only; Rogue Leader (GSWE64) is Red Two's. Each release is its own executable: R2_GAME
+# picks the config the code is generated with (config/<ID>/), the addresses and generated
+# function names the runtime uses (src/runtime/game_addr.h, game_fns.h: one column per release)
+# and the disc it accepts. France and Germany carry Europe's main.dol byte for byte, so they build
+# from config/GLRP64 and Europe's columns, with their own disc ID (disc check, save file
+# <ID>_A.raw, messages). Japan (GWXJ13) builds from config/GWXJ13 and its own columns; it is
+# NTSC software like the USA disc (no PAL boot, no language setting: its text comes from the disc).
+set(R2_GAME "GLRE64" CACHE STRING "disc ID of the release to build: GLRE64 (USA), GLRP64 (Europe), GLRF64 (France), GLRD64 (Germany), GWXJ13 (Japan)")
+set(R2_GAME_RELEASES GLRE64 GLRP64 GLRF64 GLRD64 GWXJ13)
+set_property(CACHE R2_GAME PROPERTY STRINGS ${R2_GAME_RELEASES})
+list(FIND R2_GAME_RELEASES "${R2_GAME}" _r2_game_known)
+if(_r2_game_known EQUAL -1)
+    message(FATAL_ERROR "R2_GAME=${R2_GAME}: Red Three builds Rebel Strike only (R2_GAME=GLRE64, GLRP64, GLRF64, GLRD64 or GWXJ13). "
+        "For Rogue Leader (GSWE64) build Red Two (github.com/gminustwo/red_two).")
+endif()
+# R2_GAME_CONFIG: the folder under config/ the code is generated with (the release whose
+# main.dol this is)
+if(R2_GAME STREQUAL "GLRF64" OR R2_GAME STREQUAL "GLRD64")
+    set(R2_GAME_CONFIG "GLRP64")
+else()
+    set(R2_GAME_CONFIG "${R2_GAME}")
+endif()
+if(NOT R2_GAME STREQUAL "GLRE64")
+    foreach(_f symbols.txt hooks.txt layout.txt)
+        if(NOT EXISTS "${CMAKE_SOURCE_DIR}/config/${R2_GAME_CONFIG}/${_f}")
+            message(FATAL_ERROR "R2_GAME=${R2_GAME}: this release of Rebel Strike is not ported yet: "
+                "config/${R2_GAME_CONFIG}/${_f} is missing. Its addresses have to be mapped from your own disc first: "
+                "python tools/region_map.py <USA main.dol> <${R2_GAME} disc> --id ${R2_GAME} "
+                "--functions <USA build>/gen/functions.txt --out <dir>, then follow docs/REGIONS.md. "
+                "R2_GAME=GLRE64 (USA), GLRP64, GLRF64 and GLRD64 (the European discs) and GWXJ13 (Japan) build today.")
+        endif()
+    endforeach()
+endif()
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/config/${R2_GAME_CONFIG}")
+    message(FATAL_ERROR "R2_GAME=${R2_GAME}: no config/${R2_GAME_CONFIG}")
+endif()
+if(NOT R2_GAME STREQUAL R2_GAME_CONFIG)
+    message(STATUS "R2_GAME=${R2_GAME}: the code of config/${R2_GAME_CONFIG} (the same main.dol), this disc's ID")
 endif()
 string(TOLOWER "${R2_GAME}" _r2_game_lc)
 set(R2_GAME_DEFS "R2_GAME_ID=\"${R2_GAME}\"" "R2_GAME_${R2_GAME}=1")
+
+# RecompLauncher's profile for another release: recomplauncher.json (the repository's, shipped with
+# the USA build) with this disc's ID and name and, for the European discs, the language row (not
+# Japan's: its text language is the disc's);
+# written to the build folder for packaging that release. Without "repo": RecompLauncher has no
+# field for which file of a release a folder takes (its recomplauncher.json schema, at commit
+# 41bdc987), and it ranks the USA zip first, so a folder of this release that it tracked as the
+# project would be "updated" to the USA build, which refuses this disc. Without "repo" the
+# launcher is never sure the folder is the project: the player decides, or keeps it untracked
+# (no launcher updates). This build's own updater takes only its own file (update_asset.h).
+if(NOT R2_GAME STREQUAL "GLRE64")
+    set(_r2_release_GLRP64 "European release")
+    set(_r2_release_GLRF64 "French release")
+    set(_r2_release_GLRD64 "German release")
+    set(_r2_release_GWXJ13 "Japanese release")
+    file(READ "${CMAKE_SOURCE_DIR}/recomplauncher.json" _r2_rl)
+    string(REPLACE "USA release (GLRE64)" "${_r2_release_${R2_GAME}} (${R2_GAME})" _r2_rl "${_r2_rl}")
+    string(REPLACE "\"ids\": [\"GLRE64\"]" "\"ids\": [\"${R2_GAME}\"]" _r2_rl "${_r2_rl}")
+    string(REPLACE "  \"repo\": \"TypingTurtle/red_three\",\n" "" _r2_rl "${_r2_rl}")
+    string(FIND "${_r2_rl}" "\"repo\"" _r2_rl_repo)
+    if(NOT _r2_rl_repo EQUAL -1)
+        message(FATAL_ERROR "recomplauncher.json: the \"repo\" line was not removed from ${R2_GAME}'s copy (its text changed?)")
+    endif()
+    # this release's AppImage name (tools/make_appimage.sh, src/runtime/update_asset.h)
+    string(REPLACE "\"RedThree-x86_64.AppImage\"" "\"RedThree-${R2_GAME}-linux.AppImage\"" _r2_rl "${_r2_rl}")
+    if(R2_GAME_CONFIG STREQUAL "GLRP64")
+        if(R2_GAME STREQUAL "GLRD64")
+            set(_r2_voices "English and German")
+        else()
+            set(_r2_voices "English and French")
+        endif()
+        string(REPLACE "    {\n      \"id\": \"fast_disc\"" "    {
+      \"id\": \"language\", \"label\": \"Language\", \"group\": \"Gameplay\",
+      \"help\": \"The game's text: menus, briefings and subtitles. The voices are the disc's own: ${_r2_voices}.\",
+      \"choices\": [
+        { \"label\": \"English\", \"set\": { \"language\": \"english\" } },
+        { \"label\": \"Fran\\u00e7ais\", \"set\": { \"language\": \"french\" } },
+        { \"label\": \"Deutsch\", \"set\": { \"language\": \"german\" } },
+        { \"label\": \"Espa\\u00f1ol\", \"set\": { \"language\": \"spanish\" } },
+        { \"label\": \"Italiano\", \"set\": { \"language\": \"italian\" } }
+      ],
+      \"defaults\": { \"language\": \"english\" }
+    },
+    {
+      \"id\": \"fast_disc\"" _r2_rl "${_r2_rl}")
+    endif()
+    file(WRITE "${CMAKE_BINARY_DIR}/recomplauncher.json" "${_r2_rl}")
+endif()
 
 # The game's own main.dol, or the user's disc image (ISO/GCM/RVZ/WIA) it is read from; never
 # committed. Defaults to the first that exists of the usual places.
@@ -101,7 +200,7 @@ foreach(i RANGE ${_last})
     endif()
     list(APPEND GEN_SOURCES "${GEN_DIR}/code_${_n}.cpp")
 endforeach()
-file(GLOB R2_CONFIG "${CMAKE_SOURCE_DIR}/config/${R2_GAME}/*.txt")
+file(GLOB R2_CONFIG "${CMAKE_SOURCE_DIR}/config/${R2_GAME_CONFIG}/*.txt")
 if(R2_HOST_RECOMP)
     set(_r2_recomp "${R2_HOST_RECOMP}")
     set(_r2_recomp_dep "${R2_HOST_RECOMP}")
@@ -141,7 +240,7 @@ if(R2_EXTRA_CODE)
 endif()
 add_custom_command(
     OUTPUT ${GEN_SOURCES} "${GEN_DIR}/funcs.h"
-    COMMAND ${_r2_recomp} "${R2_DOL}" "${CMAKE_SOURCE_DIR}/config/${R2_GAME}" "${GEN_DIR}" --files ${R2_GEN_FILES} ${_r2_extra_args}
+    COMMAND ${_r2_recomp} "${R2_DOL}" "${CMAKE_SOURCE_DIR}/config/${R2_GAME_CONFIG}" "${GEN_DIR}" --files ${R2_GEN_FILES} ${_r2_extra_args}
     DEPENDS ${_r2_recomp_dep} "${R2_DOL}" ${R2_CONFIG} ${_r2_extra_deps}
     COMMENT "Recompiling main.dol"
     VERBATIM)
@@ -190,6 +289,10 @@ else()
     set(_r2_fp "-ffp-contract=off")
 endif()
 target_compile_options(r2game PRIVATE ${_r2_arch} ${_r2_fp})
+# R2_FAST_GEN_BUILD (default OFF): the huge run-once generated function in code_049 compiled
+# without optimization, so that file takes a minute instead of 40: cmake/r2_fast_gen.cmake
+include(cmake/r2_fast_gen.cmake)
+r2_fast_gen_setup()
 
 # --- rcheevos (RetroAchievements client): extern/rcheevos, MIT ------------------------------
 file(GLOB R2_RCHEEVOS_SOURCES
@@ -208,6 +311,7 @@ target_compile_definitions(rcheevos PUBLIC RC_CLIENT_SUPPORTS_HASH PRIVATE _CRT_
 set(R2_RUNTIME_SOURCES
     src/runtime/main.cpp
     src/runtime/memory.cpp
+    src/runtime/game_addr_check.cpp
     src/runtime/cpu.cpp
     src/runtime/events.cpp
     src/runtime/threads.cpp
@@ -227,8 +331,9 @@ set(R2_RUNTIME_SOURCES
     src/runtime/gfx/button_icons.cpp
     src/runtime/input.cpp
     src/runtime/gyro.cpp
+    src/runtime/hotas.cpp
     src/runtime/settings.cpp
-    src/runtime/hle_game_${_r2_game_lc}.cpp
+    src/runtime/hle_game_glre64.cpp  # (every release of Rebel Strike: game_addr.h / game_fns.h by R2_GAME)
     src/runtime/mods.cpp
     src/runtime/codes.cpp
     src/runtime/card_image.cpp
@@ -246,9 +351,7 @@ if(ANDROID)
     set_target_properties(red_two PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads
 else()
     add_executable(red_two ${R2_RUNTIME_SOURCES})
-    if(R2_GAME STREQUAL "GLRE64")
-        set_target_properties(red_two PROPERTIES OUTPUT_NAME red_three)  # Red Three
-    endif()
+    set_target_properties(red_two PROPERTIES OUTPUT_NAME red_three)  # Red Three
 endif()
 target_include_directories(red_two PRIVATE src/runtime "${GEN_DIR}" extern/aurora/lib)
 # The version (VERSION: bumped for each release) and whether this is a release build (the
@@ -261,18 +364,16 @@ if(R2_RELEASE)
     list(APPEND _r2_update_defs R2_RELEASE_BUILD=1)
 endif()
 set_source_files_properties(src/runtime/update.cpp PROPERTIES COMPILE_DEFINITIONS "${_r2_update_defs}")
-# Program icon: your own res/icon.ico (not in the repository) when it exists, else Red Two's
-# own res/red_two.ico (no game artwork; what public builds use: -DR2_ICON=res/red_two.ico).
+# Program icon: your own res/icon.ico (not in the repository) when it exists, else Red Three's
+# own res/red_three.ico (no game artwork).
 if(EXISTS "${CMAKE_SOURCE_DIR}/res/icon.ico")
     set(_r2_icon_default "${CMAKE_SOURCE_DIR}/res/icon.ico")
-elseif(R2_GAME STREQUAL "GLRE64")
-    set(_r2_icon_default "${CMAKE_SOURCE_DIR}/res/red_three.ico")  # Red Three's (R3)
 else()
-    set(_r2_icon_default "${CMAKE_SOURCE_DIR}/res/red_two.ico")
+    set(_r2_icon_default "${CMAKE_SOURCE_DIR}/res/red_three.ico")  # Red Three's (R3)
 endif()
 set(R2_ICON "${_r2_icon_default}" CACHE FILEPATH "program icon (.ico, Windows)")
 # a build folder configured before Red Three had its own icon still has Red Two's cached
-if(R2_GAME STREQUAL "GLRE64" AND R2_ICON STREQUAL "${CMAKE_SOURCE_DIR}/res/red_two.ico")
+if(R2_ICON STREQUAL "${CMAKE_SOURCE_DIR}/res/red_two.ico")
     set(R2_ICON "${_r2_icon_default}" CACHE FILEPATH "program icon (.ico, Windows)" FORCE)
 endif()
 if(WIN32 AND R2_ICON)
@@ -326,6 +427,13 @@ if(MSVC)
         target_link_options(red_two PRIVATE /INCLUDE:r2CpuCheck)
     endif()
 endif()
+
+# R2_LTO (ThinLTO of the game), R2_PGO_GEN (instrumented for PGO) and R2_PGO_USE (optimized
+# with a profile), default OFF; R2_PGO_AUTO (default ON): Windows release builds use pgo/'s
+# profile of R2_GAME: cmake/r2_lto_pgo.cmake
+include(cmake/r2_lto_pgo.cmake)
+r2_lto_setup()
+r2_pgo_setup()
 
 # Dawn and SDL3 are DLLs on Windows: copy them next to the executable.
 if(WIN32)

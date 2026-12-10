@@ -85,6 +85,8 @@ float s_dumpVp[4] = {};  // w, h, x, y
 bool s_dumpVpStarted = false;
 u64 s_vblanks = 0;    // retraces seen (R2_GX_SKIP windows)
 u32 s_frameDraws = 0;  // draws so far in this presented frame (R2_GX_SKIP i<from>-<to>)
+bool s_movieInFrame = false;  // a movie quad was drawn in this frame (movieCenterFrame)
+std::atomic<float> s_movieCenterAbove{0.f};  // movieCenterFrame: the window aspect frames are centered above (0: not now; menuDraw reads it)
 std::atomic<u32> s_lastFrameDraws{0};  // the last presented frame's (lastFrameDraws)
 bool s_topCopied = false;  // this frame already has a display copy at the XFB's first line
 // The last XFB shown, which also holds a texture copy of its picture (see the display copies):
@@ -154,6 +156,8 @@ void aur(u16 sub) {
 u64 s_lastPollTb = 0;
 
 void pollEvents() {
+    GpBracket own;  // (level 2: SDL events reach the menu, settings, F10, the window)
+    gpAssertOwner("pollEvents");
     s_lastPollTb = tbNow();
     const AuroraEvent* e = aurora_update();
     for (; e && e->type != AURORA_NONE; ++e) {
@@ -174,9 +178,10 @@ void pollEvents() {
         // F11 or Alt+Enter: toggle fullscreen
         if (e->type == AURORA_SDL_EVENT && e->sdl.type == SDL_EVENT_KEY_DOWN && !e->sdl.key.repeat &&
             (e->sdl.key.key == SDLK_F11 || (e->sdl.key.key == SDLK_RETURN && (e->sdl.key.mod & SDL_KMOD_ALT)))) {
-            if (SDL_Window* w = aurora_get_window()) {
-                const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
-                SDL_SetWindowFullscreen(w, !full);
+            // (the 48:9 choice: across the screens in a row, as the setting does)
+            if (aurora_get_window()) {
+                const bool full = isFullscreen();
+                setFullscreen(!full);
                 settings::get().fullscreen = !full;
                 settings::save();
             }
@@ -313,19 +318,42 @@ bool s_testClear = false;  // R2_GFX_TEST: clear each frame to magenta (is prese
 bool s_xfb = true;         // R2_NO_XFB: present the EFB instead of the emulated XFB
 bool s_copyLog = false;  // R2_COPY_LOG: every display copy and where it lands
 
+// What onCommand reads of the VI and the cinematic skip: at R2_PERF_GPTHREAD=2 and up the
+// snapshot the game thread took at the kick (the bridge runs on the GP thread), else live.
+ViSnap viNow() {
+    if (const ViSnap* s = gpViSnapshot()) return *s;
+    ViSnap v;
+    viSnapshot(v);
+    return v;
+}
+bool skipNow() {
+    const ViSnap* s = gpViSnapshot();
+    return s ? s->skip : cinematicSkip();
+}
+
 // Aurora renders on its own thread (GX_PROCESSING_THREAD); gpSync waits until it has caught
 // up with every command sent. The game sees the GPU's progress only through draw done, draw
 // sync tokens and the CP's status and pointers: syncing there keeps memory the game reuses
 // afterwards (vertex arrays, textures) from being read late. R2_GX_THREAD=0 renders inline.
 bool s_gxThread = false;
 void gpSync() {
-    if (s_gxThread && s_inFrame) fifo::drain();
+    gpAssertOwner("gpSync");
+    if (!(s_gxThread && s_inFrame)) return;
+    const u64 t0 = gpTick();
+    fifo::drain();
+    gpPerfSync(gpTick() - t0);
 }
 
-void ensureFrame() {
-    if (s_inFrame) return;
+// The main thread's part of a frame's start (SDL events, the window). With R2_PERF_GPTHREAD the
+// bridge runs on the GP thread and this runs as a main job (gpOnMain); the FIFO writes after it
+// stay on the caller.
+void beginFrameOnMain() {
     pollEvents();
     s_inFrame = aurora_begin_frame();
+}
+void ensureFrame() {
+    if (s_inFrame) return;
+    gpOnMain(beginFrameOnMain);
     if (s_inFrame && s_testClear) {
         aur(GX_AURORA_CLEAR);
         fifo::write_u8(0x0F);  // whole target, color, alpha, depth
@@ -565,8 +593,9 @@ void savePicture(Picture pic) {
     }
 }
 
-void endFrame() {
-    if (!s_inFrame) return;
+// A frame's end is all main-thread work (menu, touch, the present, the perf line, pictures, the
+// pad's Start, menu tiling): a main job with R2_PERF_GPTHREAD (gpOnMain).
+void endFrameOnMain() {
     menuDraw();
     touchDraw();
     const u64 endStart = tbNow();
@@ -581,7 +610,6 @@ void endFrame() {
     s_frames++;
     if (padState(0).buttons & 0x1000) s_startFrame = s_frames;  // (PAD_BUTTON_START)
     if (!s_pictures.empty()) [[unlikely]] picturePoll();
-#if defined(R2_GAME_GLRE64)
     // Rebel Strike's menu screens (results, Mission Failed...) lay the same kind of panel mosaic
     // over 4:3 as Rogue Leader's. Its missions have no state hook here, but tiling only acts on
     // a run of kTileRun ascending CMPR panels: in every mission, cutscene and intro capture the
@@ -590,11 +618,15 @@ void endFrame() {
         const u32 lines = viXfbLines();
         setMenuTiling(settings::get().tileMenus && (lines == 0 || lines >= 440));
     }
-#endif
     s_lastFrameDraws.store(s_frameDraws, std::memory_order_relaxed);
     s_frameDraws = 0;
+    s_movieInFrame = false;
     s_topCopied = false;
     s_lastFrameTb = tbNow();
+}
+void endFrame() {
+    if (!s_inFrame) return;
+    gpOnMain(endFrameOnMain);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -894,16 +926,19 @@ void prepareTextures() {
             if (const auto it = s_xfbTex.find(addr); it != s_xfbTex.end() && (image0 & 0xFFFFFF) == it->second) {
                 grab = true;
                 static u32 logs = 0;
-                if (logs < 3 && ++logs) logf("gfx", "the XFB at %08X drawn as a texture: from its picture's copy", addr);
+                if (logs < 20 && ++logs) logf("gfx", "the XFB at %08X drawn as a texture: from its picture's copy", addr);
             }
         }
         if (!grab && !noXfbTexture && fmt == 4 && s_shownXfb && w == s_shownXfbW && h == s_shownXfbLines && !s_copyDests.count(addr)) {
-            // nearly one colour: the converted zeros came out with a few hundred odd texels
+            // nearly all pure green: converted zeros give 0420, and converted 0420 words left in
+            // the other XFB's memory give 0320 (an XFB re-laid at 304 lines for a cinematic starts
+            // at line 304 of the 450-line one, so one snapshot can hold both, split there). Only
+            // those two count (a dark picture can be all green-and-black). A few hundred odd texels are allowed.
             const u32 bytes = w * h * 2;
             const u8* p = physPtr(addr, bytes);
             if (p && (p[0] | p[1])) {
-                u32 odd = 0;
-                for (u32 i = 2; i < bytes && odd <= bytes / 200; i += 2) odd += p[i] != p[0] || p[i + 1] != p[1];
+                u32 odd = 0;  // texels other than 0420 and 0320 (RGB565, big-endian)
+                for (u32 i = 0; i < bytes && odd <= bytes / 200; i += 2) odd += p[i + 1] != 0x20 || (p[i] != 0x04 && p[i] != 0x03);
                 if (odd <= bytes / 200) {
                     // The snapshot is one picture, taken once: its stand-in stays the XFB that was
                     // shown when it was first drawn, and that XFB's copy is left as it is while
@@ -923,7 +958,7 @@ void prepareTextures() {
                         s_snapSoft = !sharp && (skipSeen || !paused);
                         static u32 logs = 0;
                         if (logs < 20 && ++logs)
-                            logf("gfx", "texture at %08X (%ux%u RGB565) is one colour (%02X%02X): a snapshot of an XFB; drawn from %08X's %scopy",
+                            logf("gfx", "texture at %08X (%ux%u RGB565) is converted zeros (green, %02X%02X first): a snapshot of an XFB; drawn from %08X's %scopy",
                                  addr, w, h, p[0], p[1], s_snapSrc, s_snapSoft ? "soft " : "");
                     }
                     s_snapFrame = s_frames;
@@ -1441,7 +1476,6 @@ void waterExperimentEnd() {
 // is drawn with that konst value at 0, as untagged - unless a colour stage reads the same konst
 // register. Left alone: the targeting computer's own half (its tint needs the tags), single
 // player (a full-height viewport), every other draw. R2_KEEP_TC_GLOW=1: as the game draws it.
-#if defined(R2_GAME_GLRE64)
 u32 s_konst[8] = {};          // BP E0-E7 as last written as konst registers (K0-K3)
 u64 s_tcTintFrame = ~0ull;    // frame of the last targeting computer (or binoculars) tint
 float s_tcTintOriginY = 0.f;  // the viewport it was drawn in: which half
@@ -1493,10 +1527,6 @@ void tcTagsEnd() {
     for (u32 i = 0; i < s_tcTagRestores; i++) bpFull(s_tcTagRestore[i]);
     s_tcTagRestores = 0;
 }
-#else
-bool tcTagsBegin() { return false; }
-void tcTagsEnd() {}
-#endif
 
 // --- screen-space 2D ---------------------------------------------------------------------
 // The targeting computer (cockpit view, Y) draws its orange screen as a 2D quad in 640x480
@@ -1530,7 +1560,6 @@ u8 s_hudPieceSide = 0;  // its element's side: 1 left, 2 right, 3 middle (0: not
 constexpr u32 kHudPanelsMagic = 0x5C5250;
 bool s_hudPanelsWindow = false;
 
-#if defined(R2_GAME_GLRE64)
 // Rebel Strike's on-foot binoculars and targeting computer: the scene's silhouettes go into the
 // EFB's alpha, the whole frame is copied (A8, 512 wide) and read back as C8 through palettes by
 // a 2D quad (identity projection) whose texture coordinates are its own screen positions: the
@@ -1790,9 +1819,6 @@ void widePictureDepthEnd() {
     sendProjection();
     bpFull((0x40u << 24) | (s_bp[0x40] & 0xFFFFFF));
 }
-#else
-bool widePassCopied(u32, u32, u32, u32, bool) { return false; }
-#endif
 
 // Rebel Strike's HUD halos (the soft glow over the radar, the weapon box, the shield ring and the
 // wingman D-pad, brightest while they flash). Each panel builds its halo once, the first time it
@@ -1809,7 +1835,6 @@ bool widePassCopied(u32, u32, u32, u32, bool) { return false; }
 // writes are off, so nothing of them shows. Only the build draws have that state inside the
 // HUD's brackets (seven F10 captures of the HUD, 300+ draws: none).
 // R2_HUD_GLOW_BUILD_AS_HUD=1: the old placement (A/B).
-#if defined(R2_GAME_GLRE64)
 bool hudGlowBuildDraw() {
     static const bool off = envFlag("R2_HUD_GLOW_BUILD_AS_HUD");
     if (off || (!s_hudPanelsWindow && !s_hudPieceWindow)) return false;
@@ -1822,12 +1847,10 @@ bool hudGlowBuildDraw() {
     }
     return true;
 }
-#endif
 
 void screenSpace2D() {
     const bool ortho = s_projKnown && s_xfProj[6] != 0;
     bool want = ortho && ((s_screenSpaceWindow && asFloat(s_xfProj[0]) != 1.f) || s_screenSpaceAllWindow);
-#if defined(R2_GAME_GLRE64)
     if (!want && ortho) want = hudGlowBuildDraw();
     static const bool noOverlayFix = envFlag("R2_NO_PALETTE_OVERLAY_SS");  // A/B: the old 4:3 layout
     const bool tint = ortho && paletteFrameCopyDraw();
@@ -1849,7 +1872,6 @@ void screenSpace2D() {
             s_wideFrameDistFrame = s_frames;
         }
     }
-#endif
     if (want == s_screenSpaceSent) return;
     s_screenSpaceSent = want;
     static int logs = 0;
@@ -1876,6 +1898,75 @@ void widenedAspectsInOrder() {
     for (u32 i = 0; i < count; i++) fifo::write_f32(list[i]);
 }
 
+// The lines of the picture being drawn, for Aurora's letterbox factor (patch 0112): the ones the
+// game's camera was built for (hle_game_glre64.cpp: the VI's, or while the VI is off for a mode
+// switch, those its camera's aspect tells), sent in order with the draws at the start of each
+// game frame and again when a camera says otherwise in the middle of one. Aurora took them from
+// the last display copy instead, a frame late at each cut to or from a 304-line cinematic: the
+// first frame at the new height was drawn for the old one (the top half of the first 450-line
+// frame after a cinematic squeezed to 63%). The XFB's own height still decides the presentation;
+// a frame whose copies come out at another height than it was drawn for is not presented (the
+// guards at the display copies). R2_LB_FROM_COPY=1: from the copies, as before.
+// (any release of Rebel Strike: hle_game_glre64.cpp builds for each)
+#if defined(R2_GAME_GLRE64) || defined(R2_GAME_GLRP64) || defined(R2_GAME_GLRF64) || defined(R2_GAME_GLRD64) || defined(R2_GAME_GWXJ13)
+constexpr bool kPictureLines = true;
+#else
+constexpr bool kPictureLines = false;  // (Rebel Strike's camera hooks give them)
+#endif
+std::atomic<u32> s_cameraLines{0};      // notePictureLines: the lines the last camera was built for
+std::atomic<u32> s_cameraLinesGen{0};   // bumped by each note
+u32 s_cameraLinesSeen = 0;              // the generation the draws have followed
+u32 s_sentPictureLines = ~0u;           // the last value sent to Aurora
+bool s_pictureFrameStart = true;        // the next draw starts a game frame
+// what this game frame's draws were drawn for, in the letterbox factor's terms (pictureClass)
+u32 s_frameClass = ~0u;
+bool s_frameMixed = false;
+const bool& lbFromCopy() {
+    static const bool off = !kPictureLines || envFlag("R2_LB_FROM_COPY");
+    return off;
+}
+// Lines as the letterbox factor sees them: 0 for a full picture (no factor; Aurora: 85% of 480 or
+// more), the lines of a letterboxed one, ~0 when not known (Aurora used the copy's).
+u32 pictureClass(u32 lines) { return lines == 0 ? ~0u : lines >= 408 ? 0 : lines; }
+
+void sendPictureLines(u32 lines, bool frameStart) {
+    if (lines != s_sentPictureLines) {
+        if (s_copyLog) logf("gfx", "picture lines for the draws: %u%s (was %d)", lines, frameStart ? "" : " (a camera in the frame)", int(s_sentPictureLines));
+        s_sentPictureLines = lines;
+        aur(GX_AURORA_SET_PICTURE_LINES);
+        fifo::write_u32(lines);
+    }
+    if (frameStart) {
+        s_frameClass = pictureClass(lines);
+        s_frameMixed = false;
+    } else if (pictureClass(lines) != s_frameClass) {
+        s_frameMixed = true;
+    }
+}
+
+void pictureLinesInOrder() {
+    if (lbFromCopy()) return;
+    const u32 gen = s_cameraLinesGen.load(std::memory_order_relaxed);
+    if (s_pictureFrameStart) {
+        s_pictureFrameStart = false;
+        // a camera built since the last frame started is this frame's (it read the VI then);
+        // otherwise the VI's lines now. With the VI off and no camera yet (a menu or a loading
+        // screen during a mode switch), not known: Aurora takes the copy's, as before, rather
+        // than a cinematic camera's from frames ago.
+        const bool camera = gen != s_cameraLinesSeen;
+        s_cameraLinesSeen = gen;
+        sendPictureLines(camera ? s_cameraLines.load(std::memory_order_relaxed) : viXfbLines(), true);
+    } else if (gen != s_cameraLinesSeen) {
+        s_cameraLinesSeen = gen;
+        sendPictureLines(s_cameraLines.load(std::memory_order_relaxed), false);
+    }
+}
+
+// The frame that a display copy of `lines` completes was drawn for that height throughout
+bool frameDrawnFor(u32 lines) {
+    return !lbFromCopy() && !s_frameMixed && s_frameClass != ~0u && s_frameClass == pictureClass(lines);
+}
+
 // Rebel Strike's HUD glows (item 41): the on-foot damage-direction arc (white, then red, at
 // the shield ring), the flashes over the ring, the weapon box and the radar's panel are additive
 // quads with the identity orthographic projection, their corners in NDC laid out for 4:3 like
@@ -1890,7 +1981,6 @@ void widenedAspectsInOrder() {
 // with the scene: they stay screen-position sprites (as 8720d6a sent them, every quad that was not
 // full-width, the wingmen's glows were drawn toward the middle, off their nozzles).
 // R2_HUD_GLOWS_AS_SPRITES=1: the old placement (A/B).
-#if defined(R2_GAME_GLRE64)
 bool additiveHudQuad(u8 op, u32 count) {
     static const bool off = envFlag("R2_HUD_GLOWS_AS_SPRITES");
     if (off || !s_hudPanelsWindow || (op & 0xF8) != 0x80 || count != 4 || !s_projKnown || s_xfProj[6] == 0)
@@ -1902,9 +1992,6 @@ bool additiveHudQuad(u8 op, u32 count) {
     // blending on (not subtracting), destination factor one: what Aurora calls a sprite
     return (cmode & 1) && !((cmode >> 11) & 1) && ((cmode >> 5) & 7) == 1;
 }
-#else
-bool additiveHudQuad(u8, u32) { return false; }
-#endif
 
 void projected2D() {
     const bool want = s_projected2DWindow && s_projected2DPending == 0 && s_projKnown && s_xfProj[6] != 0;
@@ -1943,9 +2030,7 @@ void hud2D(u8 op, u32 count) {
     if (ortho && !s_projected2DWindow && !s_screenSpaceWindow && !s_screenSpaceAllWindow) {
         if (s_hudPieceWindow) want = s_hudPieceSide ? u8(1 + s_hudPieceSide) : 1;
         else if (additiveHudQuad(op, count)) want = 1;
-#if defined(R2_GAME_GLRE64)
         else if (!s_hudPanelsWindow && !extentAnywhere) want = 5;
-#endif
     }
     if (want == s_hud2DSent) return;
     s_hud2DSent = want;
@@ -1982,7 +2067,6 @@ float s_fillShiftX = 0.f, s_fillShiftY = 0.f;
 // which nothing else in the game draws (none of 175 frame dumps) - fill the screen as
 // hle_CutsceneVideoDraw's do. R2_MOVIE_FILL=0: off (as before).
 bool moviePlanesDraw(u8 op, u16 count) {
-#if defined(R2_GAME_GLRE64)
     static const bool off = [] {
         const char* e = getenv("R2_MOVIE_FILL");
         return e && *e == '0';
@@ -2001,12 +2085,54 @@ bool moviePlanesDraw(u8 op, u16 count) {
         }
     }
     return planes;
-#else
-    (void)op, (void)count;
-    return false;
-#endif
 }
 bool s_fillMovie = false;  // this draw is moviePlanesDraw's
+
+// Movies on the middle screen (a playtest, Dec 3): on three 16:9 screens side by side (48:9) a movie
+// filled all three, three times as wide as it should be. A frame that shows one is presented at
+// 16:9 in the middle of a window wider than 4:1 (Aurora patch 0108), black at the sides; the movie
+// fills the frame (moviePlanesDraw), so that is the picture a 16:9 screen shows. The game's
+// real-time cinematics stay full width. A movie's frame is one with the movie quad. Frames of at
+// most two draws while a movie streams (hleFrame's "movie playing") count too, in case a movie is
+// drawn some other way, and other frames that bare (black between pictures) keep what the one
+// before had, so nothing flashes full width between a movie's frames. The first frame with more
+// draws and no movie quad is full width again. R2_MOVIE_CENTER=0: off; R2_MOVIE_CENTER_MIN=<w/h>:
+// the window aspect it starts above (4).
+void movieCenterFrame() {
+    static const float above = [] {
+        const char* off = getenv("R2_MOVIE_CENTER");
+        if (off && *off == '0') return 0.f;
+        const char* e = getenv("R2_MOVIE_CENTER_MIN");
+        const float v = e && *e ? float(atof(e)) : 4.f;
+        return v > 1.f ? v : 4.f;
+    }();
+    static bool sent = false;
+    if (above <= 0.f) return;
+    // Only while the game streams a movie (hleFrame's "movie playing"): the menus' animated
+    // backgrounds are drawn as the same I8-plane quad and must stay full width (a playtest, Dec 3 23:26).
+    const bool playing = moviePlaying();
+    bool center = sent;
+    if (!playing) center = false;
+    else if (s_movieInFrame) center = true;
+    else if (s_frameDraws > 2) center = false;
+    else center = true;
+    // Spanning three screens of different widths, the middle one's middle rather than the
+    // window's (Aurora patch 0110; spanMiddleCenter is 0 for screens of the same width: nothing sent)
+    static float sentAt = 0.f;
+    if (const float at = center ? spanMiddleCenter() : 0.f; at != sentAt) {
+        sentAt = at;
+        aur(GX_AURORA_SET_PRESENT_CENTER);
+        fifo::write_f32(at);
+    }
+    if (center == sent) return;
+    sent = center;
+    s_movieCenterAbove.store(center ? above : 0.f, std::memory_order_relaxed);
+    logf("wide", "%s", center ? "movie frame: shown at 16:9 in the middle (windows wider than R2_MOVIE_CENTER_MIN)"
+                              : "frame full width again (no movie)");
+    aur(GX_AURORA_SET_PRESENT_ASPECT);
+    fifo::write_f32(center ? 16.f / 9.f : 0.f);
+    fifo::write_f32(above);
+}
 
 void fillScreen() {
     const bool fill = s_fillWindow || s_fillMovie;
@@ -2160,11 +2286,7 @@ void tileDraw(const u8* p, u32 len) {
     const u32 img = u32(key >> 32), w = (img & 0x3FF) + 1, h = ((img >> 10) & 0x3FF) + 1;
     const u32 end = addr + ((w + 7) / 8) * ((h + 7) / 8) * 32;  // CMPR: 8x8 blocks of 32 bytes
     if (s_tileRun.empty() || addr != s_tileRunLast) {
-#if defined(R2_GAME_GLRE64)
         const bool continues = !s_tileRun.empty() && addr >= s_tileRunLastEnd && addr - s_tileRunLastEnd <= 0x40;
-#else  // (Rogue Leader's mosaics: not checked for gaps)
-        const bool continues = !s_tileRun.empty() && addr > s_tileRunLast && addr - s_tileRunLast <= 0x10000;
-#endif
         if (!continues) {
             s_tileRun.clear();
             s_tileRunOk = false;
@@ -2555,6 +2677,8 @@ void tileFrameEnd() {
 // F10 or its controller hotkey (hotkeys.cpp): dump the next two frames' GX commands to the user
 // folder's logs (gx_frame_<n>.txt) with their pictures, for a picture that comes out wrong
 void requestFrameDump() {
+    GpBracket own;
+    gpAssertOwner("requestFrameDump");
     if (s_dump || s_dumpFrame != ~0ull) {  // (one at a time)
         static int dropped = 0;
         if (dropped++ < 20) logf("gfx", "F10: pressed while frame %llu is still being captured: not taken (press again after \"Frame captured\")",
@@ -2577,6 +2701,8 @@ void requestFrameDump() {
 void markSessionClean() { sessionClean(); }
 
 void setMenuTiling(bool on) {
+    GpBracket own;  // (the Rogue Leader build's hook; Rebel Strike calls it in endFrame, a main job)
+    gpAssertOwner("setMenuTiling");
     if (on == s_menuTiling) return;
     s_menuTiling = on;
     s_tileTex.clear();
@@ -2653,6 +2779,10 @@ void flushPeeks() {
 }  // namespace
 
 u32 efbPeekZ(u32 x, u32 y) {
+    // (the game's draw-done callback: the GP is stopped at its breakpoint then, so at stage 3 the
+    // stop does not wait; the capture still goes out with the first command after the kick)
+    GpBracket own;
+    gpAssertOwner("efbPeekZ");
     static const int forced = [] {
         const char* e = getenv("R2_NO_EFB_PEEKS");
         return e && *e ? (*e != '0' ? 0 : 1) : -1;  // 0 off, 1 on, -1 the setting
@@ -2719,9 +2849,10 @@ u32 efbPeekZ(u32 x, u32 y) {
 namespace {
 
 void onCommand(const u8* p, u32 len) {
+    gpAssertOwner("onCommand");
     if (!s_peekPending.empty()) [[unlikely]] flushPeeks();
     ensureFrame();
-    if (s_dumpAtTb && (s_dumpByRetrace ? u64(viRetraceCount()) : tbNow()) >= s_dumpAtTb && !s_dump) [[unlikely]] {
+    if (s_dumpAtTb && (s_dumpByRetrace ? u64(viNow().retraces) : tbNow()) >= s_dumpAtTb && !s_dump) [[unlikely]] {
         s_dumpAtTb = 0;
         if (!s_dumpTimes.empty()) {
             s_dumpAtTb = s_dumpTimes.front();
@@ -2769,7 +2900,9 @@ void onCommand(const u8* p, u32 len) {
         fclose(s_dump);
         s_dump = nullptr;
         // on screen too, so a capture is known to have worked without opening the folder
-        toast("Frame captured: gx_frame_" + std::to_string(s_dumpFrame) + ".txt");
+        static std::string s_capturedToast;  // (the menu's toasts are the main thread's: a main job)
+        s_capturedToast = "Frame captured: gx_frame_" + std::to_string(s_dumpFrame) + ".txt";
+        gpOnMain([] { toast(s_capturedToast); });
         s_dumpFrame = ~0ull;
         logf("gfx", "frames dumped to the logs folder (gx_frame_*.txt)");
     }
@@ -2782,7 +2915,7 @@ void onCommand(const u8* p, u32 len) {
         // Rebel Strike's Death Star renders its lights' textures as play starts, within the
         // skip's last 30 frames: after a held-B skip the level stayed black but for a few lights.
         const bool pass = s_vpKnown && 2.f * std::abs(asFloat(s_xfVp[0])) < 400.f;
-        if (cinematicSkip() && !pass) {
+        if (skipNow() && !pass) {
             s_skipFrame = s_frames;
             s_frameDraws++;  // (counted all the same: the skip ends when frames are no longer a movie's)
             return;
@@ -2794,7 +2927,9 @@ void onCommand(const u8* p, u32 len) {
         projected2D();
         hud2D(op, be16(p + 1));
         widenedAspectsInOrder();
+        pictureLinesInOrder();
         s_fillMovie = moviePlanesDraw(op, be16(p + 1));
+        s_movieInFrame |= s_fillMovie;
         fillScreen();
         prepareArrays(p);
         prepareTextures();
@@ -2807,19 +2942,15 @@ void onCommand(const u8* p, u32 len) {
             fifo::write_u32(0x650003FFu);
         }
         const bool water = waterExperimentBegin();
-#if defined(R2_GAME_GLRE64)
         const bool tcOutline = targetingOutlineBegin();
         const bool wideDepth = widePictureDepthBegin();  // (after screenSpace2D, which marks the draw)
-#endif
         const bool tcTags = tcTagsBegin();
         fifo::write_data(p, len);
         fifo::finish_draw();
         if (tcTags) tcTagsEnd();
         if (water) waterExperimentEnd();
-#if defined(R2_GAME_GLRE64)
         if (wideDepth) widePictureDepthEnd();
         if (tcOutline) targetingOutlineEnd();
-#endif
         tileDraw(p, len);
         xwingDraw(p, len);
         cardFill(p, len);
@@ -2919,9 +3050,7 @@ void onCommand(const u8* p, u32 len) {
         s_bpMask = 0xFFFFFF;
         s_bp[reg] = v;
         s_bpValid.set(reg);
-#if defined(R2_GAME_GLRE64)
         if (reg >= 0xE0 && reg <= 0xE7 && ((v >> 23) & 1)) s_konst[reg - 0xE0] = v;  // (also color registers)
-#endif
         if ((reg >= 0x80 && reg <= 0x9B) || (reg >= 0xA0 && reg <= 0xBB)) {
             const u32 idx = reg & 0x1F;
             if (idx < 0x1C) s_tex[(idx & 3) + (reg >= 0xA0 ? 4 : 0)].dirty = true;
@@ -2965,7 +3094,8 @@ void onCommand(const u8* p, u32 len) {
             const u32 dest = (s_bp[0x4B] & 0xFFFFFF) << 5, stride = (s_bp[0x4D] & 0x3FF) * 32;
             const u32 h = ((s_bp[0x4A] >> 10) & 0x3FF) + 1;
             u32 line = 0, lines = 0;
-            bool shown = disp && viLocateCopy(dest, stride, line, lines);
+            const ViSnap vi = viNow();
+            bool shown = disp && viLocateCopy(vi, dest, stride, line, lines);
             // A whole picture copied while the VI shows nothing (VTR's active lines 0: the game
             // switches video modes, e.g. into a 304-line letterboxed cutscene) is shown at its own
             // height. The game keeps drawing a frame every retrace meanwhile; hardware showed black
@@ -2979,14 +3109,14 @@ void onCommand(const u8* p, u32 len) {
             // is otherwise left out (the last picture stays on screen). Halves only come with a
             // full-height XFB, so they are placed at the last full height the VI had.
             static u32 s_lastFullLines = 450;
-            if (const u32 vl = viXfbLines(); vl >= 400) s_lastFullLines = vl;
-            if (disp && !shown && viXfbLines() == 0 && h >= 200 && h <= 480 && stride && stride >= 2 * ((s_bp[0x4A] & 0x3FF) + 1)) {
+            if (const u32 vl = vi.lines; vl >= 400) s_lastFullLines = vl;
+            if (disp && !shown && vi.lines == 0 && h >= 200 && h <= 480 && stride && stride >= 2 * ((s_bp[0x4A] & 0x3FF) + 1)) {
                 if (h >= 240) {
                     shown = true;
                     line = 0;
                     lines = h;
                 } else {
-                    shown = viLocateCopy(dest, stride, line, lines, s_lastFullLines);
+                    shown = viLocateCopy(vi, dest, stride, line, lines, s_lastFullLines);
                 }
             }
             // Reaching the bottom completes the frame. So does a second copy to the top (a
@@ -2996,6 +3126,7 @@ void onCommand(const u8* p, u32 len) {
             // lands at the next retrace), the second into an XFB the VI does not show yet, and
             // only the third completes: ~54,000 draws in one frame (Aurora patch 0018).
             bool completes = shown && (line + h >= lines || (line == 0 && s_topCopied));
+            if (completes) s_pictureFrameStart = true;  // (the game's next frame starts: pictureLinesInOrder)
             // Widescreen fills a letterboxed frame and draws it compensated for the XFB's height,
             // which Aurora learns from the copies: the first frame at a new height (450 -> 304
             // lines at a cut to a cutscene, and back) was drawn for the old one and showed the
@@ -3015,12 +3146,8 @@ void onCommand(const u8* p, u32 len) {
             // widescreen. R2_MODE_HOLD=<pictures> (0: off, the default, as before; 15 = 0.25 s, to try).
             // (Rebel Strike only: Rogue Leader's cuts were not seen to do this)
             static const int kHoldFrames = [] {
-#if defined(R2_GAME_GLRE64)
                 const char* e = getenv("R2_MODE_HOLD");
                 return e && *e ? std::max(atoi(e), 0) : 0;
-#else
-                return 0;
-#endif
             }();
             static u32 s_holdLines = 0;
             static int s_holdRun = 0;
@@ -3054,12 +3181,41 @@ void onCommand(const u8* p, u32 len) {
                 s_holdLines = 0;  // (held long enough: the new height is shown from here)
                 s_holdRun = 0;
             }
+            // The same for a picture of two copies (Rebel Strike's 450-line frames: halves of 226
+            // and 224 lines): the height changes at the top copy, which does not complete, so the
+            // check above never saw `changed` and `completes` together and the first full frame
+            // after a cinematic was presented with its top half drawn for 304 lines (squeezed to
+            // 63% of its height: the picture jumped) and its bottom half for 450. Such a frame is
+            // marked at its top copy and not presented at its bottom one: the next frame, both
+            // halves drawn for the new height, is the first shown. (One frame; its copies are made
+            // as usual.) R2_NO_LB_GUARD2=1: as before.
+            // With the picture's lines sent with the draws (pictureLinesInOrder), a frame drawn
+            // for the height its copies have throughout is right as it is and shown; these guards
+            // drop only frames whose copies and VI (camera) disagree.
+            static const bool noGuard2 = envFlag("R2_NO_LB_GUARD2");
+            static bool s_changedAtTop = false;
             if (shown) {
                 const bool changed = s_shownLines && lines != s_shownLines;
                 s_shownLines = lines;
-                if (changed && completes && settings::get().aspect != settings::Aspect::R4_3) {
+                const bool guard = settings::get().aspect != settings::Aspect::R4_3;
+                if (changed && completes && guard && frameDrawnFor(lines)) {
+                    s_changedAtTop = false;
+                    if (s_copyLog) logf("gfx", "picture height %u: drawn for it, presented", lines);
+                } else if (changed && completes && guard) {
                     completes = false;
                     s_topCopied = true;  // (the next copy to the top completes)
+                    s_changedAtTop = false;
+                } else if (changed && line == 0 && guard && !noGuard2) {
+                    s_changedAtTop = true;  // (a picture of several copies: dropped when it completes)
+                    if (s_copyLog) logf("gfx", "picture height %u at its top copy: the frame is not presented", lines);
+                } else if (s_changedAtTop && completes && frameDrawnFor(lines)) {
+                    s_changedAtTop = false;
+                    if (s_copyLog) logf("gfx", "first %u-line picture of two copies: drawn for it, presented", lines);
+                } else if (s_changedAtTop && completes) {
+                    s_changedAtTop = false;
+                    completes = false;
+                    s_topCopied = false;  // (the next frame's top copy starts it; its bottom completes it)
+                    if (s_copyLog) logf("gfx", "first %u-line picture of two copies not presented (drawn partly for the old height)", lines);
                 }
             }
             if (shown && line == 0) s_topCopied = true;
@@ -3165,11 +3321,12 @@ void onCommand(const u8* p, u32 len) {
                 // should be, with bars at the sides (issue #1).
                 static float s_sentScaleX = 1.f;
                 static const bool noScale = envFlag("R2_NO_XFB_SCALE");  // (testing: as before patch 0036)
-                if (const float sx = noScale ? 1.f : viXfbScaleX(); sx != s_sentScaleX) {
+                if (const float sx = noScale ? 1.f : vi.scaleX; sx != s_sentScaleX) {
                     s_sentScaleX = sx;
                     aur(GX_AURORA_SET_XFB_SCALE_X);
                     fifo::write_f32(sx);
                 }
+                movieCenterFrame();
             }
             prepareCopy(v);
             fifo::write_data(p, len);
@@ -3220,7 +3377,6 @@ void onCommand(const u8* p, u32 len) {
         fifo::write_data(p, len);
         if (vpTouched) sendViewport();  // (always: Aurora's origin bias differs from the game's)
         if (touched && (s_boxOffX || s_boxOffY)) sendProjection();
-#if defined(R2_GAME_GLRE64)
         // The bomb sight's pass loads its widened camera even when that camera sees nothing to
         // draw (banked hard, it looks off to the side): noted at the load, not only at a draw, or
         // its copy was not marked and the picture went back to its 4:3 width (gx_frame_7717, 8987).
@@ -3232,7 +3388,6 @@ void onCommand(const u8* p, u32 len) {
             s_perspP5 = asFloat(s_xfProj[5]);
             s_perspKnown = true;
         }
-#endif
         return;
     }
     case 0x40:  // CALL_DL: inlined by the CP model
@@ -3390,6 +3545,9 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     cfg.startFullscreen = settings::get().fullscreen;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--fullscreen")) cfg.startFullscreen = settings::get().fullscreen = true;
+    // The 48:9 choice starts windowed and spans the screens once Aurora is up (applyDisplaySettings):
+    // SDL's fullscreen first would fill one of them for a moment.
+    if (fullscreenSpans()) cfg.startFullscreen = false;
     // R2_BACKGROUND: automated runs - the window opens behind everything without taking focus
     // (it still renders, and PrintWindow can capture it).
     const bool background = envFlag("R2_BACKGROUND");
@@ -3433,6 +3591,7 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     s_enabled = true;
     gxSetSink(onCommand);
     gxSetSyncHook(gpSync);
+    gxSetParkHook(gpSync);  // (R2_PERF_GPTHREAD=2 and up: on the GP thread when it parks)
     return true;
 }
 
@@ -3459,6 +3618,8 @@ static void scriptedResize() {
         return v;
     }();
     if (list.empty()) return;
+    GpBracket own;
+    gpAssertOwner("scriptedResize");
     static const u64 start = tbNow();
     if (tbNow() - start < list.front().tb) return;
     if (SDL_Window* w = aurora_get_window()) {
@@ -3482,6 +3643,8 @@ void vblank() {
 u64 frames() { return s_frames; }
 
 std::string stats() {
+    GpBracket own;
+    gpAssertOwner("stats");
     const AuroraStats* st = aurora_get_stats();
     if (!st) return {};
     char b[320];
@@ -3527,6 +3690,12 @@ bool replayedBp(u32 reg) {
 
 void gpuDrain() { gpSync(); }
 u32 lastFrameDraws() { return s_lastFrameDraws.load(std::memory_order_relaxed); }
+float movieCenterAbove() { return s_movieCenterAbove.load(std::memory_order_relaxed); }
+
+void notePictureLines(u32 lines) {
+    s_cameraLines.store(lines, std::memory_order_relaxed);
+    s_cameraLinesGen.fetch_add(1, std::memory_order_relaxed);
+}
 
 // Before a save state: what the game's texture copies hold, read back into guest memory. They
 // live only on the GPU here (the hardware writes them to memory), and some are made once - in
@@ -3535,6 +3704,7 @@ u32 lastFrameDraws() { return s_lastFrameDraws.load(std::memory_order_relaxed); 
 // noise). Read back, they are in the state, as on the console. The save waits for the readback
 // (a frame or two; at most 30 tries, then it saves without what didn't come). R2_NO_SAVE_COPIES=1: off.
 bool saveCopiesReady() {
+    gpAssertOwner("saveCopiesReady");
     static const bool off = envFlag("R2_NO_SAVE_COPIES");
     if (off || !s_enabled) return true;
     static AuroraReadbackStream stream = 0;
@@ -3590,6 +3760,7 @@ bool saveCopiesReady() {
 }
 
 void bridgeSaveState(state::Writer& w) {
+    gpAssertOwner("bridgeSaveState");
     w.section("GFX ");
     w.pod(s_bp);
     w.pod(s_bpValid);
@@ -3606,6 +3777,7 @@ void bridgeSaveState(state::Writer& w) {
 }
 
 void bridgeLoadState(state::Reader& r) {
+    gpAssertOwner("bridgeLoadState");
     r.section("GFX ");
     r.pod(s_bp);
     r.pod(s_bpValid);
@@ -3623,6 +3795,7 @@ void bridgeLoadState(state::Reader& r) {
 }
 
 void bridgeAfterLoad() {
+    gpAssertOwner("bridgeAfterLoad");
     if (!s_enabled) return;
     const u32 mask = s_bpMask;
     std::vector<u8> cmd;

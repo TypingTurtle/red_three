@@ -1,7 +1,9 @@
 // Sampling profiler (R2_PROFILE=<seconds>): samples the instruction pointer of the guest's
 // host thread (all guest threads are fibers on it) about once a millisecond and, every
 // <seconds>, logs the hottest host functions - generated f_XXXXXXXX and runtime code alike -
-// resolved from the PDB through DbgHelp.
+// resolved from the PDB through DbgHelp. R2_PROFILE_THREAD=game|gp|both picks the thread(s):
+// game (default) the guest's host thread; gp the GP thread (R2_PERF_GPTHREAD, gx_fifo.cpp: the
+// bridge runs there at level 3); both: one sampler stops each in turn, two tables.
 //
 // Always on, for the session log (main.cpp): every 30 s a "perf" line (frame rate, slow frames,
 // draws, how busy the game thread was), and stall reports - when no frame is presented for
@@ -16,6 +18,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -23,6 +26,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hw/gx_fifo.h"
 #include "hw/musyx_dsp.h"
 #include "mods.h"
 #include "runtime.h"
@@ -97,13 +101,23 @@ bool isLeafHelper(const std::string& n) {
            n.rfind("Nt", 0) == 0 || n.rfind("Zw", 0) == 0 || n == "DeviceIoControl";
 }
 
-std::unordered_map<u64, std::unordered_map<u64, u32>> s_callers;  // rip -> return address -> hits
 struct Chain {
     u64 f[6];
 };
-std::unordered_map<u64, std::vector<Chain>> s_chains;  // rip -> caller chains (helpers only)
+// One sampled thread's counts for the current report period.
+struct ProfThread {
+    const char* tag = "";  // "" (one thread, as before) or "game " / "GP " in front of each line
+    std::unordered_map<u64, u32> hits;                                 // rip -> samples
+    std::unordered_map<u64, std::unordered_map<u64, u32>> callers;     // rip -> return address -> hits
+    std::unordered_map<u64, std::vector<Chain>> chains;                // rip -> caller chains (helpers only)
+    u64 total = 0;
+};
 
-void report(const std::unordered_map<u64, u32>& hits, u64 total, int secs) {
+void report(ProfThread& pt, int secs) {
+    const std::unordered_map<u64, u32>& hits = pt.hits;
+    const u64 total = pt.total;
+    const char* tag = pt.tag;
+    auto& s_chains = pt.chains;
     std::lock_guard lock(s_symMu);
     std::unordered_map<std::string, u32> byName;
     for (auto& [rip, n] : hits) {
@@ -127,11 +141,21 @@ void report(const std::unordered_map<u64, u32>& hits, u64 total, int secs) {
         }
         byName[name] += n;
     }
-    s_callers.clear();
+    pt.callers.clear();
     s_chains.clear();
     // where the time goes, roughly: guest code, guest memory/FP helpers, graphics, waiting
     {
         u32 cat[6] = {};  // game, memory, graphics (bridge), wait, other, graphics (Aurora)
+        // the bridge's per-draw path apart: onCommand's own time (its per-draw checks, inlined
+        // helpers) vs. prepareArrays, prepareTextures and texture hashing (XXH*, by its caller)
+        u32 onCmd = 0, arrays = 0, textures = 0, hashing = 0;
+        for (auto& [name, n] : byName) {
+            const auto has = [&name](const char* p) { return name.find(p) != std::string::npos; };
+            if (name.rfind("XXH", 0) == 0) hashing += n;
+            else if (has("gfx::") && has("prepareArrays")) arrays += n;
+            else if (has("gfx::") && has("prepareTextures")) textures += n;
+            else if (has("gfx::") && has("onCommand")) onCmd += n;
+        }
         for (auto& [name, n] : byName) {
             const auto has = [&name](const char* p) { return name.find(p) != std::string::npos; };
             int c = 4;
@@ -146,14 +170,18 @@ void report(const std::unordered_map<u64, u32>& hits, u64 total, int secs) {
             cat[c] += n;
         }
         const double t = double(total ? total : 1) / 100.0;
-        logf("prof", "game code %.1f%%, memory/psq %.1f%%, graphics bridge %.1f%% + Aurora %.1f%%, waiting %.1f%%, other %.1f%%",
-             cat[0] / t, cat[1] / t, cat[2] / t, cat[5] / t, cat[3] / t, cat[4] / t);
+        logf("prof", "%sgame code %.1f%%, memory/psq %.1f%%, graphics bridge %.1f%% + Aurora %.1f%%, waiting %.1f%%, other %.1f%%",
+             tag, cat[0] / t, cat[1] / t, cat[2] / t, cat[5] / t, cat[3] / t, cat[4] / t);
+        logf("prof", "%sbridge per draw: onCommand self %.1f%%, prepareArrays %.1f%%, prepareTextures %.1f%%, hashing %.1f%%",
+             tag, onCmd / t, arrays / t, textures / t, hashing / t);
     }
     std::vector<std::pair<std::string, u32>> v(byName.begin(), byName.end());
     std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
-    logf("prof", "--- %llu samples over %d s (top functions, self time) ---", (unsigned long long)total, secs);
+    logf("prof", "%s--- %llu samples over %d s (top functions, self time) ---", tag, (unsigned long long)total, secs);
     for (size_t i = 0; i < v.size() && i < 40; i++)
-        logf("prof", "%5.1f%%  %s", 100.0 * v[i].second / double(total ? total : 1), v[i].first.c_str());
+        logf("prof", "%s%5.1f%%  %s", tag, 100.0 * v[i].second / double(total ? total : 1), v[i].first.c_str());
+    pt.hits.clear();
+    pt.total = 0;
 }
 
 // Up to n return addresses from a stopped thread's context. A bad frame (code without unwind
@@ -202,6 +230,9 @@ HANDLE gameThreadHandle() {
     }();
     return h;
 }
+
+// The GP thread's handle (profilerGpThread, from the GP thread itself; null until it starts)
+std::atomic<HANDLE> s_gpThread{nullptr};
 
 // --- stall reports ------------------------------------------------------------------------
 std::atomic<u64> s_lastPresent{0};  // time base of the last presented frame (0: none yet)
@@ -367,6 +398,8 @@ void stallWatchdog() {
 // --- the 30-second perf line ---------------------------------------------------------------
 struct PerfWindow {
     u64 start = 0, last = 0, frames = 0, slow = 0, longest = 0, draws = 0, idleAtStart = 0, present = 0;
+    u64 gpExec = 0, gpSync = 0, gpJob = 0, gpKicksReg = 0, gpKicksBurst = 0, gpWait = 0;  // (GpPerf, gx_fifo.h)
+    u64 timerCpuAtStart = 0, lateAtStart = 0, lateNAtStart = 0;  // (events.cpp timer thread, hw.cpp onVi)
 };
 PerfWindow s_perf;
 
@@ -387,18 +420,29 @@ u64 diagLastPresentTb() { return s_lastPresent.load(std::memory_order_relaxed); 
 // Benchmark CSV (R2_BENCH_CSV=<file>, test only): one line a presented frame - retrace count,
 // host time since the previous frame, the game thread's busy part of it (not waiting for an
 // event), the time spent presenting, and draws. Summarize with tools/bench/summarize.py.
+// The gp_* columns are the GP's share (gx_fifo.h GpPerf): the *_us ones only with R2_GP_PERF=1
+// (0 otherwise), the counts always. gp_readsync_us is outside gp_exec_us (the CPU reading the
+// GP's status); gp_sync_us and gp_job_us are inside it. vi_late_us: how late the retraces since
+// the previous frame fired, on average (hw.cpp onVi); timer_cpu_us: CPU time the event timer
+// thread used since the previous frame (events.cpp; R2_TIMER_SPIN_US).
 extern bool g_benchCsv;     // events.cpp: R2_BENCH_CSV set
 extern u64 g_idleByEv[];    // events.cpp: idle time by the event waited for
-static void benchCsv(u32 draws, u64 presentTb, u64 now) {
+extern std::atomic<u64> g_viLateTotTb, g_viLateN, g_viLatePeakTb;  // hw.cpp onVi: retrace lateness
+static void benchCsv(u32 draws, u64 presentTb, u64 now, const GpPerf& gp) {
     static FILE* f = [] {
         const char* p = getenv("R2_BENCH_CSV");
         FILE* fp = p && *p ? fopen(p, "w") : nullptr;
-        if (fp) fputs("retrace,host_s,frame_us,busy_us,present_us,draws,idle_vi_us,idle_ai_us,idle_dsp_us,idle_di_us,idle_aram_us,idle_other_us,idle_dec_us,idle_si_us,idle_exi_us\n", fp);
+        if (fp) fputs("retrace,host_s,frame_us,busy_us,present_us,draws,idle_vi_us,idle_ai_us,idle_dsp_us,idle_di_us,idle_aram_us,idle_other_us,idle_dec_us,idle_si_us,idle_exi_us,"
+                  "gp_exec_us,gp_sync_us,gp_job_us,gp_handoff_us,gp_readsync_us,gp_kicks_reg,gp_kicks_burst,gp_bytes_reg,"
+                  "gp_bytes_burst,gp_syncs,gp_readsyncs,gp_jobs,gp_wait_us,gp_stops_waited,gp_stops_hold,gp_stops_settle,"
+                  "gp_stops_settleheld,gp_stops_hold_cpw,gp_jobmain_us,gp_kicks_skipped,gp_bp_ahead,gp_bp_ahead_held,gp_runs_nostop,gp_runs_fallback,vi_late_us,timer_cpu_us\n", fp);
         return fp;
     }();
     if (!f) return;
-    static u64 last = 0, lastIdle = 0, first = 0;
+    static u64 last = 0, lastIdle = 0, first = 0, lastLate = 0, lastLateN = 0, lastTimerCpu = 0;
     if (!first) first = now;
+    const u64 lateTot = g_viLateTotTb.load(std::memory_order_relaxed), lateN = g_viLateN.load(std::memory_order_relaxed);
+    const u64 timerCpu = timerThreadCpuUs();
     if (last) {
         const double us = 1e6 / double(kTbClock);
         const u64 frame = now - last, idle = g_idleTb - lastIdle;
@@ -406,25 +450,36 @@ static void benchCsv(u32 draws, u64 presentTb, u64 now) {
         u64 d[EV_COUNT];
         for (int i = 0; i < EV_COUNT; i++) d[i] = g_idleByEv[i] - lastEv[i], lastEv[i] = g_idleByEv[i];
         const u64 other = d[EV_DEC] + d[EV_SI] + d[EV_EXI0] + d[EV_EXI1] + d[EV_EXI2];
-        fprintf(f, "%u,%.3f,%.0f,%.0f,%.0f,%u,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f\n", viRetraceCount(),
+        fprintf(f, "%u,%.3f,%.0f,%.0f,%.0f,%u,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%llu,%llu,%u,%u,%u,%.0f,%u,%u,%u,%u,%u,%.0f,%u,%u,%u,%u,%u,%.0f,%llu\n", viRetraceCount(),
                 double(now - first) / double(kTbClock), double(frame) * us, double(frame > idle ? frame - idle : 0) * us,
                 double(presentTb) * us, draws, double(d[EV_VI]) * us, double(d[EV_AI]) * us, double(d[EV_DSP]) * us,
                 double(d[EV_DI]) * us, double(d[EV_ARAM]) * us, double(other) * us, double(d[EV_DEC]) * us, double(d[EV_SI]) * us,
-                double(d[EV_EXI0] + d[EV_EXI1] + d[EV_EXI2]) * us);
+                double(d[EV_EXI0] + d[EV_EXI1] + d[EV_EXI2]) * us, double(gp.execTb) * us, double(gp.syncTb) * us,
+                double(gp.jobTb) * us, double(gp.handoffTb) * us, double(gp.readSyncTb) * us, gp.kicksReg, gp.kicksBurst,
+                (unsigned long long)gp.bytesReg, (unsigned long long)gp.bytesBurst, gp.syncs, gp.readSyncs, gp.jobs,
+                double(gp.waitTb) * us, gp.stopsWaited, gp.stopsHold, gp.stopsSettle, gp.stopsSettleHeld, gp.stopsHoldCpw,
+                double(gp.jobMainTb) * us, gp.kicksSkipped, gp.bpAhead, gp.bpAheadHeld, gp.runsNoStop, gp.runsFallback,
+                lateN > lastLateN ? double(lateTot - lastLate) * us / double(lateN - lastLateN) : 0.0,
+                (unsigned long long)(timerCpu - lastTimerCpu));
         static u32 n = 0;
         if (++n % 120 == 0) fflush(f);
     }
-    last = now, lastIdle = g_idleTb;
+    last = now, lastIdle = g_idleTb, lastLate = lateTot, lastLateN = lateN, lastTimerCpu = timerCpu;
 }
 
 void diagFramePresented(u32 draws, u64 presentTb) {
     const u64 now = tbHostNow();
     s_lastPresent.store(now, std::memory_order_relaxed);
-    benchCsv(draws, presentTb, now);
+    const GpPerf gp = gpPerfTake();
+    benchCsv(draws, presentTb, now, gp);
+    vmStatsFrame();  // (R2_VM_STATS)
     PerfWindow& w = s_perf;
     if (!w.start) {
         w.start = w.last = now;
         w.idleAtStart = g_idleTb;
+        w.timerCpuAtStart = timerThreadCpuUs();
+        w.lateAtStart = g_viLateTotTb.load(std::memory_order_relaxed), w.lateNAtStart = g_viLateN.load(std::memory_order_relaxed);
+        g_viLatePeakTb.store(0, std::memory_order_relaxed);
         return;
     }
     const u64 interval = now - w.last, period = u64(double(kTbClock) / viRate());
@@ -434,18 +489,67 @@ void diagFramePresented(u32 draws, u64 presentTb) {
     w.longest = std::max(w.longest, interval);
     w.draws += draws;
     w.present += presentTb;
+    w.gpExec += gp.execTb, w.gpSync += gp.syncTb + gp.readSyncTb, w.gpJob += gp.jobTb;
+    w.gpKicksReg += gp.kicksReg, w.gpKicksBurst += gp.kicksBurst, w.gpWait += gp.waitTb;
     if (now - w.start < 30 * kTbClock) return;
     const double secs = double(now - w.start) / double(kTbClock);
     const double busy = 100.0 * (1.0 - double(g_idleTb - w.idleAtStart) / double(now - w.start));
+    const double perFrame = 1000.0 / double(kTbClock) / double(std::max<u64>(w.frames, 1));
+    char gpText[160];
+    if (gpPerfTimers())
+        snprintf(gpText, sizeof gpText, ", GP %.2f ms/frame (Aurora waits %.2f, main jobs %.2f, game waited %.2f), %llu+%llu kicks/frame",
+                 double(w.gpExec) * perFrame, double(w.gpSync) * perFrame, double(w.gpJob) * perFrame, double(w.gpWait) * perFrame,
+                 (unsigned long long)(w.gpKicksReg / std::max<u64>(w.frames, 1)),
+                 (unsigned long long)(w.gpKicksBurst / std::max<u64>(w.frames, 1)));
+    else
+        snprintf(gpText, sizeof gpText, ", GP %llu+%llu kicks/frame", (unsigned long long)(w.gpKicksReg / std::max<u64>(w.frames, 1)),
+                 (unsigned long long)(w.gpKicksBurst / std::max<u64>(w.frames, 1)));
+    // the event timer thread's CPU time and how late retraces fired (R2_TIMER_SPIN_US)
+    char timerText[128];
+    {
+        const u64 cpu = timerThreadCpuUs(), lateTot = g_viLateTotTb.load(std::memory_order_relaxed),
+                  lateN = g_viLateN.load(std::memory_order_relaxed), peak = g_viLatePeakTb.exchange(0, std::memory_order_relaxed);
+        snprintf(timerText, sizeof timerText, ", timer thread %.1f ms/s CPU, retraces late avg %.3f ms max %.2f ms",
+                 double(cpu - w.timerCpuAtStart) / 1000.0 / secs,
+                 lateN > w.lateNAtStart ? double(lateTot - w.lateAtStart) * 1000.0 / double(kTbClock) / double(lateN - w.lateNAtStart) : 0.0,
+                 double(peak) * 1000.0 / double(kTbClock));
+    }
     logf("perf", "%.0f s: %.1f fps at %.0f Hz, %llu frames over %.1f ms, longest %.0f ms, %llu draws/frame, game thread "
-                 "busy %.0f%% (presenting %.1f ms/frame), level %u, %s",
+                 "busy %.0f%% (presenting %.1f ms/frame), level %u, %s%s%s%s",
          secs, double(w.frames) / secs, viRate(), (unsigned long long)w.slow, 1500.0 / viRate(),
          double(w.longest) * 1000.0 / double(kTbClock), (unsigned long long)(w.draws / std::max<u64>(w.frames, 1)),
          std::clamp(busy, 0.0, 100.0), double(w.present) * 1000.0 / double(kTbClock) / double(std::max<u64>(w.frames, 1)),
-         stallLevel(), audio::perfText().c_str());
+         stallLevel(), audio::perfText().c_str(), gpText, timerText, vmStatsText().c_str());
     w = PerfWindow{};
     w.start = w.last = now;
     w.idleAtStart = g_idleTb;
+    w.timerCpuAtStart = timerThreadCpuUs();
+    w.lateAtStart = g_viLateTotTb.load(std::memory_order_relaxed), w.lateNAtStart = g_viLateN.load(std::memory_order_relaxed);
+}
+
+// R2_PROFILE_THREAD (read once): 1 game (default), 2 GP, 3 both
+static int profileThreads() {
+    static const int m = [] {
+        const char* e = getenv("R2_PROFILE_THREAD");
+        if (!e || !*e || !strcmp(e, "game")) return 1;
+        if (!strcmp(e, "gp")) return 2;
+        if (!strcmp(e, "both")) return 3;
+        logf("prof", "R2_PROFILE_THREAD=%s not known (game, gp or both): game", e);
+        return 1;
+    }();
+    return m;
+}
+
+// gx_fifo.cpp gpThreadMain, on the GP thread as it starts: its handle for the profiler.
+void profilerGpThread() {
+#ifdef _WIN32
+    if (!(profileThreads() & 2)) return;
+    const char* env = getenv("R2_PROFILE");
+    if (!env || !*env) return;
+    HANDLE t = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        s_gpThread.store(t, std::memory_order_release);
+#endif
 }
 
 void profilerStart() {
@@ -456,36 +560,51 @@ void profilerStart() {
     return;
 #else
     const int secs = atoi(env) > 0 ? atoi(env) : 5;
+    const int which = profileThreads();
     HANDLE target = gameThreadHandle();
-    std::thread([target, secs] {
+    std::thread([target, secs, which] {
         {
             std::lock_guard lock(s_symMu);
             symInit();
         }
-        std::unordered_map<u64, u32> hits;
-        u64 total = 0;
+        // [0] the game thread, [1] the GP thread (its handle appears once it has started)
+        ProfThread pts[2];
+        if (which == 3) pts[0].tag = "game ", pts[1].tag = "GP ";
+        else if (which == 2) pts[1].tag = "GP ";
         ULONGLONG next = GetTickCount64() + ULONGLONG(secs) * 1000;
         for (;;) {
             Sleep(1);
-            // Caller chain while the thread is stopped: RtlVirtualUnwind needs no allocation.
-            u64 chain[7] = {};
-            const bool ok = sampleStack(target, chain, 7);
-            if (ok) {  // resolve only after resuming (sampleStack did): symbol lookup allocates
-                hits[chain[0]]++;
-                // the first caller outside the helper (memmove's own frames are skipped in report)
-                s_callers[chain[0]][chain[1]]++;
-                s_chains[chain[0]].push_back({chain[1], chain[2], chain[3], chain[4], chain[5], chain[6]});
-                total++;
+            for (int k = 0; k < 2; k++) {
+                if (!(which & (1 << k))) continue;
+                HANDLE h = k == 0 ? target : s_gpThread.load(std::memory_order_acquire);
+                if (!h) continue;  // (no GP thread yet, or none at this level)
+                ProfThread& pt = pts[k];
+                // Caller chain while the thread is stopped: RtlVirtualUnwind needs no allocation.
+                u64 chain[7] = {};
+                const bool ok = sampleStack(h, chain, 7);
+                if (ok) {  // resolve only after resuming (sampleStack did): symbol lookup allocates
+                    pt.hits[chain[0]]++;
+                    // the first caller outside the helper (memmove's own frames are skipped in report)
+                    pt.callers[chain[0]][chain[1]]++;
+                    pt.chains[chain[0]].push_back({chain[1], chain[2], chain[3], chain[4], chain[5], chain[6]});
+                    pt.total++;
+                }
             }
             if (GetTickCount64() >= next) {
-                report(hits, total, secs);
-                hits.clear();
-                total = 0;
+                for (int k = 0; k < 2; k++) {
+                    if (!(which & (1 << k))) continue;
+                    if (k == 1 && !pts[1].total) {
+                        logf("prof", "GP --- no samples over %d s (no GP thread: R2_PERF_GPTHREAD off or not started) ---", secs);
+                        continue;
+                    }
+                    report(pts[k], secs);
+                }
                 next += ULONGLONG(secs) * 1000;
             }
         }
     }).detach();
-    logf("prof", "sampling every 1 ms, report every %d s", secs);
+    logf("prof", "sampling every 1 ms, report every %d s%s", secs,
+         which == 3 ? " (game and GP threads)" : which == 2 ? " (GP thread)" : "");
 #endif
 }
 

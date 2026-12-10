@@ -87,6 +87,7 @@ if ($Configure -or -not (Test-Path "$build\build.ninja")) {
         "-DCMAKE_CXX_FLAGS=-fexperimental-library -include $($root.Replace('\', '/'))/android/compat/libcxx_compat.h",
         "-DR2_HOST_RECOMP=$HostRecomp", "-DAURORA_SDL3_PROVIDER=vendor", "-DAURORA_SDL3_LINKAGE=static",
         "-DAURORA_DAWN_PROVIDER=auto", "-DAURORA_DAWN_LINKAGE=static")
+    $a += "-DR2_FLAT_CALLS=ON"  # (said outright: a build folder from before 0.3.2 has it OFF in its cache)
     if ($Disc) { $a += "-DR2_DOL=$Disc" }
     Run $cmake $a
 }

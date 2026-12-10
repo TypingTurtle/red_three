@@ -33,6 +33,7 @@
 #include <SDL3/SDL_filesystem.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -45,6 +46,7 @@
 #include <string>
 #include <vector>
 
+#include "../hotas.h"
 #include "../hotkeys.h"
 #include "../hw/musyx_dsp.h"
 #include "../mods.h"
@@ -53,16 +55,13 @@
 #include "../update.h"
 #include "../gyro.h"
 #include "../runtime.h"
+#include "../hw/gx_fifo.h"
 #include "../game.h"
 #include "../savestate.h"
 #include "../settings.h"
 
 // the header's game (the launcher and the in-game menu)
-#if defined(R2_GAME_GLRE64)
 #define kSeries "ROGUE SQUADRON III"
-#else
-#define kSeries "ROGUE SQUADRON II"
-#endif
 
 namespace rt::gfx {
 namespace {
@@ -221,11 +220,24 @@ bool padTest() {
     return on;
 }
 
-enum Section { Display, Gameplay, Audio, Controls, Cheats, Achievements, Mods, SectionCount };
-const char* const kSectionNames[SectionCount] = {"DISPLAY", "GAMEPLAY", "AUDIO", "CONTROLS", "CHEATS", "ACHIEVEMENTS", "MODS"};
+// (FLIGHT STICK: the experimental build's; last, so the other pages keep their numbers: R2_MENU_SECTION)
+enum Section { Display, Gameplay, Audio, Controls, Cheats, Achievements, Mods, FlightStick, SectionCount };
+const char* const kSectionNames[SectionCount] = {"DISPLAY", "GAMEPLAY", "AUDIO", "CONTROLS", "CHEATS", "ACHIEVEMENTS", "MODS", "FLIGHT STICK"};
 int s_section = 0;
 int s_rowSel[SectionCount] = {};    // each page's selected row
 int s_rowCount[SectionCount] = {};  // the rows each page had when it was last drawn
+bool s_stickConnected = false;      // a joystick that is not a gamepad is connected (hotasProfilePoll)
+// The FLIGHT STICK tab only where it can matter: "Use a flight stick" on or a flight stick
+// connected; otherwise the tabs (and the LB / RB order) are the release's. The page showing stays.
+bool sectionShown(int i) { return i != FlightStick || i == s_section || settings::get().hotas || s_stickConnected; }
+// the next tab shown from i in direction dir (+1 / -1)
+int nextSection(int i, int dir) {
+    for (int n = 0; n < SectionCount; n++) {
+        i = (i + dir + SectionCount) % SectionCount;
+        if (sectionShown(i)) return i;
+    }
+    return s_section;
+}
 
 // --- navigation: controllers and keyboard ------------------------------------------------
 // The menu reads controllers itself: every gamepad SDL has open (Aurora opens each one as it
@@ -259,6 +271,25 @@ const char* padStartName() { return padName("START", s_padType == SDL_GAMEPAD_TY
 // flipped the setting back and forth - the user's log: fast_disc 22 times in 1.4 s)
 bool s_navFirst[NavCount];
 
+int s_hotasCapture = -1;  // the FLIGHT STICK page is listening for a stick button / axis (pageFlightStick)
+// The stick's buttons and hat directions held while the page listened, or when it stopped: they
+// move the menu only once let go and pressed again. Before, the press that a capture took was
+// still down on the next frame and reached the menu as a new press: with A on that button it
+// started the capture again at once, so every press was taken as the same button over and over
+// (playtest Dec 8, build 23: "GameCube a is stick button 17" 3 times a second), and a hat push
+// moved the selection off the row. R2_STICK_NAV_LATCH=0: as before.
+unsigned long long s_hotasNavLatch = 0;
+bool s_stickAccept = false;  // the stick's A button is down (this frame's read): for the log
+u64 s_hotasPageTb = 0;       // the FLIGHT STICK page was last drawn (a capture holds the menu only while it shows)
+u8 s_hotasNavHatLatch = 0;
+bool stickNavLatch() {
+    static const bool on = [] {
+        const char* e = getenv("R2_STICK_NAV_LATCH");
+        return !(e && !strcmp(e, "0"));
+    }();
+    return on;
+}
+
 void readPads(bool held[NavCount]) {
     static bool last[NavCount] = {};  // while the input thread updates the controllers (a device scan)
     input::JoystickAccess joy;
@@ -274,7 +305,8 @@ void readPads(bool held[NavCount]) {
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
     if (!ids) return;
     for (int i = 0; i < n; i++) {
-        SDL_Gamepad* g = SDL_GetGamepadFromID(ids[i]);
+        // (a flight stick SDL takes for a gamepad: read below, as the stick, only with the feature on)
+        SDL_Gamepad* g = hotas::stickGamepad(ids[i]) ? nullptr : SDL_GetGamepadFromID(ids[i]);
         if (!g) continue;
         auto btn = [g](SDL_GamepadButton b) { return SDL_GetGamepadButton(g, b); };
         const int lx = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX);
@@ -303,6 +335,45 @@ void readPads(bool held[NavCount]) {
         }
     }
     SDL_free(ids);
+    // A flight stick moves the menu too, with "Use a flight stick" on: its hat and any buttons set
+    // as the D-pad, and the buttons it plays A, B, Start, L and R with (the FLIGHT STICK page's
+    // mapping). Only gamepads were read before, and a HOTAS's hat did nothing in the F1 / launcher
+    // menu (playtest Dec 7, build 8). With the setting off it is not read (nor opened).
+    // (not while the FLIGHT STICK page listens: the press is the binding, not B / A / a tab)
+    {
+        static hotas::View v;
+        // (not while the FLIGHT STICK page listens: the press is the binding, not B / A / a tab)
+        // (and a button held while it listened, or when it stopped, not until let go: s_hotasNavLatch)
+        const bool latch = stickNavLatch();
+        s_stickAccept = false;
+        if ((latch || s_hotasCapture < 0) && settings::get().hotas && hotas::view(v) && !v.name.empty() && (!v.gamepad || v.keptOff)) {
+            if (latch) {
+                if (s_hotasCapture >= 0) s_hotasNavLatch |= v.pressed, s_hotasNavHatLatch |= v.hat;
+                s_hotasNavLatch &= v.pressed;
+                s_hotasNavHatLatch &= v.hat;
+            }
+        }
+        if (settings::get().hotas && s_hotasCapture < 0 && !v.name.empty() && (!v.gamepad || v.keptOff)) {
+            const unsigned long long pressed = latch ? v.pressed & ~s_hotasNavLatch : v.pressed;
+            const u8 hat = latch ? u8(v.hat & ~s_hotasNavHatLatch) : v.hat;
+            auto on = [&](int hb) {
+                const int b = v.buttonFor[hb];
+                return b >= 0 && b < 64 && ((pressed >> b) & 1ull) != 0;
+            };
+            bool mine[NavCount] = {};
+            mine[NavUp] = (hat & SDL_HAT_UP) || on(settings::HbUp);
+            mine[NavDown] = (hat & SDL_HAT_DOWN) || on(settings::HbDown);
+            mine[NavLeft] = (hat & SDL_HAT_LEFT) || on(settings::HbLeft);
+            mine[NavRight] = (hat & SDL_HAT_RIGHT) || on(settings::HbRight);
+            mine[NavAccept] = on(settings::HbA);
+            s_stickAccept = mine[NavAccept];
+            mine[NavBack] = on(settings::HbB);
+            mine[NavPrevTab] = on(settings::HbL);
+            mine[NavNextTab] = on(settings::HbR);
+            mine[NavStart] = on(settings::HbStart);
+            for (int k = 0; k < NavCount; k++) held[k] |= mine[k];
+        }
+    }
     if (!s_padPsPressed) {  // nothing pressed since the menu opened: port 1's controller
         const auto src = aurora::pad::port_controller(0);
         SDL_Gamepad* g = src ? SDL_GetGamepadFromID(aurora::input::gamepad_for_source(src)) : nullptr;
@@ -396,15 +467,23 @@ std::vector<ControlRow> controlRows() {
     };
 }
 
-bool s_padDevice = false;  // controls page: false keyboard, true controller
+bool s_padDevice = false;  // controls page: false keyboard, true controller (the edited player's)
+// The CONTROLS page shows one player's settings at a time (0: player 1, 1: player 2); the hotkeys,
+// shared by both, have their own device choice. s_editTopY / s_sharedTopY: where the player's
+// settings and the shared ones started on screen this frame (the bar pinned at the top).
+int s_editPlayer = 0;
+bool s_hotkeyPad = false;
+float s_editTopY = 0.f, s_sharedTopY = 0.f;
+settings::PadFeel s_p1FeelScratch;  // (player 1's rows edit a copy of Settings' own fields)
 
 aurora::pad::ProfileTarget profileTarget() {
-    return s_padDevice ? aurora::pad::ProfileTarget::controller(aurora::pad::port_controller(0))
-                       : aurora::pad::ProfileTarget::keyboard(0);
+    const u32 port = u32(s_editPlayer);
+    return s_padDevice ? aurora::pad::ProfileTarget::controller(aurora::pad::port_controller(port))
+                       : aurora::pad::ProfileTarget::keyboard(port);
 }
 SDL_Gamepad* targetGamepad() {
     if (!s_padDevice) return nullptr;
-    const auto src = aurora::pad::port_controller(0);
+    const auto src = aurora::pad::port_controller(u32(s_editPlayer));
     return src ? SDL_GetGamepadFromID(aurora::input::gamepad_for_source(src)) : nullptr;
 }
 
@@ -547,8 +626,12 @@ void cancelCapture() {
     hotkeys::captureCancel();
 }
 
+// (the FLIGHT STICK page listening too: no controller, stick or key moves, picks, switches tabs or
+// launches while it waits - the tester's stick button launched the game from the B row, and an
+// Xbox-mode stick or a controller beside it reaches the menu as a gamepad; a click still works)
 bool rebindingNow() {
     return s_captureRow >= 0 || s_pendingCapture >= 0 || s_pendingHotkey >= 0 || hotkeys::capturing() ||
+           (s_hotasCapture >= 0 && stickNavLatch() && tbNow() - s_hotasPageTb < kTbClock / 5) ||
            (s_navBackTb && tbNow() < s_navBackTb);
 }
 
@@ -595,6 +678,7 @@ const char* gameText(const char* s) {
 void bodyFont(float px) { ImGui::SetWindowFontScale(px / kFontPx); }
 
 // literalHelp: a description that already names the right game (discProblem's), kept as is
+constexpr float kStickyBandH = 44.f;  // the CONTROLS page's pinned bar (stickyBand), unscaled
 bool rowBegin(const char* text, const char* help, bool literalHelp = false) {
     text = gameText(text);
     if (!literalHelp) help = gameText(help);
@@ -618,7 +702,10 @@ bool rowBegin(const char* text, const char* help, bool literalHelp = false) {
         if (s_scrollToSel) {
             s_scrollToSel = false;
             if (idx == 0) ImGui::SetScrollY(0.f);  // the page's first heading too
-            else ImGui::ScrollToRect(ImGui::GetCurrentWindow(), ImRect(a, b), ImGuiScrollFlags_KeepVisibleEdgeY);
+            else {  // (on CONTROLS, below the bar pinned at the top: stickyBand)
+                const float bar = s_section == Controls ? kStickyBandH * s_ui : 0.f;
+                ImGui::ScrollToRect(ImGui::GetCurrentWindow(), ImRect(ImVec2(a.x, a.y - bar), b), ImGuiScrollFlags_KeepVisibleEdgeY);
+            }
         }
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x + 20.f * s_ui, p.y));
@@ -687,7 +774,9 @@ bool toggleRow(const char* text, bool& v, const char* help = nullptr) {
 
 // a value with arrows either side: the mouse clicks one half, the controller presses left/right.
 // Returns the step clicked (-1 / +1, 0 none).
-int selector(const char* id, const char* text, bool canPrev, bool canNext, bool sel) {
+// middle != 0: a click between the arrows returns `middle` instead of stepping (a playtest, Dec 3: on the
+// FLIGHT STICK page a click on the value listens for the stick; only the arrows step the value)
+int selector(const char* id, const char* text, bool canPrev, bool canNext, bool sel, int middle = 0) {
     const float w = 380.f * s_ui, h = ImGui::GetFrameHeight();
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::PushID(id);
@@ -703,11 +792,32 @@ int selector(const char* id, const char* text, bool canPrev, bool canNext, bool 
     };
     arrow(p.x + inset, -1.f, canPrev);
     arrow(p.x + w - inset, +1.f, canNext);
-    const ImVec2 ts = ImGui::CalcTextSize(text);
-    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f),
-                sel ? kGold : kText, text);
+    // The value fits between the arrows: a longer one ("Automatic (stereo, surround folded in)")
+    // ran over the right arrow and past the frame. It is drawn smaller (down to 65%), and past
+    // that cut with "..." at the end.
+    ImFont* font = ImGui::GetFont();
+    const float room = w - 2.f * (inset + ah + 10.f * s_ui);
+    float fs = ImGui::GetFontSize();
+    ImVec2 ts = ImGui::CalcTextSize(text);  // (as before for a value that fits)
+    std::string shown = text;
+    if (ts.x > room) {
+        fs = std::max(fs * room / ts.x, ImGui::GetFontSize() * 0.65f);
+        ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, shown.c_str());
+        if (ts.x > room) {
+            std::string cut = shown;
+            do {  // drop whole UTF-8 characters: continuation bytes, then the lead byte
+                while (!cut.empty() && (cut.back() & 0xC0) == 0x80) cut.pop_back();
+                if (!cut.empty()) cut.pop_back();
+                shown = cut + "...";
+                ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, shown.c_str());
+            } while (ts.x > room && cut.size() > 1);
+        }
+    }
+    dl->AddText(font, fs, ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), sel ? kGold : kText, shown.c_str());
     if (!clicked) return 0;
-    return ImGui::GetIO().MousePos.x < p.x + w * 0.5f ? -1 : +1;
+    const float mx = ImGui::GetIO().MousePos.x, zone = inset * 2.5f;  // the arrows' click zones
+    if (middle && mx > p.x + zone && mx < p.x + w - zone) return middle;
+    return mx < p.x + w * 0.5f ? -1 : +1;
 }
 
 // one of `n` choices: left/right step (stopping at the ends), A goes round
@@ -718,9 +828,9 @@ int choiceStep(int cur, int n, int clickStep, bool sel) {
 }
 
 template <typename E>
-bool enumRow(const char* text, E& value, const char* (*name)(E), const char* help = nullptr) {
+bool enumRow(const char* text, E& value, const char* (*name)(E), const char* help = nullptr, int count = int(E::Count)) {
     const bool sel = rowBegin(text, help);
-    const int n = int(E::Count), cur = int(value);
+    const int n = count, cur = int(value);
     const int next = choiceStep(cur, n, selector(text, name(value), cur > 0, cur < n - 1, sel), sel);
     if (next == cur) return false;
     value = E(next);
@@ -741,6 +851,25 @@ bool fpsRow(const char* text, int& fps, const char* help) {
     return true;
 }
 
+#if defined(R2_GAME_PAL)
+// The European discs' language (settings::Language: the SDK's numbers), listed as the game lists
+// its languages, each in its own (UTF-8; the menu font has Latin-1)
+bool languageRow(const char* text, settings::Language& lang, const char* help) {
+    using L = settings::Language;
+    static constexpr L kOrder[] = {L::English, L::French, L::German, L::Spanish, L::Italian};
+    static constexpr const char* kNames[] = {"English", "Fran\xC3\xA7" "ais", "Deutsch", "Espa\xC3\xB1" "ol", "Italiano"};
+    constexpr int n = int(std::size(kOrder));
+    const bool sel = rowBegin(text, help);
+    int cur = 0;
+    for (int i = 0; i < n; i++)
+        if (kOrder[i] == lang) cur = i;
+    const int next = choiceStep(cur, n, selector(text, kNames[cur], cur > 0, cur < n - 1, sel), sel);
+    if (next == cur) return false;
+    lang = kOrder[next];
+    return true;
+}
+#endif
+
 // 0..100: a bar the mouse drags, left/right step 5
 // The Controls page's stick meter: port 1's control stick as it is (dot), the deadzone (shaded)
 // and what the game gets after the deadzone and sensitivity (gold), to tune both by eye.
@@ -750,6 +879,58 @@ const char* player2Label(settings::Player2 p) {
     case settings::Player2::Keyboard: return "Keyboard";
     default: return "Off";
     }
+}
+
+const char* player1Label(settings::Player1 p) {
+    switch (p) {
+    case settings::Player1::Controller: return "Controller";
+    case settings::Player1::Keyboard: return "Keyboard";
+    default: return "Automatic";
+    }
+}
+
+// the devices a player has (the Player 1 / Player 2 options; one player has the keyboard)
+void playerDevices(int player, bool& keys, bool& pad) {
+    const auto& st = settings::get();
+    const auto p2 = settings::player2Effective();
+    if (player == 0) {
+        keys = st.player1 != settings::Player1::Controller && p2 != settings::Player2::Keyboard;
+        pad = st.player1 != settings::Player1::Keyboard;
+    } else {
+        keys = p2 == settings::Player2::Keyboard;
+        pad = p2 == settings::Player2::Controller;
+    }
+}
+
+// what a player plays with now, for the PLAYERS rows
+std::string playerUses(int player) {
+    bool keys = false, pad = false;
+    playerDevices(player, keys, pad);
+    std::string who;
+    if (pad) {
+        if (const auto src = aurora::pad::port_controller(u32(player))) {
+            SDL_Gamepad* g = SDL_GetGamepadFromID(aurora::input::gamepad_for_source(src));
+            const char* name = g ? SDL_GetGamepadName(g) : nullptr;
+            who = name ? name : "Controller";
+        } else {
+            who = player ? "Waiting for a second controller" : "No controller connected";
+        }
+    }
+    if (keys) who += who.empty() ? "Keyboard (WASD to fly, Space fires)" : " and the keyboard";
+    return who.empty() ? std::string("Nothing") : who;
+}
+
+// the Remap device the page starts on for the edited player: the controller where they have one
+void editDeviceDefault() {
+    bool keys = false, pad = false;
+    playerDevices(s_editPlayer, keys, pad);
+    s_padDevice = pad && (!keys || aurora::pad::port_controller(u32(s_editPlayer)) != 0);
+}
+
+void switchEditPlayer() {
+    s_editPlayer ^= 1;
+    editDeviceDefault();
+    logf("menu", "controls: showing player %d's", s_editPlayer + 1);
 }
 
 const char* stickCurveLabel(settings::StickCurve c) {
@@ -771,7 +952,7 @@ void stickMeter(bool mainStick) {
     float& ry = sy[k];
     bool& pad = pads[k];
     if (input::JoystickAccess joy; joy) {  // (else the last reading: the input thread is scanning)
-        const auto src = aurora::pad::port_controller(0);
+        const auto src = aurora::pad::port_controller(u32(s_editPlayer));
         SDL_Gamepad* g = src ? SDL_GetGamepadFromID(aurora::input::gamepad_for_source(src)) : nullptr;
         pad = g != nullptr;
         if (g) {
@@ -798,14 +979,14 @@ void stickMeter(bool mainStick) {
         ImGui::Dummy(ImVec2(0.f, ImGui::GetFrameHeight()));
         return;
     }
-    const auto& st = settings::get();
+    const settings::PadFeel st = settings::padFeel(s_editPlayer);
     const float dz = float(mainStick ? st.stickDeadzone : st.cStickDeadzone) / 100.f;
     // the dot: the turn / pitch rate the stick gives the craft in flight (0..1 of its maximum), or
     // the C-stick's fraction of its range
     float ox = 0.f, oy = 0.f;
     s8 gx = 0, gy = 0;
-    if (mainStick) input::mainStickToGame(rx, ry, gx, gy, &ox, &oy);
-    else input::cStickToGame(rx, ry, gx, gy, &ox, &oy);
+    if (mainStick) input::mainStickToGame(rx, ry, gx, gy, &ox, &oy, true, s_editPlayer);
+    else input::cStickToGame(rx, ry, gx, gy, &ox, &oy, s_editPlayer);
     auto at = [&](float x, float y) {
         const float m = std::sqrt(x * x + y * y), k = m > 1.05f ? 1.05f / m : 1.f;  // (a keyboard's diagonal)
         return ImVec2(c.x + x * k * r, c.y + y * k * r);
@@ -842,7 +1023,7 @@ void triggerMeter() {
     if (const u64 now = tbNow(); now - lastTb > kTbClock / 120) {  // (read once a frame at most)
         lastTb = now;
         input::TriggerView n{};
-        const int got = input::port1Triggers(n);
+        const int got = input::portTriggers(n, s_editPlayer);
         if (got > 0) v = n;
         if (got >= 0) pad = got > 0;  // (-1: the input thread is scanning - the last reading)
     }
@@ -853,7 +1034,7 @@ void triggerMeter() {
             const float t[2] = {l, r};
             for (int i = 0; i < 2; i++) {
                 v.travel[i] = t[i];
-                v.clickAt[i] = settings::get().bumperClicks ? 0.f : 0.95f;
+                v.clickAt[i] = settings::padFeel(s_editPlayer).bumperClicks ? 0.f : 0.95f;
                 v.click[i] = v.clickAt[i] > 0.f && t[i] >= v.clickAt[i];
                 const float full = v.clickAt[i] > 0.f ? v.clickAt[i] : 1.f;
                 v.analog[i] = v.click[i] ? 180 : t[i] <= 0.04f ? 0 : u8(std::lround(30.f + (t[i] - 0.04f) / (full - 0.04f) * 140.f));
@@ -1069,8 +1250,12 @@ void updateSection() {
                           kAmber))
                 update::install();
         } else if (buttonRow("Update", "OPEN THE DOWNLOAD PAGE",
-                             "This copy cannot replace itself (built from source, or not the release download): "
-                             "get the new version from its release page.",
+                             u.noAsset  ? "The new release has no download for this build's disc release: see its "
+                                          "release page."
+                             : u.noSums ? "The new release has no checksum list (SHA256SUMS.txt), so this copy cannot "
+                                          "check the download: get the new version from its release page."
+                                        : "This copy cannot replace itself (built from source, or not the release download): "
+                                          "get the new version from its release page.",
                              kAmber)) {
             openUrl(u.pageUrl);
         }
@@ -1217,29 +1402,42 @@ void pageDisplay(settings::Settings& s) {
             s_changed = s_display = true;
         }
     }
-    if (enumRow("Aspect ratio", s.aspect, settings::aspectName,
-                "Widescreen widens the 3D view and fills the screen in cutscenes. At most 21:9: a wider window "
-                "gets bars at the sides."))
-        s_changed = s_display = true;
+    {
+        // (playtest, Dec 6) shown narrowest to widest, Match window last; settings.ini keeps the enum's numbers
+        using A = settings::Aspect;
+        static constexpr A kOrder[] = {A::R4_3, A::R16_9, A::R16_10, A::R21_9, A::R48_9, A::Window};
+        constexpr int n = int(std::size(kOrder));
+        static_assert(n == settings::kAspectChoices, "every aspect choice in the menu order");
+        const bool sel = rowBegin("Aspect ratio",
+                                  s.aspect == A::R48_9
+                                      ? "48:9. Fullscreen covers the displays in a row with this one, or one wide display "
+                                        "(NVIDIA Surround, AMD Eyefinity)."
+                                  : s.aspect == A::Window
+                                      ? "Follows the window's shape, up to 52:9 (one wide display over three screens with bezel "
+                                        "correction: NVIDIA Surround, AMD Eyefinity). A wider window gets bars at the sides."
+                                      : "Widescreen widens the 3D view and fills the screen in cutscenes. At most 21:9 (48:9, or "
+                                        "52:9 matching the window): a wider window gets bars at the sides.");
+        int cur = 0;
+        for (int i = 0; i < n; i++)
+            if (kOrder[i] == s.aspect) cur = i;
+        const int next = choiceStep(cur, n, selector("Aspect ratio", settings::aspectName(s.aspect), cur > 0, cur < n - 1, sel), sel);
+        if (next != cur) {
+            s.aspect = kOrder[next];
+            s_changed = s_display = true;
+        }
+    }
     if (toggleRow("HUD at screen edges", s.hudEdges, "Widescreen: the flight HUD sits at the edges of the screen."))
         s_changed = true;
-#if defined(R2_GAME_GLRE64)
     if (toggleRow("Draw the whole wide view", s.wideCulling,
                   "Widescreen: the game draws everything in the wider view (off: objects at the sides of the screen "
                   "can be missing, as the game only draws what a 4:3 screen would show)."))
         s_changed = true;
-#endif
     if (toggleRow("Hide glows behind objects", s.glowOcclusion,
                   "Engine glows and lights hide behind ships and walls. Turn off for speed on the Steam Deck and "
                   "some AMD cards: glows then show through what is in front of them."))
         s_changed = true;
     if (toggleRow("Fill menu backgrounds", s.tileMenus,
                   "Widescreen: the menus' panel backgrounds repeat into the sides of the screen."))
-        s_changed = true;
-    // (Rogue Leader only: Rebel Strike has no dither hook yet, so the row would do nothing there)
-    if (game::kRogueLeaderHooks && toggleRow("Dither pattern", s.gameDither,
-                  "The game blends a dither pattern over the picture, made for the GameCube's 640x480. At higher "
-                  "resolutions it shows as a grid (Hoth's sky). Off, like Dolphin's \"Disable Dithering\" code."))
         s_changed = true;
     heading("PERFORMANCE");
     if (std::size(settings::kFpsChoices) > 1 &&
@@ -1270,17 +1468,40 @@ void pageDisplay(settings::Settings& s) {
     }
 }
 
+const char* tatooineTimeLabel(settings::TatooineTime t) {
+    switch (t) {
+    case settings::TatooineTime::Morning: return "Morning";
+    case settings::TatooineTime::Day: return "Day";
+    case settings::TatooineTime::Evening: return "Evening";
+    case settings::TatooineTime::Night: return "Night";
+    default: return "Clock";
+    }
+}
+
 void pageGameplay(settings::Settings& s) {
+#if defined(R2_GAME_PAL)
+    // The European discs read the language from the console's settings at boot (hw.cpp sramInit)
+    heading("LANGUAGE");
+    if (languageRow("Language", s.language,
+                    s_launcher ? "The game's text: menus, briefings and subtitles. The voices are the disc's own: " R2_GAME_VOICES
+                                 "."
+                               : "The game's text: menus, briefings and subtitles. The voices are the disc's own: " R2_GAME_VOICES
+                                 ". Takes effect at the next start."))
+        s_changed = true;
+#endif
     heading("LOADING");
     if (toggleRow("Fast loading", s.fastDisc,
                   "Disc reads at SSD speed instead of the GameCube drive's 3 MB/s: a mission loads 10-15 s sooner."))
         s_changed = true;
-    if constexpr (!game::kRogueLeaderHooks) return;  // (Rogue Leader's hooks: hle_game_gswe64.cpp)
-    heading("CINEMATICS");
-    if (toggleRow("Skip intro logos", s.skipLogos, "Reach the title screen in seconds.")) s_changed = true;
-    if (toggleRow("Skippable cutscenes", s.skipCutscenes,
-                  "Press B during the opening crawl or a cutscene to skip to the gameplay."))
-        s_changed = true;
+    // (hle_game_glre64.cpp timeOfDayFrame; the USA release only: settings::kTatooineTimeVerified)
+    if (settings::kTatooineTimeVerified) {
+        heading("TATOOINE TRAINING");
+        if (enumRow("Time of day", s.tatooineTime, tatooineTimeLabel,
+                    "Clock: as on the GameCube, from the clock (this PC's): morning 6-10, day 10-16, evening 16-20, "
+                    "night 20-6. The others always fly it at that time. A change made during a mission applies "
+                    "from the next time a mission loads."))
+            s_changed = true;
+    }
 }
 
 const char* speakersLabel(settings::Speakers sp) {
@@ -1333,21 +1554,6 @@ void pageCheats(settings::Settings& s) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.f * s_ui, 16.f * s_ui));
     struct PopSpacing { ~PopSpacing() { ImGui::PopStyleVar(); } } popSpacing;
     if (unlocks::count() > 0) fitLabelColumn(unlocks::count(), unlocks::name);
-    // Rogue Leader's own cheats (hle_game_gswe64.cpp); Rebel Strike has only its passcodes so far
-    if constexpr (game::kRogueLeaderHooks) {
-        heading("REBEL ALLIANCE CLEARANCE");
-        if (toggleRow("Invincibility", s.invincible, "Your ship cannot be destroyed.")) s_changed = true;
-        if (toggleRow("Infinite lives", s.infiniteLives, "Losing a ship costs no life.")) s_changed = true;
-        if (toggleRow("Infinite bombs", s.infiniteAmmo, "Torpedoes, bombs and missiles never run out.")) s_changed = true;
-        if (toggleRow("Perfect mission stats", s.perfectStats,
-                      "The mission results say 0:01, every enemy destroyed, 100% accuracy, no friendlies or lives lost and "
-                      "100% targeting computer efficiency; the medals follow."))
-            s_changed = true;
-        if (toggleRow("All craft", s.allCraft,
-                      "Every craft a mission allows waits in its hangar: the passcode craft (Millennium Falcon, Slave I, TIE "
-                      "fighter, Naboo starfighter, Imperial shuttle, ...) and the medal rewards. Your save is not changed."))
-            s_changed = true;
-    }
     if (s_launcher && unlocks::recorded(0) >= 0) {
         // before the game has started: the record in the settings, put into the game's save
         // when it loads (as if the codes had been entered in Options > Passcodes)
@@ -1369,9 +1575,7 @@ void pageCheats(settings::Settings& s) {
         return;
     }
     // the game's own unlocks: kept in its save like codes entered in Options > Passcodes. Rebel
-    // Strike's are one plain list in alphabetical order (no heading); Rogue Leader's follow its
-    // own cheats under a heading of their own.
-    if (game::kRogueLeaderHooks && !unlocks::section(0)) heading("PASSCODES");
+    // Strike's are one plain list in alphabetical order (no heading).
     for (int i = 0; i < unlocks::count(); i++) {
         if (const char* h = unlocks::section(i)) heading(h);
         bool v = unlocks::state(i) == 1;
@@ -2278,7 +2482,9 @@ void pageMods(settings::Settings& s) {
     status();
 }
 
+void stickyBand(bool begin);
 void pageControls() {
+    stickyBand(true);
     const auto rows = controlRows();
     finishCapture(rows);
     if (s_pendingCapture >= 0 && !acceptHeld()) {
@@ -2286,7 +2492,7 @@ void pageControls() {
         s_pendingCapture = -1;
     }
     if (s_pendingHotkey >= 0 && !acceptHeld()) {
-        hotkeys::captureStart(s_pendingHotkey, s_padDevice);
+        hotkeys::captureStart(s_pendingHotkey, s_hotkeyPad);
         s_pendingHotkey = -1;
     } else if (hotkeys::capturing() &&
                (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right))) {
@@ -2295,41 +2501,64 @@ void pageControls() {
     hotkeys::captureTick();
     if (s_hotkeyWasCapturing && !hotkeys::capturing()) s_navBackTb = tbNow() + kTbClock / 4;  // (its release is no menu press)
     s_hotkeyWasCapturing = hotkeys::capturing();
-    heading("MULTIPLAYER");
+    settings::Settings& st = settings::get();
+    heading("PLAYERS");
     {
-        settings::Settings& st = settings::get();
+        const auto p1Before = st.player1;
+        if (enumRow("Player 1", st.player1, player1Label,
+                    "What player 1 (the GameCube's port 1) plays with. Automatic (the default): the controller you use - "
+                    "pressing a button on another one hands it over - and the keyboard too, unless player 2 has it. "
+                    "Controller: a controller alone. Keyboard: the keyboard alone (player 2's next controller can then be "
+                    "the first one).")) {
+            if (st.player1 == settings::Player1::Keyboard && st.player2 == settings::Player2::Keyboard)
+                st.player2 = settings::Player2::Controller;  // (one player has the keyboard)
+            s_changed = true;
+            if (st.player1 != p1Before && s_editPlayer == 0) editDeviceDefault();
+        }
+        infoRow("Player 1 uses", playerUses(0), "What player 1 is playing with now.",
+                st.player1 != settings::Player1::Keyboard && !aurora::pad::port_controller(0) ? kDim : kText);
+        const auto p2Before = st.player2;
         if (enumRow("Player 2", st.player2, player2Label,
                     "Who plays as player 2 (the GameCube's port 2), for the cooperative and versus modes. Next controller (the default): "
-                    "the next controller connected that player 1 is not using. Keyboard: the keyboard becomes player 2 and "
-                    "player 1 is the controller alone. Off: one player."))
+                    "the next controller connected that player 1 is not using. Keyboard: the keyboard becomes player 2's "
+                    "(player 1 then plays with a controller). Off: one player.")) {
+            if (st.player2 == settings::Player2::Keyboard && st.player1 == settings::Player1::Keyboard)
+                st.player1 = settings::Player1::Auto;  // (one player has the keyboard)
             s_changed = true;
-        if (st.player2 != settings::Player2::Off) {
-            std::string who;
-            if (st.player2 == settings::Player2::Keyboard) who = "Keyboard (WASD to fly, Space fires)";
-            else if (const auto src = aurora::pad::port_controller(1)) {
-                SDL_Gamepad* g = SDL_GetGamepadFromID(aurora::input::gamepad_for_source(src));
-                const char* name = g ? SDL_GetGamepadName(g) : nullptr;
-                who = name ? name : "Controller";
-            } else who = "Waiting for a second controller";
-            infoRow("Player 2 uses", who, "What player 2 is playing with now.",
-                    st.player2 == settings::Player2::Controller && !aurora::pad::port_controller(1) ? kDim : kText);
+            if (st.player2 != p2Before && s_editPlayer == 1) editDeviceDefault();
         }
+        if (st.player2 != settings::Player2::Off)
+            infoRow("Player 2 uses", playerUses(1), "What player 2 is playing with now.",
+                    settings::player2Effective() == settings::Player2::Controller && !aurora::pad::port_controller(1) ? kDim : kText);
+        char caption[64];
+        snprintf(caption, sizeof caption, "PLAYER %d   >  SWITCH TO PLAYER %d", s_editPlayer + 1, 2 - s_editPlayer);
+        if (buttonRow("Controls shown for", caption,
+                      "The settings below this row are one player's: press to show the other player's. The bar at the top "
+                      "of the page says whose they are while you scroll (click it to switch too). The ones at the end, "
+                      "under BOTH PLAYERS, are the same for both.",
+                      kGold))
+            switchEditPlayer();
     }
+    s_editTopY = ImGui::GetCursorScreenPos().y;
+
+    // --- the player's own settings ------------------------------------------------------
+    const bool p2 = s_editPlayer == 1;
+    settings::PadFeel& feel = p2 ? st.p2Feel : s_p1FeelScratch;
+    if (!p2) feel = settings::padFeel(0);  // (player 1's live in Settings' own fields: copied back below)
     heading("CONTROL STICK");
     {
-        settings::Settings& st = settings::get();
-        if (percentRow("Sensitivity", st.stickSensitivity,
+        if (percentRow("Sensitivity", feel.stickSensitivity,
                        "How much the control stick (your left stick) steers: below 100% finer aiming (full "
                        "deflection is never reached), above it full deflection comes sooner. The meter below "
                        "shows the result.",
                        25, 200, 5))
             s_changed = true;
-        if (enumRow("Response", st.stickCurve, stickCurveLabel,
+        if (enumRow("Response", feel.stickCurve, stickCurveLabel,
                     "How fast the craft turns for how far the stick goes. Smooth: gentle near the center, building "
                     "up evenly to full speed. Linear: in proportion to the stick. GameCube: the game's own curve, "
                     "half speed up to 80% of the stick, then a jump to full."))
             s_changed = true;
-        if (percentRow("Deadzone", st.stickDeadzone,
+        if (percentRow("Deadzone", feel.stickDeadzone,
                        "How far the control stick moves before anything happens (round, and the output grows from "
                        "zero at its edge). Raise it if the craft drifts with the stick let go.",
                        0, 50, 1))
@@ -2338,13 +2567,12 @@ void pageControls() {
     }
     heading("C-STICK");
     {
-        settings::Settings& st = settings::get();
-        if (percentRow("C-stick sensitivity", st.cStickSensitivity,
+        if (percentRow("C-stick sensitivity", feel.cStickSensitivity,
                        "How much the C-stick (your right stick) moves: below 100% it never reaches the edge, above "
                        "it the edge comes sooner. The meter below shows the result.",
                        25, 200, 5))
             s_changed = true;
-        if (percentRow("C-stick deadzone", st.cStickDeadzone,
+        if (percentRow("C-stick deadzone", feel.cStickDeadzone,
                        "How far the C-stick moves before anything happens (round, and the output grows from zero at "
                        "its edge).",
                        0, 50, 1))
@@ -2352,15 +2580,134 @@ void pageControls() {
         stickMeter(false);
     }
     heading("TRIGGERS");
-    if (toggleRow("Trigger clicks on LB / RB", settings::get().bumperClicks,
+    if (toggleRow("Trigger clicks on LB / RB", feel.bumperClicks,
                   "A GameCube trigger clicks at the end of its pull: full boost (wings closed, no firing) or full brake. "
                   "On: the triggers only throttle and brake, LB / RB click (as players set up in Dolphin), and Z moves "
                   "from RB to the right stick click. Changes the controller's bindings below."))
         s_changed = true;
     triggerMeter();
+    if (!p2) {
+        st.stickDeadzone = feel.stickDeadzone;
+        st.cStickDeadzone = feel.cStickDeadzone;
+        st.stickSensitivity = feel.stickSensitivity;
+        st.cStickSensitivity = feel.cStickSensitivity;
+        st.stickCurve = feel.stickCurve;
+        st.bumperClicks = feel.bumperClicks;
+    }
+    if (!p2 && gyro::enabled()) {  // (the gyro steers port 1's main stick: player 1's; hidden unless R2_GYRO=1: gyro.h)
+        heading("GYRO AIMING");
+        {
+            const std::string pad = gyro::controllerName();
+            std::string help = "Turn and tilt the controller to steer the craft in flight, on top of the stick (menus, the pause "
+                               "screen and cutscenes are left alone). Player 1 only. ";
+            help += pad.empty() ? "No controller with a gyro found (a Steam Deck, DualSense, DualShock 4 or Switch Pro "
+                                  "Controller has one; Xbox controllers do not). Steam Input hides it: turn Steam Input off "
+                                  "for Red Two (Properties > Controller)."
+                                : "Gyro: " + pad + ".";
+            if (enumRow("Gyro aiming", st.gyroMode, settings::gyroModeName, help.c_str())) s_changed = true;
+        }
+        {
+            const bool sel = rowBegin("Gyro button", "The button for While held, Button toggles and Off while held, from those "
+                                                     "the gyro's controller has. Touches keep the gyro on while a finger rests: "
+                                                     "the Steam Deck's left stick touch (the stick you fly with), a DualSense's "
+                                                     "or DualShock 4's touchpad.");
+            // the buttons the controller has (all of them while none is found), in kButtons' order
+            const u32 avail = gyro::availableButtons();
+            const int eff = gyro::effectiveButton();  // the setting's, or what stands in for it
+            int list[gyro::kButtonCount], n = 0, shown = -1;
+            for (int i = 0; i < gyro::kButtonCount; i++)
+                if (avail >> i & 1) {
+                    if (i == eff) shown = n;
+                    list[n++] = i;
+                }
+            const char* label = eff >= 0 ? gyro::kButtons[eff].label : st.gyroButton.c_str();  // (one set in settings.ini)
+            const int cur = std::max(shown, 0);
+            const int next = n ? choiceStep(cur, n, selector("gyrobutton", label, cur > 0, cur < n - 1, sel), sel) : cur;
+            if (n && (next != cur || (shown < 0 && sel && (s_in.dx || s_in.accept)))) {
+                st.gyroButton = gyro::kButtons[list[next]].sdlName;
+                s_changed = true;
+            }
+        }
+        if (gyroSpeedRow("Gyro turning", st.gyroSpeedX,
+                         "How far the craft turns left / right for a turn of the controller: 100% as far as the controller "
+                         "(up to the craft's own limit)."))
+            s_changed = true;
+        if (gyroSpeedRow("Gyro pitch", st.gyroSpeedY,
+                         "How far the nose goes up / down for a tilt of the controller: 100% as far as the controller."))
+            s_changed = true;
+        if (toggleRow("Invert gyro pitch", st.gyroInvertY,
+                      "Off: tilting the top of the controller toward you raises the nose. On: it lowers it."))
+            s_changed = true;
+    }
+    heading("INPUT DEVICE");
+    bool canKeys = false, canPad = false;
+    playerDevices(s_editPlayer, canKeys, canPad);
+    if (canKeys && canPad) {
+        const bool sel = rowBegin("Remap", "Which of this player's devices the bindings below show and change.");
+        const int step = selector("device", s_padDevice ? "CONTROLLER" : "KEYBOARD", s_padDevice, !s_padDevice, sel);
+        if (step || (sel && (s_in.dx || s_in.accept)))
+            s_padDevice = step ? step > 0 : (s_in.dx ? s_in.dx > 0 : !s_padDevice);
+    } else {
+        s_padDevice = canPad;
+        infoRow("Remap", canPad ? "CONTROLLER" : canKeys ? "KEYBOARD" : "NONE",
+                "This player's device: the bindings below are its. (The Player rows above choose it.)", canPad || canKeys ? kText : kDim);
+    }
+    const bool noDevice = !canKeys && !canPad;
+    const bool noPad = !noDevice && s_padDevice && !aurora::pad::port_controller(u32(s_editPlayer));
+    if (!noDevice &&
+        buttonRow("Reset to defaults", "RESET", "Puts back the original bindings of this player's device shown.") && !noPad) {
+        aurora::pad::reset_to_defaults(profileTarget());
+        aurora::pad::save_profiles();
+    }
+    if (noDevice) {
+        ImGui::TextDisabled("Player 2 is off (the Player 2 row above).");
+    } else if (noPad) {
+        ImGui::TextDisabled(p2 ? "No second controller connected." : "No controller connected.");
+    } else {
+        if (s_padDevice) {
+            SDL_Gamepad* pad = targetGamepad();
+            const char* name = pad ? SDL_GetGamepadName(pad) : nullptr;
+            ImGui::TextDisabled("%s", name ? name : "Controller");
+        }
+        char gc[48];
+        snprintf(gc, sizeof gc, "GAMECUBE CONTROLLER (PLAYER %d)", s_editPlayer + 1);
+        heading(gc);
+        for (int i = 0; i < int(rows.size()); i++) {
+            const ControlRow& row = rows[size_t(i)];
+            ImGui::PushID(i);
+            const bool capturing = s_captureRow == i || s_pendingCapture == i;
+            const std::string text = capturing ? std::string("PRESS A KEY OR BUTTON...") : bindingText(row);
+            const bool idle = s_captureRow < 0 && s_pendingCapture < 0 && s_pendingHotkey < 0 && !hotkeys::capturing();
+            const std::string help = std::string("Press ") + padName("A", "Cross") +
+                                     " / Enter (or click), then the new key or button. " + padName("X", "Square") +
+                                     " / Delete or a right-click clears it. " + padBackName(false) + " / Esc cancels.";
+            const bool pressed = buttonRow(row.name, text.c_str(), help.c_str(), capturing ? kGold : kText);
+            const bool sel = s_rowSel[s_section] == s_row - 1;
+            if (pressed && idle) s_pendingCapture = i;  // listens once the click / A / Enter is released
+            if (idle && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (sel && s_in.clear))) clearRow(row);
+            ImGui::PopID();
+        }
+    }
+
+    // --- both players -----------------------------------------------------------------
+    ImGui::Dummy(ImVec2(0, 10.f * s_ui));
+    s_sharedTopY = ImGui::GetCursorScreenPos().y;
+    heading("BOTH PLAYERS");
+    heading("AIMING");
+    {
+        if (toggleRow("Turret aim stays put", st.turretAimHold,
+                      "Gun turrets and the AT-AT: the aim stays where you leave it instead of springing back to the "
+                      "center when you let go of the stick (the stick moves the aim). Off: the game's own controls."))
+            s_changed = true;
+        if (percentRow("AT-ST vertical aim", st.atstAimVertical,
+                       "How fast the AT-ST's aim moves up and down, in percent of the game's own speed (75% is a "
+                       "little calmer). Applies in the cockpit and the chase view; left and right are unchanged. "
+                       "100%: the game's own.",
+                       25, 150, 5))
+            s_changed = true;
+    }
     heading("ON-SCREEN BUTTONS");
     {
-        settings::Settings& st = settings::get();
         const bool sel = rowBegin("Button prompts", "The buttons the game shows in its prompts (the button each GameCube "
                                                     "button is bound to): Automatic shows PlayStation symbols with a "
                                                     "PlayStation controller and Xbox buttons otherwise; or the original GameCube ones.");
@@ -2375,54 +2722,8 @@ void pageControls() {
             buttonIconsUpdate();
         }
     }
-    heading("GYRO AIMING");
-    {
-        settings::Settings& st = settings::get();
-        const std::string pad = gyro::controllerName();
-        std::string help = "Turn and tilt the controller to steer the craft in flight, on top of the stick (menus, the pause "
-                           "screen and cutscenes are left alone). ";
-        help += pad.empty() ? "No controller with a gyro found (a Steam Deck, DualSense, DualShock 4 or Switch Pro "
-                              "Controller has one; Xbox controllers do not). Steam Input hides it: turn Steam Input off "
-                              "for Red Two (Properties > Controller)."
-                            : "Gyro: " + pad + ".";
-        if (enumRow("Gyro aiming", st.gyroMode, settings::gyroModeName, help.c_str())) s_changed = true;
-    }
-    {
-        settings::Settings& st = settings::get();
-        const bool sel = rowBegin("Gyro button", "The button for While held, Button toggles and Off while held, from those "
-                                                 "the gyro's controller has. Touches keep the gyro on while a finger rests: "
-                                                 "the Steam Deck's left stick touch (the stick you fly with), a DualSense's "
-                                                 "or DualShock 4's touchpad.");
-        // the buttons the controller has (all of them while none is found), in kButtons' order
-        const u32 avail = gyro::availableButtons();
-        const int eff = gyro::effectiveButton();  // the setting's, or what stands in for it
-        int list[gyro::kButtonCount], n = 0, shown = -1;
-        for (int i = 0; i < gyro::kButtonCount; i++)
-            if (avail >> i & 1) {
-                if (i == eff) shown = n;
-                list[n++] = i;
-            }
-        const char* label = eff >= 0 ? gyro::kButtons[eff].label : st.gyroButton.c_str();  // (one set in settings.ini)
-        const int cur = std::max(shown, 0);
-        const int next = n ? choiceStep(cur, n, selector("gyrobutton", label, cur > 0, cur < n - 1, sel), sel) : cur;
-        if (n && (next != cur || (shown < 0 && sel && (s_in.dx || s_in.accept)))) {
-            st.gyroButton = gyro::kButtons[list[next]].sdlName;
-            s_changed = true;
-        }
-    }
-    if (gyroSpeedRow("Gyro turning", settings::get().gyroSpeedX,
-                     "How far the craft turns left / right for a turn of the controller: 100% as far as the controller "
-                     "(up to the craft's own limit)."))
-        s_changed = true;
-    if (gyroSpeedRow("Gyro pitch", settings::get().gyroSpeedY,
-                     "How far the nose goes up / down for a tilt of the controller: 100% as far as the controller."))
-        s_changed = true;
-    if (toggleRow("Invert gyro pitch", settings::get().gyroInvertY,
-                  "Off: tilting the top of the controller toward you raises the nose. On: it lowers it."))
-        s_changed = true;
     heading("SAVE STATES");
     {
-        settings::Settings& st = settings::get();
         const bool sel = rowBegin("State slot", "The slot the save state hotkeys use (the next / previous slot hotkeys "
                                                 "change it too). States are kept in your Red Two folder, states.");
         const std::string info = state::slotInfo(st.stateSlot);
@@ -2436,9 +2737,9 @@ void pageControls() {
         }
     }
     if (buttonRow("Save state now", "SAVE", "Saves the game as it is right now into the slot."))
-        state::request(state::Op::Save, settings::get().stateSlot);
+        state::request(state::Op::Save, st.stateSlot);
     if (buttonRow("Load state now", "LOAD", "Puts the game back the way it was saved in the slot."))
-        state::request(state::Op::Load, settings::get().stateSlot);
+        state::request(state::Op::Load, st.stateSlot);
     {  // both devices' hotkeys at a glance (the HOTKEYS rows below show and change one device's)
         const std::string padSave = hotkeys::label(settings::HkSaveState, true),
                           padLoad = hotkeys::label(settings::HkLoadState, true),
@@ -2449,68 +2750,771 @@ void pageControls() {
                     keySave.c_str(), keyLoad.c_str());
         ImGui::PopStyleColor();
     }
-    heading("INPUT DEVICE");
-    {
-        const bool sel = rowBegin("Remap", "Which device's bindings this page shows and changes.");
-        const int step = selector("device", s_padDevice ? "CONTROLLER" : "KEYBOARD", s_padDevice, !s_padDevice, sel);
-        if (step || (sel && (s_in.dx || s_in.accept)) ) {
-            const bool want = step ? step > 0 : (s_in.dx ? s_in.dx > 0 : !s_padDevice);
-            s_padDevice = want;
-        }
-    }
-    const bool noPad = s_padDevice && !aurora::pad::port_controller(0);
-    if (buttonRow("Reset to defaults", "RESET", "Puts back the original bindings and hotkeys of the device shown.") &&
-        !noPad) {
-        aurora::pad::reset_to_defaults(profileTarget());
-        aurora::pad::save_profiles();
-        hotkeys::resetDefaults(s_padDevice);
-    }
-    if (noPad) {
-        ImGui::TextDisabled("No controller connected.");
-        return;
-    }
-    if (s_padDevice) {
-        SDL_Gamepad* pad = targetGamepad();
-        const char* name = pad ? SDL_GetGamepadName(pad) : nullptr;
-        ImGui::TextDisabled("%s", name ? name : "Controller");
-    }
     heading("HOTKEYS");
+    {
+        const bool sel = rowBegin("Hotkeys for", "Which device's hotkeys the rows below show and change (any controller's, "
+                                                 "or the keyboard's).");
+        const int step = selector("hkdevice", s_hotkeyPad ? "CONTROLLER" : "KEYBOARD", s_hotkeyPad, !s_hotkeyPad, sel);
+        if (step || (sel && (s_in.dx || s_in.accept)))
+            s_hotkeyPad = step ? step > 0 : (s_in.dx ? s_in.dx > 0 : !s_hotkeyPad);
+    }
+    if (buttonRow("Reset hotkeys", "RESET", "Puts back the original hotkeys of the device shown."))
+        hotkeys::resetDefaults(s_hotkeyPad);
     static const char* const kHotkeyNames[settings::HkCount] = {"Save state", "Load state", "Next slot", "Previous slot",
                                                                 "Texture packs on / off", "Frame dump (as F10)"};
     for (int a = 0; a < settings::HkCount; a++) {
         ImGui::PushID(100 + a);
         const bool capturing = hotkeys::captureAction() == a || s_pendingHotkey == a;
         const std::string text = capturing ? std::string("HOLD, THEN LET GO...")
-                                           : hotkeys::label(a, s_padDevice);
+                                           : hotkeys::label(a, s_hotkeyPad);
         const bool idle = !rebindingNow();
         const std::string padHelp = std::string("Press ") + padName("A", "Cross") +
                                     " (or click), then hold the buttons together - " + padBackName(false) + " + " + padName("RB", "R1") +
                                     " - and let go. " + padName("X", "Square") + " or a right-click clears it.";
         const bool pressed = buttonRow(kHotkeyNames[a], text.c_str(),
-                                       s_padDevice ? padHelp.c_str()
+                                       s_hotkeyPad ? padHelp.c_str()
                                                    : "Press Enter (or click), then hold the keys together and let go. Delete "
                                                      "or a right-click clears it. Esc cancels.",
                                        capturing ? kGold : kText);
         const bool sel = s_rowSel[s_section] == s_row - 1;
         if (pressed && idle) s_pendingHotkey = a;  // listens once the click / A / Enter is released
-        if (idle && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (sel && s_in.clear))) hotkeys::clear(a, s_padDevice);
+        if (idle && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (sel && s_in.clear))) hotkeys::clear(a, s_hotkeyPad);
         ImGui::PopID();
     }
-    heading("GAMECUBE CONTROLLER");
-    for (int i = 0; i < int(rows.size()); i++) {
-        const ControlRow& row = rows[size_t(i)];
-        ImGui::PushID(i);
-        const bool capturing = s_captureRow == i || s_pendingCapture == i;
-        const std::string text = capturing ? std::string("PRESS A KEY OR BUTTON...") : bindingText(row);
-        const bool idle = s_captureRow < 0 && s_pendingCapture < 0 && s_pendingHotkey < 0 && !hotkeys::capturing();
-        const std::string help = std::string("Press ") + padName("A", "Cross") +
-                                 " / Enter (or click), then the new key or button. " + padName("X", "Square") +
-                                 " / Delete or a right-click clears it. " + padBackName(false) + " / Esc cancels.";
-        const bool pressed = buttonRow(row.name, text.c_str(), help.c_str(), capturing ? kGold : kText);
-        const bool sel = s_rowSel[s_section] == s_row - 1;
-        if (pressed && idle) s_pendingCapture = i;  // listens once the click / A / Enter is released
-        if (idle && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (sel && s_in.clear))) clearRow(row);
+    stickyBand(false);
+}
+
+// The bar pinned at the top of CONTROLS once the PLAYERS rows are scrolled away: whose settings
+// the page shows, or that they are both players' (the end of the page); a click on it switches
+// the player. The rows it covers do not see the mouse: begin (before them) hides the pointer from
+// them while it is on last frame's bar, end puts it back and draws the bar over them.
+float s_bandBottom = 0.f;  // last frame's bar: its bottom on screen (0: none)
+ImVec2 s_bandMouse;
+bool s_bandHid = false;
+void stickyBand(bool begin) {
+    ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const float ww = ImGui::GetWindowWidth(), h = kStickyBandH * s_ui;
+    if (begin) {
+        const ImVec2 m = io.MousePos;
+        if (s_bandBottom > 0.f && m.x >= wp.x && m.x < wp.x + ww && m.y >= wp.y && m.y < s_bandBottom) {
+            s_bandMouse = m;
+            io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
+            s_bandHid = true;
+        }
+        return;
+    }
+    if (s_bandHid) {
+        io.MousePos = s_bandMouse;
+        s_bandHid = false;
+    }
+    if (s_editTopY >= wp.y + 1.f) {  // the PLAYERS rows still show
+        s_bandBottom = 0.f;
+        return;
+    }
+    const bool shared = s_sharedTopY < wp.y + h;
+    const ImVec2 a(wp.x, wp.y), b(wp.x + ww, wp.y + h);
+    s_bandBottom = b.y;
+    const bool hot = !shared && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(a, b, hot ? IM_COL32(20, 40, 72, 252) : IM_COL32(8, 16, 30, 250));
+    dl->AddLine(ImVec2(a.x, b.y), b, alpha(kGold, 160), 1.5f * s_ui);
+    char text[64], right[64] = "";
+    if (shared) {
+        snprintf(text, sizeof text, "SETTINGS FOR BOTH PLAYERS");
+    } else {
+        snprintf(text, sizeof text, "EDITING PLAYER %d CONTROLS", s_editPlayer + 1);
+        snprintf(right, sizeof right, "CLICK: SWITCH TO PLAYER %d", 2 - s_editPlayer);
+    }
+    const float px = 21.f * s_ui, tr = 3.f * s_ui, y = a.y + (h - px) * 0.5f;
+    drawText(dl, s_font, px, ImVec2(a.x + 20.f * s_ui, y), kGold, text, tr);
+    if (right[0]) {
+        const float rpx = 16.f * s_ui, rw = textWidth(s_font, rpx, right, 2.f * s_ui);
+        drawText(dl, s_font, rpx, ImVec2(b.x - rw - 20.f * s_ui, a.y + (h - rpx) * 0.5f), hot ? kText : kDim, right, 2.f * s_ui);
+    }
+    if (hot && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) switchEditPlayer();
+}
+
+// --- FLIGHT STICK (experimental build: hotas.cpp) ------------------------------------------
+// A HOTAS or flight stick that SDL does not take for a gamepad: which one, and each axis and
+// button by number. Axis and button rows listen for the stick (A / Enter, then move the axis or
+// press the button) or step through the numbers with left / right.
+enum HotasAxisRow { HaPitch, HaRoll, HaYaw, HaThrottle, HaCX, HaCY, HaCount };
+const char* const kAxisText[HaCount] = {"Pitch (nose up / down)", "Roll (bank left / right)", "Yaw (twist / pedals)", "Throttle",
+                                        "C-stick left / right", "C-stick up / down"};
+constexpr int kHotasCapAxis = 100;  // s_hotasCapture: kHotasCapAxis + HotasAxisRow, else a settings::HotasButton
+int s_hotasCaptureRow = -1;  // (s_hotasCapture: above readPads)
+int s_hotasRowOf[settings::kHotasButtonCount + 8] = {};  // the page's row of each button (and kHotasCapAxis rows at the end): the self-test
+u64 s_hotasCaptureTb = 0;
+hotas::View s_hotasView, s_hotasBase;  // the latest reading; the one when the capture started
+
+int& hotasAxisSetting(settings::Settings& s, int r) {
+    switch (r) {
+    case HaPitch: return s.hotasPitch;
+    case HaRoll: return s.hotasRoll;
+    case HaYaw: return s.hotasYaw;
+    case HaThrottle: return s.hotasThrottle;
+    case HaCX: return s.hotasCStickX;
+    default: return s.hotasCStickY;
+    }
+}
+int hotasAxisInUse(const hotas::View& v, int r) {
+    const int a[HaCount] = {v.pitch, v.roll, v.yaw, v.throttle, v.cX, v.cY};
+    return a[r];
+}
+
+// the values an axis or button row steps through: (auto,) none, 0..n-1
+int hotasStep(int cur, bool hasAuto, int n, int step) {
+    std::vector<int> list;
+    if (hasAuto) list.push_back(settings::kHotasAuto);
+    list.push_back(settings::kHotasNone);
+    for (int i = 0; i < n; i++) list.push_back(i);
+    int at = 0;
+    for (int i = 0; i < int(list.size()); i++)
+        if (list[size_t(i)] == cur) at = i;
+    return list[size_t(std::clamp(at + step, 0, int(list.size()) - 1))];
+}
+
+// While the page listens, every change the stick reports goes to the log (menu): each button
+// down / up, the hat, an axis moved well away, with the device and whether it was taken and why
+// not (the tester's VelocityOne took "button 17" for every press: one try with these lines shows
+// what the stick reported). Only while listening, and only with R2_STICK_CAPTURE_LOG=1 (off by
+// default, as 0.3.2's other watches).
+bool stickCaptureLog() {
+    static const bool on = [] {
+        const char* e = getenv("R2_STICK_CAPTURE_LOG");
+        return e && *e == '1';
+    }();
+    return on;
+}
+unsigned long long s_hotasCapSeen = 0;  // the buttons down at the last look
+// every button down at any time since the capture began (those held when it began too): when
+// several go down in the same frame, one never down before is taken over these. This helps with
+// a button the stick raises now and then on its own; it does NOT help with a device that raises
+// a button (the tester's 17) together with every press: on the first press both are new and the
+// lowest number still wins (that would need the capture to learn such buttons first).
+unsigned long long s_hotasCapEver = 0;
+// the button a capture takes from this reading: one that went from up to down since it began
+// (s_hotasBase.pressed holds those down when it began, until let go), preferring one never down
+// since it began (not with R2_STICK_NAV_LATCH=0: the lowest only, as before), then the lowest
+// number; -1 none
+int hotasCaptureButton(const hotas::View& v) {
+    const unsigned long long fresh = v.pressed & ~s_hotasBase.pressed;
+    if (!fresh) return -1;
+    const unsigned long long newer = stickNavLatch() ? fresh & ~s_hotasCapEver : 0;
+    return std::countr_zero(newer ? newer : fresh);
+}
+u8 s_hotasCapHat = 0;
+unsigned s_hotasCapAxes = 0;  // the axes already logged as moved (bit n: axis n)
+
+std::string hotasButtonList(unsigned long long m) {
+    std::string t;
+    for (int b = 0; b < 64; b++)
+        if (m >> b & 1) t += " " + std::to_string(b);
+    return t.empty() ? std::string(" none") : t;
+}
+
+const char* hotasCaptureWhat(int what) {
+    static char buf[64];
+    if (what >= kHotasCapAxis) snprintf(buf, sizeof buf, "an axis for %s", kAxisText[std::clamp(what - kHotasCapAxis, 0, HaCount - 1)]);
+    else snprintf(buf, sizeof buf, "a button for GameCube %s", settings::hotasButtonKey(what));
+    return buf;
+}
+
+// this frame's reading against the last one, while listening (see s_hotasCapSeen); before the
+// capture takes anything, so a press it takes is logged with "taken"
+void hotasCaptureLog(const hotas::View& v) {
+    const bool wantAxis = s_hotasCapture >= kHotasCapAxis;
+    const char* dev = v.name.empty() ? "no stick" : v.name.c_str();
+    if (!stickCaptureLog()) return;
+    const int first = hotasCaptureButton(v);  // the one the capture takes
+    const unsigned long long changed = v.pressed ^ s_hotasCapSeen;
+    for (int b = 0; b < 64; b++) {
+        if (!(changed >> b & 1)) continue;
+        const bool down = v.pressed >> b & 1;
+        const char* why = !down                        ? "let go"
+                          : wantAxis                   ? "not taken: listening for an axis"
+                          : b == first                 ? "taken"
+                          : (s_hotasBase.pressed >> b & 1) ? "not taken: held when listening started (let go and press again)"
+                                                       : "not taken: another went down at the same time (one never down since listening started goes first, then the lowest)";
+        logf("menu", "flight stick listening: %s button %d %s: %s", dev, b, down ? "down" : "up", why);
+    }
+    s_hotasCapSeen = v.pressed;
+    if (v.hat != s_hotasCapHat)
+        logf("menu", "flight stick listening: %s hat %u -> %u: not taken (the hat is set with the Hat switch row)", dev, s_hotasCapHat, v.hat);
+    s_hotasCapHat = v.hat;
+    for (int i = 0; i < std::min(v.axes, 16) && i < 32; i++) {
+        const float d = v.axis[i] - s_hotasBase.axis[i];
+        if (s_hotasCapAxes >> i & 1 || std::fabs(d) <= 0.5f) continue;
+        s_hotasCapAxes |= 1u << i;
+        logf("menu", "flight stick listening: %s axis %d moved %+.2f -> %+.2f: %s", dev, i, s_hotasBase.axis[i], v.axis[i],
+             wantAxis ? "taken (the first one past 0.5)" : "not taken: listening for a button");
+    }
+}
+
+void hotasCaptureStart(int what, int row, const char* how) {
+    s_hotasCapture = what;
+    s_hotasCaptureRow = row;
+    s_hotasCaptureTb = tbNow();
+    s_hotasBase = s_hotasView;
+    s_hotasCapSeen = s_hotasView.pressed;
+    s_hotasCapHat = s_hotasView.hat;
+    s_hotasCapAxes = 0;
+    s_hotasCapEver = s_hotasView.pressed;
+    if (stickCaptureLog())
+        logf("menu", "flight stick: listening for %s (%s) on %s (%d buttons, %d hats, %d axes); held now: buttons%s, hat %u",
+             hotasCaptureWhat(what), how, s_hotasView.name.empty() ? "no stick" : s_hotasView.name.c_str(), s_hotasView.buttons,
+             s_hotasView.hats, s_hotasView.axes, hotasButtonList(s_hotasView.pressed).c_str(), s_hotasView.hat);
+    if (s_hotasView.buttons > 64 && stickCaptureLog()) logf("menu", "flight stick: %d buttons; those past 63 are never seen", s_hotasView.buttons);
+}
+// why: logged (the capture ended without taking anything); null when it took an input (logged there)
+void hotasCaptureCancel(const char* why = nullptr) {
+    if (s_hotasCapture >= 0 && why && stickCaptureLog()) logf("menu", "flight stick: stopped listening for %s: %s", hotasCaptureWhat(s_hotasCapture), why);
+    // (what is held now moves the menu only once let go: s_hotasNavLatch)
+    // and a moment (as after a CONTROLS rebind) before anything moves the menu again
+    if (s_hotasCapture >= 0 && stickNavLatch()) {
+        s_hotasNavLatch |= s_hotasView.pressed, s_hotasNavHatLatch |= s_hotasView.hat;
+        s_navBackTb = tbNow() + kTbClock / 4;
+    }
+    s_hotasCapture = s_hotasCaptureRow = -1;
+}
+
+// A gamepad picked as the device: its stick also moves the menu's selection. While the page
+// listens, and after an axis was bound until the axes are back where they were (at most 10 s),
+// the menu's directions are ignored (the stick's travel would step the value or leave the row).
+u64 s_hotasHoldUntil = 0;
+bool hotasNavHold() {
+    if (s_section != FlightStick) return false;
+    if (s_hotasCapture >= 0) return true;
+    if (!s_hotasHoldUntil) return false;
+    bool back = tbNow() > s_hotasHoldUntil || s_hotasView.name != s_hotasBase.name;
+    if (!back) {
+        back = true;
+        for (int i = 0; i < std::min(s_hotasView.axes, 16); i++)
+            if (std::fabs(s_hotasView.axis[i] - s_hotasBase.axis[i]) > 0.35f) back = false;
+    }
+    if (back) s_hotasHoldUntil = 0;
+    return !back;
+}
+
+// a row whose value is a stick axis or button: the selector, A listens, X / Delete clears
+// (none). Returns true when the setting changed.
+bool hotasNumberRow(const char* text, int& value, bool hasAuto, int resolved, int count, const char* unit, float live,
+                    bool showLive, int captureId, const char* listening, const char* help) {
+    const int row = s_row;
+    s_hotasRowOf[captureId >= kHotasCapAxis ? settings::kHotasButtonCount + captureId - kHotasCapAxis : captureId] = row;
+    const bool sel = rowBegin(text, help);
+    const bool capturing = s_hotasCapture == captureId;
+    if (capturing && !sel) hotasCaptureCancel("the selection left the row");
+    char buf[96];
+    if (capturing) snprintf(buf, sizeof buf, "%s", listening);
+    else if (value == settings::kHotasNone) snprintf(buf, sizeof buf, "NONE");
+    else if (value == settings::kHotasAuto && resolved < 0) snprintf(buf, sizeof buf, "AUTO: NONE");
+    else {
+        const int n = value == settings::kHotasAuto ? resolved : value;
+        int len = snprintf(buf, sizeof buf, "%s%s %d", value == settings::kHotasAuto ? "AUTO: " : "", unit, n);
+        if (showLive && len > 0 && len < int(sizeof buf)) snprintf(buf + len, sizeof buf - size_t(len), "   %+.2f", live);
+    }
+    const int lo = hasAuto ? settings::kHotasAuto : settings::kHotasNone;
+    constexpr int kClickListen = 100;  // a click on the value (not the arrows): listen, as A / Enter does
+    int click = selector(text, buf, value > lo, value < std::max(count, 1) - 1 || count == 0, sel, kClickListen);
+    const bool clickListen = click == kClickListen;
+    if (clickListen) click = 0;
+    int step = click + (sel ? s_in.dx : 0);
+    bool changed = false;
+    if (step && !capturing) {
+        const int nv = hotasStep(value, hasAuto, count > 0 ? count : 16, step);
+        if (nv != value) value = nv, changed = true;
+    }
+    if ((sel && s_in.accept) || clickListen) {
+        if (capturing) hotasCaptureCancel(clickListen ? "clicked again" : "A / Enter pressed again");
+        else hotasCaptureStart(captureId, row, clickListen ? "a click on the value" : s_stickAccept ? "the stick's A button" : "A / Enter");
+    }
+    if (sel && s_in.clear && value != settings::kHotasNone) {
+        hotasCaptureCancel("cleared with X / Delete");
+        value = settings::kHotasNone;
+        changed = true;
+    }
+    return changed;
+}
+
+// every axis of the stick as a bar from -1 to 1, named by what it does; then what the game gets
+void hotasAxisMeter(const hotas::View& v) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    if (v.name.empty()) {
+        dl->AddText(ImVec2(p0.x + 18.f * s_ui, p0.y), kDim,
+                    settings::get().hotasDevice.empty() ? "No flight stick found - plug one in, or pick a device above."
+                                                        : "The device chosen is not connected - plug it in, or pick another above.");
+        ImGui::Dummy(ImVec2(0.f, ImGui::GetFrameHeight()));
+        return;
+    }
+    const float h = ImGui::GetFontSize() * 1.25f, gap = 4.f * s_ui, w = 380.f * s_ui;
+    const int n = std::min(v.axes, 16);
+    for (int i = 0; i < n; i++) {
+        const ImVec2 p(p0.x, p0.y + float(i) * (h + gap));
+        const float cy = p.y + h * 0.5f;
+        std::string label = "Axis " + std::to_string(i);
+        const char* roles[HaCount] = {"pitch", "roll", "yaw", "throttle", "C-stick X", "C-stick Y"};
+        bool used = false;
+        for (int r = 0; r < HaCount; r++)
+            if (hotasAxisInUse(v, r) == i) label += used ? std::string(", ") + roles[r] : std::string("  (") + roles[r], used = true;
+        if (used) label += ")";
+        dl->AddText(ImVec2(p.x + 18.f * s_ui, cy - ImGui::GetFontSize() * 0.5f), used ? kText : kDim, label.c_str());
+        const float x0 = p.x + s_valueX + 14.f * s_ui, x1 = p.x + s_valueX + w - 14.f * s_ui, mid = (x0 + x1) * 0.5f;
+        const float th = 10.f * s_ui, val = std::clamp(v.axis[i], -1.f, 1.f), fx = mid + (x1 - x0) * 0.5f * val;
+        dl->AddRectFilled(ImVec2(x0, cy - th * 0.5f), ImVec2(x1, cy + th * 0.5f), IM_COL32(30, 52, 86, 255), th * 0.3f);
+        if (std::fabs(val) > 0.005f)
+            dl->AddRectFilled(ImVec2(std::min(mid, fx), cy - th * 0.5f), ImVec2(std::max(mid, fx), cy + th * 0.5f),
+                              used ? kGold : alpha(kHolo, 170), th * 0.3f);
+        dl->AddLine(ImVec2(mid, cy - th), ImVec2(mid, cy + th), alpha(kText, 120), 1.f);
+        dl->AddRect(ImVec2(x0, cy - th * 0.5f), ImVec2(x1, cy + th * 0.5f), alpha(kGold, 90), th * 0.3f, 0, 1.f);
+        char buf[16];
+        snprintf(buf, sizeof buf, "%+.2f", val);
+        dl->AddText(ImVec2(p.x + s_valueX + w + 10.f * s_ui, cy - ImGui::GetFontSize() * 0.5f), kDim, buf);
+    }
+    const float y = p0.y + float(n) * (h + gap) + gap;
+    char buf[160];
+    if (v.lever >= 0.f)
+        snprintf(buf, sizeof buf, "To the game: stick %+.2f left / right, %+.2f up / down   speed %3.0f%% (lowest to normal)   boost %s",
+                 v.outX, v.outY, v.lever * 100.f, v.boost > 0.f ? "ON" : "off");
+    else
+        snprintf(buf, sizeof buf, "To the game: stick %+.2f left / right, %+.2f up / down   boost %3.0f%%   brake %3.0f%%", v.outX, v.outY,
+                 v.boost * 100.f, v.brake * 100.f);
+    dl->AddText(ImVec2(p0.x + 18.f * s_ui, y), settings::get().hotas ? kHolo : kDim, buf);
+    ImGui::Dummy(ImVec2(0.f, float(n) * (h + gap) + gap + ImGui::GetFontSize() * 1.4f));
+}
+
+// --- input profiles (settings.cpp hotasProfile*): user/profiles/<name>.ini ---
+std::vector<settings::HotasProfile> s_hotasProfiles;  // (read again after a change, else every 2 s)
+u64 s_hotasProfilesTb = 0;
+std::string s_hotasProfileNote;  // what the profile rows did last (shown under them)
+std::string s_hotasNewName;      // "Save as..." typed
+bool s_confirmProfileDelete = false;
+
+const std::vector<settings::HotasProfile>& hotasProfileList(bool fresh = false) {
+    if (fresh || !s_hotasProfilesTb || tbNow() - s_hotasProfilesTb > 2 * kTbClock) {
+        s_hotasProfiles = settings::hotasProfiles();
+        s_hotasProfilesTb = tbNow();
+    }
+    return s_hotasProfiles;
+}
+
+std::string lowerText(std::string a) {
+    std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return a;
+}
+// how well a profile fits a device: 2 its saved device is part of the name, 1 it is Automatic
+// and the device a flight stick (not a gamepad), 0 not
+int hotasProfileFit(const settings::HotasProfile& p, const hotas::Device& d) {
+    if (p.device.empty()) return d.gamepad ? 0 : 1;
+    return lowerText(d.name).find(lowerText(p.device)) != std::string::npos ? 2 : 0;
+}
+
+void hotasProfileApplied(const char* what) {
+    settings::save();
+    hotas::configure();
+    s_hotasProfileNote = what;
+    hotasProfileList(true);
+}
+
+// a device connected: the profile saved for it loads (hotas_auto_profile). At the start (the
+// devices there in the first seconds) the profile last used stays if its device is there. The
+// settings changed since the profile's last Save are never thrown away: then it only says so.
+void hotasProfilePoll() {
+    settings::Settings& s = settings::get();
+    std::vector<hotas::Device> fresh;
+    bool initial = false;
+    bool stickHere = false;  // a flight stick (a joystick that is not a gamepad) is connected
+    {
+        input::JoystickAccess joy;
+        if (!joy) return;
+        hotas::pollDevices();
+        s_stickConnected = hotas::flightStickConnected();  // (the FLIGHT STICK tab: sectionShown)
+        if (!hotas::takeNewDevices(fresh, initial)) return;
+        stickHere = s_stickConnected;
+    }
+    if (!s.hotas) return;  // (with the flight stick off, a device connecting loads nothing)
+    // A gamepad connecting (or waking up) beside a flight stick never takes over: its profile would
+    // point the flight stick setup at the gamepad (a playtest: the Xbox controller took the HOTAS's place).
+    // The gamepad still plays as a controller through Aurora.
+    if (stickHere)
+        fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [](const hotas::Device& d) { return d.gamepad; }), fresh.end());
+    if (fresh.empty()) return;
+    if (!s.hotasAutoProfile || !settings::hotasProfilesAvailable()) return;
+    const auto& list = hotasProfileList(true);
+    if (initial && !s.hotasProfile.empty())
+        for (const auto& p : list)
+            if (p.name == s.hotasProfile)
+                for (const auto& d : fresh)
+                    if (hotasProfileFit(p, d)) return;  // (its device is here: it stays)
+    // the best fit for the first device that has one (flight sticks come first)
+    const settings::HotasProfile* best = nullptr;
+    const hotas::Device* dev = nullptr;
+    for (const auto& d : fresh) {
+        int fit = 0;
+        for (const auto& p : list)
+            if (const int f = hotasProfileFit(p, d); f > fit) fit = f, best = &p;
+        if (best) {
+            dev = &d;
+            break;
+        }
+    }
+    if (!best || best->name == s.hotasProfile) return;
+    char note[256];
+    if (settings::hotasProfileModified()) {
+        snprintf(note, sizeof note, "%s connected: profile '%s' not loaded (this setup has unsaved changes)", dev->name.c_str(),
+                 best->name.c_str());
+        logf("menu", "flight stick: %s", note);
+        s_hotasProfileNote = note;
+        return;
+    }
+    if (!settings::hotasProfileLoad(best->name)) return;
+    snprintf(note, sizeof note, "%s: flight stick profile '%s' loaded", dev->name.c_str(), best->name.c_str());
+    hotasProfileApplied(note);
+    if (!s_launcher) toast(note);
+}
+
+// the PROFILE rows at the top of the FLIGHT STICK page
+void hotasProfileRows(settings::Settings& s) {
+    heading("PROFILE");
+    if (!settings::hotasProfilesAvailable()) {
+        infoRow("Profile", "Not saved in automated runs", "Profiles live in the user folder (profiles\\<name>.ini).", kDim);
+        return;
+    }
+    const auto& list = hotasProfileList();
+    const bool modified = settings::hotasProfileModified();
+    {
+        const bool sel = rowBegin("Profile", "A saved input setup: left / right loads another (the changes since this one's last "
+                                             "Save are lost - save first). Each holds the device and every setting on this page.");
+        int cur = -1;
+        for (int i = 0; i < int(list.size()); i++)
+            if (list[size_t(i)].name == s.hotasProfile) cur = i;
+        std::string label = s.hotasProfile.empty() ? std::string("NONE") : fitText(s.hotasProfile, 250.f * s_ui);
+        if (cur < 0 && !s.hotasProfile.empty()) label += " (DELETED)";
+        else if (modified) label += " (CHANGED)";
+        const int n = int(list.size());
+        const int step = selector("hotasprofile", label.c_str(), n > 0 && cur != 0, n > 0 && cur < n - 1, sel) + (sel ? s_in.dx : 0);
+        int to = cur;
+        if (step && n > 0) to = cur < 0 ? (step > 0 ? 0 : n - 1) : std::clamp(cur + step, 0, n - 1);
+        if (sel && s_in.accept && n > 0) to = (cur + 1) % n;  // (A goes round)
+        {
+            if (to != cur && to >= 0) {
+                const std::string name = list[size_t(to)].name;
+                if (settings::hotasProfileLoad(name)) hotasProfileApplied(("Loaded '" + name + "'").c_str());
+            }
+        }
+    }
+    {
+        const bool can = !s.hotasProfile.empty();
+        const std::string caption = can ? "SAVE TO '" + fitText(s.hotasProfile, 240.f * s_ui) + "'" : std::string("NO PROFILE: SAVE AS BELOW");
+        if (buttonRow("Save", caption.c_str(), "Saves this page's settings into the profile above.", can && modified ? kGold : kText) &&
+            can) {
+            const std::string name = s.hotasProfile;
+            hotasProfileApplied(settings::hotasProfileSave(name) ? ("Saved '" + name + "'").c_str() : "Could not save the profile");
+        }
+    }
+    if (textRow("Save as...", s_hotasNewName, false,
+                "Type a name (A / Enter, then Enter): this page's settings are saved as a new profile (or over the one of that name).")) {
+        const std::string name = settings::hotasProfileFileName(s_hotasNewName);
+        s_hotasNewName.clear();
+        if (name.empty()) s_hotasProfileNote = "That name cannot be a profile's";
+        else hotasProfileApplied(settings::hotasProfileSave(name) ? ("Saved as '" + name + "'").c_str() : "Could not save the profile");
+    }
+    {  // (always a row: the rows below keep their places when a profile loads)
+        const bool can = !s.hotasProfile.empty();
+        const std::string caption = can ? "DELETE '" + fitText(s.hotasProfile, 240.f * s_ui) + "'" : std::string("NO PROFILE");
+        if (!can) s_confirmProfileDelete = false;
+        if (confirmRow("Delete", caption.c_str(), "PRESS AGAIN: DELETE IT", s_confirmProfileDelete,
+                       "Deletes the profile above (its file). This page's settings stay as they are.") &&
+            can) {
+            const std::string name = s.hotasProfile;
+            hotasProfileApplied(settings::hotasProfileDelete(name) ? ("Deleted '" + name + "'").c_str() : "Could not delete the profile");
+        }
+    }
+    if (toggleRow("Load a device's profile", s.hotasAutoProfile,
+                  "When a device connects (or is there at the start), the profile saved for it loads: one whose device is "
+                  "part of its name, or an Automatic one for a flight stick. Unsaved changes are never replaced."))
+        s_changed = true;
+    if (!s_hotasProfileNote.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, vec(kHolo));
+        ImGui::Text("   %s", s_hotasProfileNote.c_str());
+        ImGui::PopStyleColor();
+    }
+}
+
+void pageFlightStick(settings::Settings& s) {
+    s_hotasPageTb = tbNow();
+    // Off: the switch alone (the stick is neither opened nor read; its setup rows once it is on)
+    if (!s.hotas) {
+        hotasCaptureCancel();
+        heading("FLIGHT STICK");
+        if (toggleRow("Use a flight stick", s.hotas,
+                      "Fly with a HOTAS or flight stick: pitch, roll and yaw on axes of their own, the throttle lever "
+                      "boosts and brakes, its buttons are the GameCube's. A controller still works alongside it. Off: "
+                      "a connected stick does nothing. Experimental."))
+            s_changed = true;
+        return;
+    }
+    if (input::JoystickAccess joy; joy) hotas::view(s_hotasView);  // (else the last reading: a device scan)
+    const hotas::View& v = s_hotasView;
+    // a capture: the first axis moved well away from where it was, or the first button pressed
+    if (s_hotasCapture >= 0) {
+        hotasCaptureLog(v);
+        // Esc stops listening and does nothing else (the menu stays open; menuEvent skips keys while
+        // it listens): in the headset or without a mouse there is no other way short of the 10 s
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && stickNavLatch()) {
+            hotasCaptureCancel("Esc");
+        } else if (tbNow() - s_hotasCaptureTb > 10 * kTbClock) {
+            hotasCaptureCancel("nothing taken in 10 s");
+        } else if (v.name != s_hotasBase.name) {
+            const std::string why = "the device changed ('" + s_hotasBase.name + "' -> '" + v.name + "')";
+            hotasCaptureCancel(why.c_str());
+        } else if (s_hotasCapture >= kHotasCapAxis) {
+            for (int i = 0; i < std::min(v.axes, 16); i++)
+                if (std::fabs(v.axis[i] - s_hotasBase.axis[i]) > 0.5f) {
+                    hotasAxisSetting(s, s_hotasCapture - kHotasCapAxis) = i;
+                    logf("menu", "flight stick: axis %d for %s", i, kAxisText[s_hotasCapture - kHotasCapAxis]);
+                    hotasCaptureCancel();
+                    s_hotasHoldUntil = tbNow() + 10 * kTbClock;
+                    s_changed = true;
+                    break;
+                }
+        } else if (const int b = hotasCaptureButton(v); b >= 0) {
+            s.hotasButtons[s_hotasCapture] = b;
+            logf("menu", "flight stick: GameCube %s is stick button %d", settings::hotasButtonKey(s_hotasCapture), b);
+            hotasCaptureCancel();
+            s_changed = true;
+        } else {
+            s_hotasBase.pressed &= v.pressed;  // (a button held when it started counts once let go and pressed)
+        }
+        s_hotasCapEver |= v.pressed;
+    }
+    hotasProfileRows(s);
+    heading("FLIGHT STICK");
+    {
+        std::string help = "Fly with a HOTAS or flight stick (a joystick that is not a gamepad): pitch, roll and yaw on axes of "
+                           "their own, the throttle lever boosts and brakes, its buttons are the GameCube's. A controller "
+                           "still works alongside it. Experimental.";
+        if (toggleRow("Use a flight stick", s.hotas, help.c_str())) s_changed = true;
+    }
+    {
+        const bool sel = rowBegin("Device", "Which stick: Automatic takes the first joystick that is not a gamepad. The list "
+                                            "shows the ones connected now, gamepads too: pick a controller to set it up here (its "
+                                            "axes are read as a joystick's; it still works in the menus).");
+        std::vector<std::string> list = {""};
+        std::vector<bool> pad = {false};
+        for (const auto& d : v.devices) list.push_back(d.name), pad.push_back(d.gamepad);
+        int cur = -1;
+        for (int i = 0; i < int(list.size()); i++)
+            if (list[size_t(i)] == s.hotasDevice) cur = i;
+        if (cur < 0) {  // (one not connected now, or part of a name: a profile's "Xbox")
+            bool padName = false;
+            for (const auto& d : v.devices)
+                if (d.gamepad && lowerText(d.name).find(lowerText(s.hotasDevice)) != std::string::npos) padName = true;
+            list.push_back(s.hotasDevice), pad.push_back(padName), cur = int(list.size()) - 1;
+        }
+        const std::string label = s.hotasDevice.empty() ? std::string("AUTOMATIC")
+                                                        : fitText(s.hotasDevice, (pad[size_t(cur)] ? 210.f : 300.f) * s_ui) +
+                                                              (pad[size_t(cur)] ? " (gamepad)" : "");
+        const int n = int(list.size());
+        const int next = choiceStep(cur, n, selector("hotasdevice", label.c_str(), cur > 0, cur < n - 1, sel), sel);
+        if (next != cur) {
+            s.hotasDevice = list[size_t(next)];
+            s_changed = true;
+        }
+    }
+    {
+        char buf[160];
+        if (v.name.empty())
+            snprintf(buf, sizeof buf, "%s", !s.hotasDevice.empty() ? "None matches the device chosen" : "No flight stick found");
+        else
+            snprintf(buf, sizeof buf, "%s%s (%d axes, %d buttons, %d hat%s)", v.name.c_str(), v.gamepad ? " (gamepad)" : "", v.axes,
+                     v.buttons, v.hats, v.hats == 1 ? "" : "s");
+        infoRow("In use", buf, "The stick this page reads (its axes and buttons move below), and the one you fly with when it is on.",
+                v.name.empty() ? kDim : kText);
+    }
+    {
+        const bool sel = rowBegin("Plays as", "The player the stick flies for: player 1 (port 1) or player 2 (port 2). That "
+                                              "player's controller still works alongside it (the menus, on foot).");
+        char buf[16];
+        const int cur = std::clamp(s.hotasPort, 1, 2) - 1;
+        snprintf(buf, sizeof buf, "PLAYER %d", cur + 1);
+        const int next = choiceStep(cur, 2, selector("hotasport", buf, cur > 0, cur < 1, sel), sel);
+        if (next != cur) {
+            s.hotasPort = next + 1;
+            s_changed = true;
+        }
+    }
+    heading("AXES");
+    const char* listenAxis = "MOVE THE AXIS...";
+    const char* axisHelp = " Press A / Enter, then move the axis all the way (or step with left / right; Esc stops). X / Delete: none.";
+    static const char* const kAxisHelp[HaCount] = {
+        "The stick's forward and back: the main stick's up and down.",
+        "The stick's left and right: the main stick's left and right, which turns the craft (the game banks it by itself). "
+        "Auto: axis 0, the stick's X.",
+        "The twist or the rudder pedals: added to roll (the craft turns with either). Auto: the twist (axis 3) on a stick "
+        "with 4 or more axes, else none (the stick's left and right if roll has none).",
+        "The throttle lever: the fighter's speed, boost and brake (see Throttle lever below). Auto: axis 2.",
+        "An axis for the C-stick's left and right (the camera on foot, the targeting computer...).",
+        "An axis for the C-stick's up and down."};
+    for (int r = 0; r < HaCount; r++) {
+        const int resolved = hotasAxisInUse(v, r);
+        const std::string help = std::string(kAxisHelp[r]) + axisHelp;
+        if (hotasNumberRow(kAxisText[r], hotasAxisSetting(s, r), r == HaRoll || r == HaYaw || r == HaThrottle, resolved, v.axes, "AXIS",
+                           resolved >= 0 && resolved < 16 ? v.axis[resolved] : 0.f, !v.name.empty(), kHotasCapAxis + r, listenAxis,
+                           help.c_str()))
+            s_changed = true;
+        if (r == HaYaw) {
+            if (toggleRow("Invert pitch", s.hotasInvertPitch, "Off: pushing the stick forward lowers the nose (as in a plane). On: it raises it."))
+                s_changed = true;
+            if (toggleRow("Invert roll", s.hotasInvertRoll, "Swaps left and right on the roll axis.")) s_changed = true;
+            if (toggleRow("Invert yaw", s.hotasInvertYaw, "Swaps left and right on the yaw axis.")) s_changed = true;
+            const bool sel = rowBegin("Flight sim controls (separate roll)",
+                                      "EXPERIMENTAL. Off: roll and yaw both turn the craft (it banks by itself). On: roll rolls the "
+                                      "craft without turning (all the way round, and it stays where you leave it), yaw turns "
+                                      "without banking, pull back while banked to turn. Fighters only; not in online games.");
+            const int cur = s.hotasFlightSim ? 1 : 0;
+            const int next = choiceStep(cur, 2, selector("hotasflightsim", cur ? "ON (EXPERIMENTAL)" : "OFF",
+                                                         cur > 0, cur < 1, sel), sel);
+            if (next != cur) {
+                s.hotasFlightSim = next == 1;
+                s_changed = true;
+            }
+            if (s.hotasFlightSim) {
+                // Roll speed: degrees a second at full roll (flight sim controls only)
+                static const int kRates[] = {60, 90, 120, 150, 180, 210, 240, 270, 300, 360, 400};
+                constexpr int kN = int(sizeof kRates / sizeof kRates[0]);
+                int ri = 0;
+                while (ri + 1 < kN && kRates[ri] < s.hotasRollRate) ri++;
+                const bool rsel = rowBegin("Roll speed", "How fast the craft rolls at full roll, in degrees a second (flight "
+                                                         "sim controls). 180 by default; the game's own bank is far slower.");
+                char rt[32];
+                snprintf(rt, sizeof rt, "%d DEG/S", kRates[ri]);
+                const int rn = choiceStep(ri, kN, selector("hotasrollrate", rt, ri > 0, ri < kN - 1, rsel), rsel);
+                if (rn != ri) {
+                    s.hotasRollRate = kRates[rn];
+                    s_changed = true;
+                }
+                // Pitch and yaw speed: percent of the game's own rates (flight sim controls only)
+                auto pctRow = [&](const char* label, const char* id, const char* help, int& v) {
+                    int i = std::clamp((v - 50 + 5) / 10, 0, 15);  // 50..200 in steps of 10
+                    const bool psel = rowBegin(label, help);
+                    char t[32];
+                    snprintf(t, sizeof t, "%d%%", 50 + i * 10);
+                    const int n = choiceStep(i, 16, selector(id, t, i > 0, i < 15, psel), psel);
+                    if (n != i) {
+                        v = 50 + n * 10;
+                        s_changed = true;
+                    }
+                };
+                pctRow("Pitch speed", "hotaspitchrate", "How fast the nose pulls up or down, in percent of the game's own "
+                       "rate (flight sim controls). 130% by default.", s.hotasPitchRate);
+                pctRow("Yaw speed", "hotasyawrate", "How fast the craft yaws (twist / pedals), in percent of the game's own "
+                       "rate (flight sim controls). 80% by default.", s.hotasYawRate);
+            }
+        }
+        if (r == HaThrottle) {
+            const bool sel = rowBegin("Throttle lever", "Speed lever: back is the fighter's lowest speed (full brake), forward its "
+                                                        "normal speed, smooth in between; the top of the travel (the boost zone) boosts. "
+                                                        "Split: forward of the middle boosts, behind it brakes, the middle is the normal "
+                                                        "speed. Boost only: the whole travel boosts, idle at the back.");
+            // (the page's order: speed lever, split, boost only)
+            static const int kOrder[3] = {settings::kHotasThrottleSpeed, settings::kHotasThrottleSplit, settings::kHotasThrottleBoost};
+            static const char* const kText[3] = {"SPEED LEVER", "SPLIT: BOOST / BRAKE", "BOOST ONLY"};
+            int cur = 0;
+            while (cur < 2 && kOrder[cur] != s.hotasThrottleMode) cur++;
+            const int next = choiceStep(cur, 3, selector("hotasthrottle", kText[cur], cur > 0, cur < 2, sel), sel);
+            if (next != cur) {
+                s.hotasThrottleMode = kOrder[next];
+                s_changed = true;
+            }
+            if (s.hotasThrottleMode == settings::kHotasThrottleSpeed &&
+                percentRow("Boost zone", s.hotasBoostZone,
+                           "Speed lever: how much of the lever's travel, at the top, boosts (the game's own boost, as the R "
+                           "trigger). 10% by default; 0: no boost from the lever (a button can still be R).",
+                           0, 50, 1))
+                s_changed = true;
+            if (toggleRow("Invert throttle", s.hotasInvertThrottle, "For a lever that reads backwards: pushing it forward brakes."))
+                s_changed = true;
+        }
+    }
+    if (percentRow("Deadzone", s.hotasDeadzone,
+                   "How far each axis moves from its center before anything happens (the stick has its own; the controller's "
+                   "deadzone does not apply to it).",
+                   0, 50, 1))
+        s_changed = true;
+    {
+        // fine control: the response of pitch, roll and yaw (hotas.cpp shapeAxis)
+        const bool sel = rowBegin("Response", "How pitch, roll and yaw follow your hand. Smooth (default): small moves of the stick "
+                                              "make small changes, for fine aiming; the full throw is still full. Fine: small moves "
+                                              "do less still. Linear: the stick as it reads.");
+        static const char* const kText[settings::kHotasCurves] = {"LINEAR", "SMOOTH", "FINE"};
+        const int cur = std::clamp(s.hotasCurve, 0, int(settings::kHotasCurves) - 1);
+        const int next = choiceStep(cur, settings::kHotasCurves, selector("hotascurve", kText[cur], cur > 0, cur < settings::kHotasCurves - 1, sel), sel);
+        if (next != cur) {
+            s.hotasCurve = next;
+            s_changed = true;
+        }
+    }
+    if (percentRow("Sensitivity", s.hotasSensitivity,
+                   "How much small stick moves do (pitch, roll and yaw). 100% by default; lower is finer near the center, higher "
+                   "livelier. The full throw always reaches full.",
+                   50, 150, 10))
+        s_changed = true;
+    {
+        // a gun turret aimed with the stick (hle_game_glre64.cpp hle_TurretAim, stick_hold.h)
+        const bool sel = rowBegin("Turret aim", "A gun turret, aimed with the stick. Follows (default): the gun follows the stick "
+                                                "while you hold it and keeps its aim when you let go (the spring is not followed); "
+                                                "ease the stick back slowly to bring the gun back. Stays: each push moves the gun "
+                                                "and it stays; push the other way to bring it back. Centers: the game's own turret, "
+                                                "back to the center when you let go. (The controller's turrets are set on the "
+                                                "CONTROLS page.)");
+        static const char* const kText[settings::kHotasTurretAims] = {"CENTERS", "FOLLOWS", "STAYS"};
+        const int cur = std::clamp(s.hotasTurretAim, 0, int(settings::kHotasTurretAims) - 1);
+        const int next = choiceStep(cur, settings::kHotasTurretAims,
+                                    selector("hotasturret", kText[cur], cur > 0, cur < settings::kHotasTurretAims - 1, sel), sel);
+        if (next != cur) {
+            s.hotasTurretAim = next;
+            s_changed = true;
+        }
+    }
+    hotasAxisMeter(v);
+    heading("BUTTONS");
+    {
+        // the first hat: the D-pad, the C-stick (pushed all the way, diagonals too) or nothing
+        const bool sel = rowBegin("Hat switch is", "The stick's first hat switch (the small 8-way switch on top): the D-pad (wingman "
+                                                   "commands), the C-stick (the camera on foot, the targeting computer...), or nothing.");
+        static const char* const kText[3] = {"D-PAD", "C-STICK", "NOTHING"};
+        const int cur = s.hotasHatCStick ? 1 : s.hotasHatDpad ? 0 : 2;
+        const int next = choiceStep(cur, 3, selector("hotashat", kText[cur], cur > 0, cur < 2, sel), sel);
+        if (next != cur) {
+            s.hotasHatDpad = next == 0;
+            s.hotasHatCStick = next == 1;
+            s_changed = true;
+        }
+    }
+    static const char* const kButtonText[settings::kHotasButtonCount] = {"A", "B", "X", "Y", "Z", "L (full brake)", "R (full boost)",
+                                                                         "START", "D-pad up", "D-pad down", "D-pad left", "D-pad right",
+                                                                         "F10 (frame dump)",
+                                                                         "C-stick up", "C-stick down", "C-stick left", "C-stick right"};
+    for (int b = 0; b < settings::kHotasButtonCount; b++) {
+        ImGui::PushID(200 + b);
+        if (hotasNumberRow(kButtonText[b], s.hotasButtons[b], true, v.buttonFor[b], v.buttons, "BUTTON", 0.f, false, b,
+                           "PRESS A STICK BUTTON...",
+                           "Press A / Enter, then the stick's button (or step with left / right; Esc stops). X / Delete: none. Auto: stick "
+                           "buttons 0 to 7 are A, B, X, Y, Z, L, R, START."))
+            s_changed = true;
         ImGui::PopID();
+    }
+    {
+        std::string down;
+        for (int i = 0; i < 64; i++)
+            if (v.pressed >> i & 1) down += (down.empty() ? "" : "  ") + std::to_string(i);
+        if (v.hat) down += std::string(down.empty() ? "" : "  ") + "hat";
+        ImGui::PushStyleColor(ImGuiCol_Text, vec(v.name.empty() ? kDim : kHolo));
+        ImGui::Text("   Stick buttons down: %s", down.empty() ? "none" : down.c_str());
+        ImGui::PopStyleColor();
     }
 }
 
@@ -2525,10 +3529,12 @@ void switchSection(int i) {
     s_confirmQuit = false;
     s_confirmReset = false;
     s_confirmLauncher = false;
+    s_confirmProfileDelete = false;
     s_textEditing = false;
     s_pendingCapture = -1;
     s_pendingHotkey = -1;
     hotkeys::captureCancel();
+    hotasCaptureCancel();
 }
 
 // the controller's Back: down now, and whether another button went down meanwhile (menuEvent)
@@ -2555,9 +3561,13 @@ void tabBar() {
     const float h = 54.f * s_ui, capW = 64.f * s_ui, gap = 10.f * s_ui;
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float tabsX = p.x + capW + gap, tabsW = avail - 2.f * (capW + gap);
-    const float tw = (tabsW - gap * float(SectionCount - 1)) / float(SectionCount);
-    for (int i = 0; i < SectionCount; i++) {
-        const ImVec2 a(tabsX + float(i) * (tw + gap), p.y), b(a.x + tw, p.y + h);
+    int shown = 0;
+    for (int i = 0; i < SectionCount; i++) shown += sectionShown(i);
+    const float tw = (tabsW - gap * float(shown - 1)) / float(shown);
+    for (int i = 0, k = -1; i < SectionCount; i++) {
+        if (!sectionShown(i)) continue;
+        k++;
+        const ImVec2 a(tabsX + float(k) * (tw + gap), p.y), b(a.x + tw, p.y + h);
         ImGui::SetCursorScreenPos(a);
         ImGui::PushID(i);
         if (ImGui::InvisibleButton("##tab", ImVec2(tw, h)) && s_captureRow < 0) switchSection(i);
@@ -2591,6 +3601,8 @@ bool drawMenu(settings::Settings& s, float t) {
     // input first: B closes, LB / RB switch tabs, up / down move the selection
     const bool rebinding = rebindingNow();
     pollNav(!rebinding && !s_textEditing);  // (typing: the text field takes the keys)
+    if (hotasNavHold())  // (a gamepad's stick being bound on the FLIGHT STICK page)
+        for (int k : {NavUp, NavDown, NavLeft, NavRight}) s_nav[k] = s_navFirst[k] = false;
     if (s_nav[NavBack]) {
         // (the folder browser, then the disc page: back a step; the in-game menu otherwise closes)
         if (!menuStepBack() && !s_launcher) return false;
@@ -2601,8 +3613,8 @@ bool drawMenu(settings::Settings& s, float t) {
         if (discReady()) s_launch = true;
         else discPageOpen();
     }
-    if (s_nav[NavPrevTab]) switchSection((s_section + SectionCount - 1) % SectionCount);
-    if (s_nav[NavNextTab]) switchSection((s_section + 1) % SectionCount);
+    if (s_nav[NavPrevTab]) switchSection(nextSection(s_section, -1));
+    if (s_nav[NavNextTab]) switchSection(nextSection(s_section, +1));
     {
         const int count = s_rowCount[s_section];
         int& sel = s_rowSel[s_section];
@@ -2660,7 +3672,9 @@ bool drawMenu(settings::Settings& s, float t) {
              kDim, status, 2.f * s_ui);
     {
         const update::Status us = update::status();
-        const bool news = us.phase == update::Phase::Available || us.phase == update::Phase::Ready;
+        // (a newer release without this build's file, e.g. a USA-only fix, is not an update for this
+        // copy: the UPDATE section names it, the header keeps the version)
+        const bool news = (us.phase == update::Phase::Available && !us.noAsset) || us.phase == update::Phase::Ready;
         const std::string ver = news ? "UPDATE " + us.latest + " AVAILABLE" : std::string("VERSION ") + update::version();
         const float vpx = 14.f * s_ui;
         drawText(bg, s_font, vpx, ImVec2(lamp.x - 22.f * s_ui - textWidth(s_font, vpx, ver.c_str(), 2.f * s_ui), lamp.y + 12.f * s_ui),
@@ -2676,7 +3690,7 @@ bool drawMenu(settings::Settings& s, float t) {
     const std::string accept = padName("A", "CROSS"), back = padName("B", "CIRCLE"), clear = padName("X", "SQUARE");
     std::string hint = s_usingPad ? std::string(padName("LB / RB", "L1 / R1")) + "  TABS      D-PAD / STICK  MOVE, CHANGE      " + accept + "  SELECT"
                                   : "Q / E  TABS      ARROWS  MOVE, CHANGE      ENTER  SELECT";
-    if (s_section == Controls) hint += s_usingPad ? "      " + clear + "  CLEAR" : "      DEL  CLEAR";
+    if (s_section == Controls || s_section == FlightStick) hint += s_usingPad ? "      " + clear + "  CLEAR" : "      DEL  CLEAR";
     if (s_launcher) hint += s_usingPad ? std::string("      ") + padStartName() + "  LAUNCH" : "";
     else hint += s_usingPad ? "      " + back + " / " + padBackName() + "  CLOSE" : "      ESC / F1  CLOSE";
     if (s_browsing && s_section == s_browseSection)
@@ -2714,6 +3728,7 @@ bool drawMenu(settings::Settings& s, float t) {
         case Cheats: pageCheats(s); break;
         case Achievements: pageAchievements(s); break;
         case Mods: pageMods(s); break;
+        case FlightStick: pageFlightStick(s); break;
         }
         ImGui::Dummy(ImVec2(0, 8.f * s_ui));
         if (!s_browseLeft) {  // (left the folder browser mid-page: keep the MODS row to return to)
@@ -2725,7 +3740,10 @@ bool drawMenu(settings::Settings& s, float t) {
 
         ImGui::PopStyleVar(2);
         if (s_font) ImGui::PopFont();
-        if (s_changed) settings::save();
+        if (s_changed) {
+            settings::save();
+            hotas::configure();  // (the input thread's copy)
+        }
         if (s_display) applyDisplaySettings();
     }
     ImGui::End();
@@ -2799,8 +3817,63 @@ void textSelfTest() {
     }
 }
 
+// R2_MENU_HOTAS_TEST=1 (with R2_HOTAS_TEST's virtual stick pressing button 5 around its poll 150
+// and moving axis 4 around poll 300): the FLIGHT STICK page listens for GameCube A, then for the
+// yaw axis, and logs what it bound
+void hotasSelfTest() {
+    static const bool on = envFlag("R2_MENU_HOTAS_TEST");
+    if (!on) return;
+    static int k = 0;
+    settings::Settings& st = settings::get();
+    auto listen = [&](int what, int rowIndex) {
+        switchSection(FlightStick);
+        s_rowSel[FlightStick] = s_hotasRowOf[rowIndex];
+        s_scrollToSel = true;
+        hotasCaptureStart(what, s_hotasRowOf[rowIndex], "the self-test");
+    };
+    switch (++k) {
+    case 20: switchSection(FlightStick); break;
+    case 60:
+        logf("menu", "hotas test: before: A = %d, yaw = %d", st.hotasButtons[settings::HbA], st.hotasYaw);
+        listen(settings::HbA, settings::HbA);
+        break;
+    case 250: logf("menu", "hotas test: after pressing stick button 5: A = %d, listening %d", st.hotasButtons[settings::HbA], s_hotasCapture); break;
+    case 260: listen(kHotasCapAxis + int(HaYaw), int(settings::kHotasButtonCount) + int(HaYaw)); break;
+    case 420: logf("menu", "hotas test: after moving axis 4: yaw = %d, listening %d", st.hotasYaw, s_hotasCapture); break;
+    default: break;
+    }
+}
+
+// R2_MENU_HOTAS_PROFILE_TEST=1 (a user folder; R2_HOTAS_TEST's stick): saves the setup with roll
+// on axis 4 as "Test Stick", loads "Xbox Controller", then "Test Stick" again, logging each
+void hotasProfileSelfTest() {
+    static const bool on = envFlag("R2_MENU_HOTAS_PROFILE_TEST");
+    if (!on) return;
+    static int k = 0;
+    settings::Settings& st = settings::get();
+    auto show = [&](const char* when) {
+        logf("menu", "profile test %s: profile '%s' (modified %d), device '%s', roll %d, pitch %d, yaw %d, throttle %d; %zu profiles",
+             when, st.hotasProfile.c_str(), settings::hotasProfileModified(), st.hotasDevice.c_str(), st.hotasRoll, st.hotasPitch,
+             st.hotasYaw, st.hotasThrottle, hotasProfileList(true).size());
+    };
+    switch (++k) {
+    case 400: show("at the start"); break;
+    case 410:
+        st.hotasRoll = 4;
+        show("roll set to 4");
+        hotasProfileApplied(settings::hotasProfileSave("Test Stick") ? "Saved 'Test Stick'" : "save failed");
+        show("saved as Test Stick");
+        break;
+    case 420: settings::hotasProfileLoad("Xbox Controller"), hotasProfileApplied("Loaded 'Xbox Controller'"), show("Xbox Controller loaded"); break;
+    case 430: settings::hotasProfileLoad("Test Stick"), hotasProfileApplied("Loaded 'Test Stick'"), show("Test Stick loaded"); break;
+    default: break;
+    }
+}
+
 void bindSelfTest() {
     textSelfTest();
+    hotasSelfTest();
+    hotasProfileSelfTest();
     static const bool on = envFlag("R2_MENU_BIND_TEST") && getenv("R2_INPUT");
     if (!on) return;
     static int k = 0;
@@ -2893,6 +3966,7 @@ void padSelfTest() {
 
 void setOpen(bool open) {
     if (!open) cancelCapture();
+    if (!open) hotasCaptureCancel();
     if (!open) browseClose();
     if (!open && s_discPage) discPageClose();
     if (open) s_dolphinStale = true;  // Dolphin's files may have changed meanwhile
@@ -2932,12 +4006,15 @@ void launcherOpen() {
 void launcherSetDisc(const std::string& path, const std::string& note) { discSet(path, note); }
 std::string launcherDisc() { return s_discPath; }
 
+static void applyDisplayAspect();  // (below)
+
 // one frame of the launcher, inside an ImGui frame; true: the player started the game
 bool launcherFrame() {
     ImGuiContext* ctx = ImGui::GetCurrentContext();
     if (!ctx || !ctx->WithinFrameScope) return false;
     modsPoll();
     updatePoll();
+    hotasProfilePoll();
     const float t = float(double(SDL_GetTicks()) / 1000.0);
     // R2_MENU_SECTION=<n> (screenshots): the launcher turns to that page 1 s after it opened
     // (its opening puts DISPLAY up first)
@@ -2945,7 +4022,18 @@ bool launcherFrame() {
     if (static const char* sec = getenv("R2_MENU_SECTION"); sec && double(tbNow() - sectionTb) / double(kTbClock) >= 1.0) {
         switchSection(std::clamp(atoi(sec), 0, int(SectionCount) - 1));
         sec = nullptr;
+        if (const char* pl = getenv("R2_MENU_PLAYER")) s_editPlayer = std::clamp(atoi(pl), 1, 2) - 1;  // R2_MENU_PLAYER=2
+        // R2_MENU_ROW=<n>: and that row selected (scrolled into view)
+        static bool rowDone = false;
+        if (const char* row = getenv("R2_MENU_ROW"); row && !rowDone) {
+            rowDone = true;
+            s_rowSel[s_section] = std::max(0, atoi(row));
+            s_scrollToSel = true;
+        }
     }
+    // The launcher keeps the aspect limit too: it followed the window past it (a 48:9 window made
+    // wider) until the game started, as only the game's frames applied it (menuDraw).
+    applyDisplayAspect();
     drawMenu(settings::get(), t);
     if (s_open) bindSelfTest();
     padSelfTest();
@@ -2983,7 +4071,11 @@ bool launcherFrame() {
 
 void setHudAnchoring(bool on) {
     static bool last = false;
-    if (on != last) AuroraSetHudAnchoring(last = on);
+    if (on != last) {
+        GpBracket own;  // (AuroraSetHudAnchoring drains Aurora's FIFO)
+        gpAssertOwner("setHudAnchoring");
+        AuroraSetHudAnchoring(last = on);
+    }
 }
 
 // Perspective aspects the game's cameras were widened to (hle_CameraSetup): Aurora shows those
@@ -3008,17 +4100,28 @@ u32 widenedAspects(float* out, u32& count) {
 u32 widenedAspectsGen() { return s_widenedGen.load(std::memory_order_relaxed); }
 
 void noteWidenedAspect(float aspect, bool deferred) {
+    // Not deferred: AuroraSetWidenedAspects drains Aurora's FIFO. The bracket is outside the mutex:
+    // the GP thread takes the mutex itself (widenedAspectsInOrder), and the outermost gpResume may
+    // run the GP (level 2: a handoff).
+    if (!deferred) gpStop();
+    bool known = false;
     {
         std::lock_guard lock(s_widenedMutex);
-        for (u32 i = 0; i < s_widenedCount; i++)
-            if (std::abs(s_widenedList[i] - aspect) < 0.0005f) return;
-        s_widenedList[s_widenedNext] = aspect;
-        s_widenedNext = (s_widenedNext + 1) % 8;
-        s_widenedCount = std::min<u32>(s_widenedCount + 1, 8);
-        s_widenedPending = deferred;
-        s_widenedGen.fetch_add(1, std::memory_order_relaxed);
-        if (!deferred) AuroraSetWidenedAspects(s_widenedList, s_widenedCount);
+        for (u32 i = 0; i < s_widenedCount && !known; i++) known = std::abs(s_widenedList[i] - aspect) < 0.0005f;
+        if (!known) {
+            s_widenedList[s_widenedNext] = aspect;
+            s_widenedNext = (s_widenedNext + 1) % 8;
+            s_widenedCount = std::min<u32>(s_widenedCount + 1, 8);
+            s_widenedPending = deferred;
+            s_widenedGen.fetch_add(1, std::memory_order_relaxed);
+            if (!deferred) {
+                gpAssertOwner("noteWidenedAspect");
+                AuroraSetWidenedAspects(s_widenedList, s_widenedCount);
+            }
+        }
     }
+    if (!deferred) gpResume();
+    if (known) return;
     logf("wide", "widened camera aspect %.4f%s", aspect, deferred ? " (from the next frame)" : "");
 }
 
@@ -3068,11 +4171,16 @@ void menuImGuiInit(const void*) {
 }
 
 void applyRenderScale();  // (below: "Window size" follows the window)
+static void spanEvent(const SDL_Event& e);  // (below: fullscreen across three screens)
 
 void menuEvent(const void* p) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(p);
     if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) applyRenderScale();
+    spanEvent(e);
     if (rebindingNow()) return;  // rebinding takes these
+    // (a flight stick SDL takes for a gamepad: its Back opens nothing - hotas::stickGamepad)
+    if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) && hotas::stickGamepad(e.gbutton.which)) return;
+    if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && hotas::stickGamepad(e.gaxis.which)) return;
     if (s_launcher) {  // no opening or closing: Esc only leaves the folder browser / the disc page
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_ESCAPE && !s_textEditing) menuStepBack();
         return;
@@ -3114,23 +4222,30 @@ void menuEvent(const void* p) {
 }
 
 void toast(const std::string& text) {
+    gpAssertMain("toast");
     s_toast = text;
     s_toastTb = tbNow();
 }
 
-// The aspect Aurora renders at: the setting's, or the window's (-1) up to settings::kMaxAspect -
-// a wider window gets a fixed 21:9 frame with bars at the sides.
+// The aspect Aurora renders at: the setting's, or the window's (-1) up to settings::maxAspect()
+// (52:9 for "Match window", 21:9 with R2_MATCH_WINDOW_21X9=1; 48:9 for the three-screen choice; or
+// R2_MAX_ASPECT) - a wider window gets a frame of that aspect with bars at the sides.
 static float s_appliedAspect = 0.f;
+static float s_scaleAspect = 0.f;  // the aspect the render scale was last held for (applyRenderScale)
 
 static float displayAspect() {
     const float a = settings::aspectValue(settings::get().aspect);
-    if (a > 0.f) return std::min(a, settings::kMaxAspect);
+    const float most = settings::maxAspect();
+    if (a > 0.f) return std::min(a, most);
     int w = 0, h = 0;
     if (SDL_Window* win = aurora_get_window()) SDL_GetWindowSizeInPixels(win, &w, &h);
-    return w > 0 && h > 0 && float(w) / float(h) > settings::kMaxAspect ? settings::kMaxAspect : -1.f;
+    return w > 0 && h > 0 && float(w) / float(h) > most ? most : -1.f;
 }
 
+static float frameAspect();
 static void applyDisplayAspect() {
+    // a frame aspect the scale was not held for (the setting or the window changed): the scale again
+    if (std::fabs(frameAspect() - s_scaleAspect) > 0.01f) applyRenderScale();
     const float a = displayAspect();
     if (a == s_appliedAspect) return;  // (AuroraSetDisplayAspect drains the GX worker)
     s_appliedAspect = a;
@@ -3155,17 +4270,256 @@ float windowRenderScale() {
     return float(std::max(1, int(std::lround(float(h) / 480.f))));
 }
 
+// The render scale is held to a pixel budget: a 3840x720 window at 48:9 with "2160p (4K)" (4.5)
+// rendered 11520x2160 with msaa 4 - three times 4K's pixels, 400 MB per multisampled target - and
+// ran out of memory (a playtest, Dec 3: three crashes). The budget is the widest the release renders at
+// 4K, 5120x2160 (21:9), so nothing up to 21:9 changes; wider frames get the largest whole scale
+// within it (48:9: 3, 7680x1440, still twice the window's own pixels). R2_EFB_PIXELS=<n> sets the
+// budget, 0 turns it off.
+static float frameAspect() {
+    const float a = settings::aspectValue(settings::get().aspect);
+    const float most = settings::maxAspect();
+    if (a > 0.f) return std::min(a, most);
+    int w = 0, h = 0;
+    if (SDL_Window* win = aurora_get_window()) SDL_GetWindowSizeInPixels(win, &w, &h);
+    if (w <= 0 || h <= 0) return 4.f / 3.f;
+    return std::clamp(float(w) / float(h), 4.f / 3.f, most);  // (narrower: the 4:3 frame's own width)
+}
+
+static float budgetScale(float scale, float aspect) {
+    static const double budget = [] {
+        const char* e = getenv("R2_EFB_PIXELS");
+        return e ? atof(e) : 5120.0 * 2160.0;
+    }();
+    const double lines = 480.0, width = lines * aspect;
+    double most = 16384.0 / width;  // the widest texture a GPU takes
+    if (budget > 0.0) most = std::min(most, std::sqrt(budget / (lines * width)));
+    // whole steps (a fractional scale leaves lines at the edges of copied effects: windowRenderScale)
+    if (scale <= 0.f || scale <= most + 1e-3) return scale;
+    return float(std::max(1.0, std::floor(most + 1e-3)));
+}
+
 void applyRenderScale() {
     const settings::Settings& s = settings::get();
-    const float scale = s.resolution == settings::Resolution::Window ? windowRenderScale() : settings::resolutionScale(s.resolution);
+    const float wanted = s.resolution == settings::Resolution::Window ? windowRenderScale() : settings::resolutionScale(s.resolution);
+    s_scaleAspect = frameAspect();
+    const float scale = budgetScale(wanted, s_scaleAspect);
     static float applied = -1.f;
     if (scale == applied) return;
     applied = scale;
     VISetFrameBufferScale(scale);
-    logf("gfx", "render scale %g (%s)", scale, settings::resolutionName(s.resolution));
+    if (scale != wanted)
+        logf("gfx", "render scale %g (%s held to %g at aspect %.3f: R2_EFB_PIXELS)", scale,
+             settings::resolutionName(s.resolution), wanted, s_scaleAspect);
+    else
+        logf("gfx", "render scale %g (%s)", scale, settings::resolutionName(s.resolution));
+}
+
+// Fullscreen for three screens (the 48:9 choice; a playtest, Dec 3). SDL's fullscreen is borderless at
+// the display's desktop mode (Aurora sets no fullscreen mode, so the display mode never changes):
+// with NVIDIA Surround or AMD Eyefinity the three monitors are one wide display and it covers all
+// three. Without them the system reports three displays and fullscreen filled one. So with the
+// 48:9 choice, on a display not wider than 4:1, fullscreen is a borderless window over the
+// displays in a row with the window's: those that touch end to end and share some of its height,
+// three of them (the window's display in the middle where it can be), as tall as all three cover.
+// It is on top of other windows (the taskbar) while it has the focus, not after Alt+Tab. Fewer
+// than three in the row: the usual fullscreen on one display, logged. R2_FAKE_SPAN=<w>x<h> (tests
+// on one screen): a borderless window of that size at (0,0) instead, through the same code, its
+// middle screen the middle third or R2_FAKE_SPAN_MIDDLE=<x>,<w>.
+enum class WinMode { Windowed, Fullscreen, Spanned };
+static WinMode s_winMode = WinMode::Windowed;
+static SDL_Rect s_spanRect{};      // the spanning window's bounds (desktop coordinates)
+static SDL_Rect s_spanMiddle{};    // its middle display's, within the window (x from its left edge)
+static SDL_Rect s_windowedRect{};  // the window before it spanned, to go back to
+static bool s_windowedKnown = false;
+// spanMiddleCenter (read by the game's thread for its movie frames)
+static std::atomic<float> s_spanMiddleAt{0.f};
+
+float spanMiddleCenter() { return s_spanMiddleAt.load(std::memory_order_relaxed); }
+
+bool fullscreenSpans() { return settings::get().aspect == settings::Aspect::R48_9; }
+
+static bool fakeSpan(SDL_Rect& r, SDL_Rect& middle) {
+    static const char* e = getenv("R2_FAKE_SPAN");
+    int w = 0, h = 0;
+    if (!e || sscanf(e, "%dx%d", &w, &h) != 2 || w < 320 || h < 240) return false;
+    r = {0, 0, w, h};
+    int mx = w / 3, mw = w - 2 * (w / 3);
+    if (const char* m = getenv("R2_FAKE_SPAN_MIDDLE")) {
+        int x = 0, mwid = 0;
+        if (sscanf(m, "%d,%d", &x, &mwid) == 2 && x >= 0 && mwid > 0 && x + mwid <= w) mx = x, mw = mwid;
+    }
+    middle = {mx, 0, mw, h};
+    return true;
+}
+
+// The bounds to span (r) and its middle display's (within r), or false with the reason in why.
+static bool spanBounds(SDL_Window* win, SDL_Rect& r, SDL_Rect& middle, std::string& why) {
+    const SDL_DisplayID here = SDL_GetDisplayForWindow(win);
+    SDL_Rect hb{};
+    if (!here || !SDL_GetDisplayBounds(here, &hb) || hb.w <= 0 || hb.h <= 0) {
+        why = "the window's display is unknown";
+        return false;
+    }
+    char line[160];
+    if (hb.w > 4 * hb.h) {  // one display wider than 4:1: Surround / Eyefinity (or a 32:9 panel)
+        snprintf(line, sizeof line, "display %dx%d at (%d,%d) is wider than 4:1 (one display for all screens: Surround / Eyefinity)",
+                 hb.w, hb.h, hb.x, hb.y);
+        why = line;
+        return false;
+    }
+    int n = 0;
+    SDL_DisplayID* ids = SDL_GetDisplays(&n);
+    std::vector<SDL_Rect> all;
+    std::string list;
+    for (int i = 0; ids && i < n; i++) {
+        SDL_Rect b{};
+        if (!SDL_GetDisplayBounds(ids[i], &b)) continue;
+        all.push_back(b);
+        snprintf(line, sizeof line, "%s%dx%d at (%d,%d)", list.empty() ? "" : ", ", b.w, b.h, b.x, b.y);
+        list += line;
+    }
+    SDL_free(ids);
+    static std::string logged;  // (once per arrangement: this runs at every display setting change)
+    if (list != logged) {
+        logged = list;
+        logf("gfx", "displays: %s; the window's: %dx%d at (%d,%d)", list.c_str(), hb.w, hb.h, hb.x, hb.y);
+    }
+    // the row: from the window's display outward, while a display touches the row's end (a few
+    // pixels of gap allowed) and shares some of that end's height
+    const auto same = [](const SDL_Rect& a, const SDL_Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
+    const auto sharesHeight = [](const SDL_Rect& a, const SDL_Rect& b) { return a.y < b.y + b.h && b.y < a.y + a.h; };
+    constexpr int kGap = 8;
+    std::vector<SDL_Rect> row{hb};
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const SDL_Rect& b : all) {
+            if (std::any_of(row.begin(), row.end(), [&](const SDL_Rect& x) { return same(x, b); })) continue;
+            if (sharesHeight(b, row.front()) && std::abs(b.x + b.w - row.front().x) <= kGap) {
+                row.insert(row.begin(), b);
+                grew = true;
+            } else if (sharesHeight(b, row.back()) && std::abs(row.back().x + row.back().w - b.x) <= kGap) {
+                row.push_back(b);
+                grew = true;
+            }
+        }
+    }
+    if (row.size() < 3) {
+        snprintf(line, sizeof line, "%d display%s in a row with the window's (three needed)", int(row.size()),
+                 row.size() == 1 ? "" : "s");
+        why = line;
+        return false;
+    }
+    // three of them, the window's display in the middle where it can be
+    size_t at = 0;
+    while (at < row.size() && !same(row[at], hb)) at++;
+    const size_t first = std::min(at > 0 ? at - 1 : 0, row.size() - 3);
+    const SDL_Rect &a = row[first], &m = row[first + 1], &c = row[first + 2];
+    // as tall as all three cover (screens of different heights: no part of the picture off them)
+    const int top = std::max({a.y, m.y, c.y});
+    const int bottom = std::min({a.y + a.h, m.y + m.h, c.y + c.h});
+    if (bottom - top < 240) {
+        why = "the displays in the row share too little of their height";
+        return false;
+    }
+    r = {a.x, top, c.x + c.w - a.x, bottom - top};
+    middle = {m.x - a.x, 0, m.w, r.h};
+    if (a.h != m.h || c.h != m.h || a.w != m.w || c.w != m.w)
+        logf("gfx", "spanning: the three displays differ (%dx%d, %dx%d, %dx%d): the picture is as tall as all three cover",
+             a.w, a.h, m.w, m.h, c.w, c.h);
+    return true;
+}
+
+bool isFullscreen() {
+    SDL_Window* win = aurora_get_window();
+    return s_winMode == WinMode::Spanned || (win && (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0);
+}
+
+void setFullscreen(bool on) {
+    SDL_Window* win = aurora_get_window();
+    if (!win) return;
+    // (SDL's fullscreen may have been left some other way: the flag says what it is)
+    const bool sdlFull = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (s_winMode != WinMode::Spanned) s_winMode = sdlFull ? WinMode::Fullscreen : WinMode::Windowed;
+    WinMode want = on ? WinMode::Fullscreen : WinMode::Windowed;
+    SDL_Rect r{}, middle{};
+    std::string why;
+    if (on && fullscreenSpans()) {
+        if (fakeSpan(r, middle)) {
+            want = WinMode::Spanned;
+            why = "R2_FAKE_SPAN";
+        } else if (spanBounds(win, r, middle, why)) {
+            want = WinMode::Spanned;
+            why.clear();
+        }
+    }
+    if (want == s_winMode && (want != WinMode::Spanned || (r.x == s_spanRect.x && r.y == s_spanRect.y &&
+                                                         r.w == s_spanRect.w && r.h == s_spanRect.h)))
+        return;
+    if (s_winMode == WinMode::Spanned) {  // back to the window it was (also before SDL's fullscreen: its display)
+        SDL_SetWindowAlwaysOnTop(win, false);
+        SDL_SetWindowBordered(win, true);
+        SDL_SetWindowResizable(win, true);
+        if (s_windowedKnown) {
+            SDL_SetWindowSize(win, s_windowedRect.w, s_windowedRect.h);
+            SDL_SetWindowPosition(win, s_windowedRect.x, s_windowedRect.y);
+        }
+        SDL_SyncWindow(win);
+        s_spanRect = s_spanMiddle = SDL_Rect{};
+        s_spanMiddleAt.store(0.f, std::memory_order_relaxed);
+    }
+    if (want == WinMode::Spanned) {
+        if (sdlFull) {
+            SDL_SetWindowFullscreen(win, false);
+            SDL_SyncWindow(win);
+        }
+        if (s_winMode != WinMode::Spanned) {
+            SDL_RestoreWindow(win);  // (a maximized window keeps its size)
+            SDL_SyncWindow(win);
+            s_windowedKnown = SDL_GetWindowPosition(win, &s_windowedRect.x, &s_windowedRect.y) &&
+                              SDL_GetWindowSize(win, &s_windowedRect.w, &s_windowedRect.h);
+        }
+        SDL_SetWindowBordered(win, false);
+        SDL_SetWindowResizable(win, false);
+        SDL_SetWindowPosition(win, r.x, r.y);
+        SDL_SetWindowSize(win, r.w, r.h);
+        SDL_SetWindowAlwaysOnTop(win, (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0);
+        SDL_SyncWindow(win);
+        s_spanRect = r;
+        s_spanMiddle = middle;
+        const float at = (float(middle.x) + float(middle.w) * 0.5f) / float(r.w);
+        s_spanMiddleAt.store(std::fabs(at - 0.5f) < 0.002f ? 0.f : at, std::memory_order_relaxed);
+        logf("gfx", "fullscreen: spanning %s: %dx%d at (%d,%d), the middle screen %d..%d", why.empty() ? "3 displays" : why.c_str(),
+             r.w, r.h, r.x, r.y, middle.x, middle.x + middle.w);
+    } else {
+        SDL_SetWindowFullscreen(win, want == WinMode::Fullscreen);
+        SDL_SyncWindow(win);
+        if (want == WinMode::Fullscreen && fullscreenSpans())
+            logf("gfx", "fullscreen on one display (not spanning): %s", why.c_str());
+        else
+            logf("gfx", "%s", want == WinMode::Fullscreen ? "fullscreen" : "windowed");
+    }
+    s_winMode = want;
+}
+
+// The spanning window on top while it has the focus (over the taskbar), not after Alt+Tab; the
+// span again when the displays change (one added, removed or moved)
+static void spanEvent(const SDL_Event& e) {
+    if (s_winMode != WinMode::Spanned) return;
+    SDL_Window* win = aurora_get_window();
+    if (!win) return;
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) SDL_SetWindowAlwaysOnTop(win, true);
+    else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) SDL_SetWindowAlwaysOnTop(win, false);
+    else if (e.type == SDL_EVENT_DISPLAY_ADDED || e.type == SDL_EVENT_DISPLAY_REMOVED || e.type == SDL_EVENT_DISPLAY_MOVED ||
+             e.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
+        logf("gfx", "displays changed: the span again");
+        setFullscreen(true);
+    }
 }
 
 void applyDisplaySettings() {
+    GpBracket own;  // (Aurora setters; usually already inside a main job or the bracketed pollEvents)
+    gpAssertOwner("applyDisplaySettings");
     const settings::Settings& s = settings::get();
     applyRenderScale();
     applyDisplayAspect();
@@ -3175,10 +4529,8 @@ void applyDisplaySettings() {
     // R2_NO_LETTERBOX_FILL=1 keeps the bars in widescreen too (testing the cuts into cinematics)
     static const bool noFill = envFlag("R2_NO_LETTERBOX_FILL");
     AuroraSetLetterboxFill(!noFill && s.aspect != settings::Aspect::R4_3);
-    if (SDL_Window* w = aurora_get_window()) {
-        const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
-        if (full != s.fullscreen) SDL_SetWindowFullscreen(w, s.fullscreen);
-    }
+    // (also the aspect: the 48:9 choice spans the screens, the others fill one)
+    setFullscreen(s.fullscreen);
     viSetRate(s.fps);
 }
 
@@ -3227,9 +4579,8 @@ void drawShaderProgress(u32 done, u32 total, u64 texDone, u64 texTotal, u64 texB
 void menuDraw() {
     // widescreen: the game's cameras take the aspect the frame is rendered at (so they also cull
     // for it); 4:3 restores the original
-    applyDisplayAspect();  // match window: a resize may cross the 21:9 limit
+    applyDisplayAspect();  // match window: a resize may cross the 52:9 limit
     applyWidenedAspects();  // (noteWidenedAspect's deferred ones)
-#if defined(R2_GAME_GLRE64)
     // The lock-on reticle on foot: four 2D triangles under an identity orthographic projection,
     // moved by their position matrix to where the game projected the target with its widened
     // camera (hle_ViewportAspect). As 4:3 2D Aurora moved them toward the middle by 1 / k (well
@@ -3242,16 +4593,16 @@ void menuDraw() {
         return on;
     }();
     (void)projectedSprites;
-#endif
     {
         u32 w = 0, h = 0;
         AuroraGetRenderSize(&w, &h);
         if (s_appliedAspect > 0.f) setGameAspect(s_appliedAspect);
-        else if (w && h) setGameAspect(std::min(double(w) / double(h), double(settings::kMaxAspect)));
+        else if (w && h) setGameAspect(std::min(double(w) / double(h), double(settings::maxAspect())));
     }
     settings::Settings& s = settings::get();
     modsPoll();
     updatePoll();
+    hotasProfilePoll();  // (flight stick: a device's input profile when it connects)
     // button prompts follow the bindings (a controller connected, a rebind): checked twice a second
     {
         static u64 lastIconsTb = 0;
@@ -3279,6 +4630,7 @@ void menuDraw() {
         setOpen(true);
         if (const char* sec = getenv("R2_MENU_SECTION")) s_section = std::clamp(atoi(sec), 0, int(SectionCount) - 1);
         if (const char* row = getenv("R2_MENU_ROW")) s_rowSel[s_section] = std::max(0, atoi(row));
+        if (const char* pl = getenv("R2_MENU_PLAYER")) s_editPlayer = std::clamp(atoi(pl), 1, 2) - 1;  // (CONTROLS: whose)
         s_usingPad = envFlag("R2_MENU_PAD");
         s_padDevice = envFlag("R2_MENU_PAD");  // (the Controls page shows the controller)
         // R2_MENU_PAD=ps: a PlayStation controller's button names in the hints (automated runs
@@ -3381,7 +4733,16 @@ void menuDraw() {
         const char* text = "HOLD B TO SKIP";
         const float px = 22.f * ui;
         const float tw = textWidth(s_font, px, text, 6.f * ui);
-        const ImVec2 at(io.DisplaySize.x - tw - 40.f * ui, io.DisplaySize.y - px - 46.f * ui);
+        // (a movie shown at 16:9 in the middle of a wider window: at its corner, not the window's;
+        // spanning three screens of different widths, the middle screen's middle: spanMiddleCenter)
+        float right = io.DisplaySize.x;
+        if (const float above = movieCenterAbove(); above > 0.f && io.DisplaySize.x > above * io.DisplaySize.y) {
+            const float movieW = io.DisplaySize.y * 16.f / 9.f, at = spanMiddleCenter();
+            const float mid = at > 0.f ? std::clamp(at * io.DisplaySize.x, movieW * 0.5f, io.DisplaySize.x - movieW * 0.5f)
+                                       : io.DisplaySize.x * 0.5f;
+            right = mid + movieW * 0.5f;
+        }
+        const ImVec2 at(right - tw - 40.f * ui, io.DisplaySize.y - px - 46.f * ui);
         drawText(fg, s_font, px, at, alpha(kGold, 230), text, 6.f * ui, alpha(kAmber, 40));
         const float y = at.y + px + 8.f * ui;
         fg->AddRectFilled(ImVec2(at.x, y), ImVec2(at.x + tw, y + 3.f * ui), alpha(kGold, 60));

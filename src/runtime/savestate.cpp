@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "runtime.h"
+#include "hw/gx_fifo.h"
 #include "achievements.h"
 #include "mods.h"
 #include "savestate.h"
@@ -290,7 +291,16 @@ void service(Ctx&) {
             gfx::toast("NO SAVE STATE WHILE SKIPPING");
             return;
         }
+        // The GP stopped and its mail served (R2_PERF_GPTHREAD=2 and up) until the tail below,
+        // where after a load the save's own call goes on and resumes it once: the depth stays
+        // balanced. (No-ops below level 2.) At level 3 it first runs on to its breakpoint or write
+        // pointer, as it stands at any safepoint below level 3 (else the state could hold work
+        // that only a level 3 kick takes up again).
+        gpSettleForSave();
+        gpStop();
+        gpServiceMail();
         if (!gfx::saveCopiesReady()) {  // the texture copies' contents first (gx_bridge.cpp)
+            gpResume();
             s_retrySave = true;
             return;
         }
@@ -302,6 +312,8 @@ void service(Ctx&) {
             gfx::toast(s_error);
             return;
         }
+        gpStop();  // (as for a save; resumed in the tail, by the saved call)
+        gpServiceMail();
         gfx::gpuDrain();  // Aurora reads guest memory (arrays, textures) until it has caught up
         threadsYieldToRoot(rootLoad);
     } else {
@@ -316,6 +328,9 @@ void service(Ctx&) {
         s_loadPayload.clear();
         s_loadPayload.shrink_to_fit();
         gfx::bridgeAfterLoad();
+        // (level 2 and up: the game's CP reads no longer drain Aurora - the GP thread does when it
+        // parks - so the replay is drained here, before the game changes memory it may read)
+        if (gpThreadMode() >= 2) gfx::gpuDrain();
         audio::flush();
         hleAfterLoad();
         ra::afterLoad();
@@ -324,6 +339,7 @@ void service(Ctx&) {
         message("STATE %d LOADED", s_doneSlot);
     }
     s_done = Done::None;
+    gpResume();
 }
 
 // R2_STATE_SCRIPT="<seconds>:save|load:<slot>,...": saves and loads at those times (tests)

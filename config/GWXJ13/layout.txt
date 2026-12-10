@@ -1,0 +1,4 @@
+# Executable layout of GWXJ13 (Star Wars: Rebel Strike, Japan rev 0); see config/GLRE64/layout.txt.
+# The zlib-packed image is at the same address as in USA. Unpacked: text 0x7F200000-0x7F6677D4,
+# data 0x7F668000-0x7F68663C and 0x7F687000-0x7F8050C0, bss 0x7F806000 + 0x68AA0 (USA: 0x7F805000).
+embedded_zlib 80200000

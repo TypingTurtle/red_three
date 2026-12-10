@@ -2,11 +2,13 @@
 //
 // The whole SDK runs recompiled; devices are modelled at the register level, written from
 // the public descriptions of the hardware (YAGCD and the SDK's own register usage).
+#include <atomic>
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <ctime>
 #include <mutex>
 #include <set>
@@ -30,6 +32,9 @@ extern void (*g_eventHandlers[EV_COUNT])();
 extern volatile u32 g_irqLine;
 
 u64 g_viLateMaxTb = 0, g_viLateSumTb = 0;  // how late retraces fire (R2_GX_LOG reports, resets)
+// The same, never reset here, for the 30 s perf line and the bench CSV (profiler.cpp): total
+// lateness, retraces counted, and the worst since the perf line last took it.
+std::atomic<u64> g_viLateTotTb{0}, g_viLateN{0}, g_viLatePeakTb{0};
 
 namespace {
 
@@ -207,7 +212,10 @@ void onVi() {
     if (due && now > due) {
         g_viLateSumTb += now - due;
         if (now - due > g_viLateMaxTb) g_viLateMaxTb = now - due;
+        g_viLateTotTb.fetch_add(now - due, std::memory_order_relaxed);
+        if (now - due > g_viLatePeakTb.load(std::memory_order_relaxed)) g_viLatePeakTb.store(now - due, std::memory_order_relaxed);
     }
+    if (due) g_viLateN.fetch_add(1, std::memory_order_relaxed);
     s_viFrameStartTb = now;
     s_viFrames++;
     for (int n = 0; n < 2; n++) {
@@ -272,6 +280,9 @@ void viNoteFb(u32 hiOff) {
     const u32 addr = (v & 0x10000000) ? (v & 0x00FFFFFF) << 5 : v & 0x00FFFFFF;  // POFF: address >> 5
     if (!addr) return;
     if (hiOff == 0x1C && addr != s_viTop[0]) {
+        // (R2_PERF_GPTHREAD=3: the GP's VI snapshot holds the two frame buffers; the flip
+        // between them each frame leaves the pair as it was, only a new one changes it)
+        if (addr != s_viTop[1]) gpViChanged();
         s_viTop[1] = s_viTop[0];
         s_viTop[0] = addr;
     }
@@ -290,6 +301,8 @@ void viWrite(u32 off, u16 v) {
         static u32 lines = 0;
         if (lines++ < 20000) logf("vi", "VI %02X: %04X -> %04X", off & 0x7F, vi[(off & 0x7F) / 2], v);
     }
+    // (R2_PERF_GPTHREAD=3: VTR, DCR and HSR are what the GP's VI snapshot holds of the mode)
+    if (const u32 o = off & 0x7F; (o == 0x00 || o == 0x02 || o == 0x4A) && vi[o / 2] != v) gpViChanged();
     vi[(off & 0x7F) / 2] = v;
     if (off >= 0x30 && off < 0x40) viUpdateIrq();
     // The 32-bit frame buffer registers arrive as two 16-bit writes (high, then low): take
@@ -618,7 +631,14 @@ void sramInit() {
     sramSetFlashId(0, zero);
     sramSetFlashId(1, zero);
     s_sram[0x13] = 0x2C;  // flags: stereo
-    s_sram[0x12] = 0;     // English
+    // the language: English; the European discs' from the setting (OSGetLanguage reads it at boot)
+#if defined(R2_GAME_PAL)
+    s_sram[0x12] = u8(settings::get().language);
+#else
+    s_sram[0x12] = 0;
+#endif
+    // (byte 0x11 bit 6, the console's EuRGB60 flag, stays clear: set, the European discs would
+    // ask 50 or 60 Hz at every boot; they boot at 60 Hz without asking: hwInit, main.cpp)
     u16 sum = 0, inv = 0;
     for (int i = 0; i < 4; i++) {
         const u16 w = u16(s_sram[0x0C + 2 * i] << 8 | s_sram[0x0D + 2 * i]);
@@ -633,7 +653,10 @@ u8 iplReadByte() {
     const u32 a = (s_ipl.cmd & 0x7FFFFFFF) >> 6;
     u8 v = 0;
     if ((s_ipl.cmd & 0x7FFFFF00) == 0x20000000) {  // RTC
-        const u32 secs = u32(time(nullptr) - 946684800);  // since 2000-01-01
+        // the console's real-time clock: local time since 2000-01-01, the same clock the guest
+        // time base was set from (cpu.cpp timeBaseInit; it was UTC before, and still is in an
+        // automated run without R2_CLOCK)
+        const u32 secs = rtcSeconds();
         v = u8(secs >> (24 - 8 * (s_ipl.pos & 3)));
     } else if ((s_ipl.cmd & 0x7FFFFF00) == 0x20000100) {  // SRAM
         v = s_sram[s_ipl.pos & 63];
@@ -1190,6 +1213,21 @@ bool musyxFrameBusy() {
     const u8* a = physPtr(kSalLogicActive, 4);
     return (w && rdPhys32(w) == 1) || (a && rdPhys32(a) == 1);
 }
+// Audio catch-up (onAi, threads.cpp safepoint); R2_AI_CATCHUP=0: the old way (20 ms wait for
+// MusyX, 0.5 ms re-poll, resync after 4 late blocks, due blocks only from the timer thread).
+// From the Red Two Plus fork. * Ported from Red Two (fee44ce, MIT, Copyright (c) 2026 fhclimited)
+bool aiCatchUp() {
+    static const bool on = [] {
+        const char* v = getenv("R2_AI_CATCHUP");
+        return !v || atoi(v) != 0;
+    }();
+    return on;
+}
+
+// For the perf lines: blocks the audio clock skipped when it fell too far behind (the guest
+// thread held up), and how late block boundaries came (waiting for the game or for MusyX).
+// * Ported from Red Two (e80431a, MIT, Copyright (c) 2026 fhclimited)
+std::atomic<u64> s_aiLostBlocks{0}, s_aiLateSumUs{0}, s_aiLateMaxUs{0}, s_aiBoundaries{0};
 
 void onAi() {
     if (!s_aiDma.on) return;
@@ -1201,16 +1239,23 @@ void onAi() {
     // later): clicks either way. Hardware's boundaries are 5 ms apart and the game always keeps
     // up, so a boundary now waits until the handler gave the DMA its next buffer (AIInitDMA:
     // the address registers moved on; the AIDINT acknowledgement comes before that) and MusyX
-    // is done with that frame, looking again every 0.5 ms, at most kAiWaitMax: the catch-up
-    // runs as fast as the game handles it and the host's audio cushion covers the delay.
-    // Not while a cinematic is skipped: silent, and the audio clock must keep the game's pace.
+    // is done with that frame, looking again every 0.05 ms (0.5 ms before catch-up), at most
+    // kAiWaitMax: the catch-up runs as fast as the game handles it and the host's audio cushion
+    // covers the delay. Not while a cinematic is skipped: silent, and the audio clock must keep
+    // the game's pace. Catch-up (from the Red Two Plus fork; R2_AI_CATCHUP=0 for the old way):
+    // the guest thread's safepoints also start due blocks at once (threads.cpp, aiCatchUpStep)
+    // instead of waiting for the timer thread, a block waits for MusyX up to 100 ms (was 20) and
+    // the clock keeps counting from when blocks were due through stalls of up to 16 blocks
+    // (80 ms; was 4): game-thread hitches of 20-44 ms threw the clock out of step and the host's
+    // queue ran dry (issue #21) instead of catching up.
+    // * Ported from Red Two (fee44ce, MIT, Copyright (c) 2026 fhclimited)
     const u64 now = tbNow();
-    constexpr u64 kAiWaitMax = kTbClock / 50;  // 20 ms
+    const u64 kAiWaitMax = aiCatchUp() ? kTbClock / 10 : kTbClock / 50;  // 100 ms (20 ms without catch-up)
     if (s_audioSpeed == 1.0 && (dspCsr() & CSR_AIDMSK) && s_aiDue && now - s_aiDue < kAiWaitMax &&
         musyxPlaying()) {
         const u32 next = ((u32(dsp[0x30 / 2]) << 16) | dsp[0x32 / 2]) & 0x03FFFFE0;
         if ((dspCsr() & CSR_AIDINT) || next == s_aiDma.addr || musyxFrameBusy()) {
-            schedule(EV_AI, now + kTbClock / 2000);
+            schedule(EV_AI, now + (aiCatchUp() ? kTbClock / 20000 : kTbClock / 2000));
             return;
         }
     }
@@ -1222,6 +1267,12 @@ void onAi() {
         if ((pending || next == s_aiDma.addr || late > 2.0) && s_audioSpeed == 1.0)
             logf("ai", "boundary %.2f ms late: interrupt %s, next %08X%s", late, pending ? "NOT handled" : "handled",
                  next, next == s_aiDma.addr ? " = the block just played" : "");
+    }
+    if (s_aiDue && s_audioSpeed == 1.0) {  // (perf lines)
+        const u64 lateUs = now > s_aiDue ? (now - s_aiDue) * 1000000 / kTbClock : 0;
+        s_aiLateSumUs += lateUs;
+        if (lateUs > s_aiLateMaxUs.load(std::memory_order_relaxed)) s_aiLateMaxUs = lateUs;
+        s_aiBoundaries++;
     }
     // the block just finished: latch the next one from the registers and interrupt
     s_aiDma.addr = ((u32(dsp[0x30 / 2]) << 16) | dsp[0x32 / 2]) & 0x03FFFFE0;
@@ -1235,11 +1286,15 @@ void onAi() {
     if (!s_audioMute)
         if (const u8* p = physPtr(s_aiDma.addr, u32(samples) * 4)) audio::push(p, u32(samples), rate);
     // Next block from when this one was due, not from now: a late interrupt (the guest was
-    // busy) must not slow the audio clock down. Resynchronise only after a long stall.
+    // busy) must not slow the audio clock down. Resynchronize only after a long stall (16
+    // blocks with catch-up at normal speed, else 4: a skipped cinematic keeps the game's pace).
     // Skipping shortens the blocks: MusyX (synthesis, sequencer, streams) keeps pace.
     u64& due = s_aiDue;
     const u64 period = u64(double(samples) * double(kTbClock) / (double(rate) * s_audioSpeed));
-    due = (due && now - due < 4 * period) ? due + period : now + period;
+    const u64 resyncBlocks = aiCatchUp() && s_audioSpeed == 1.0 ? 16 : 4;
+    const bool keep = due && now - due < resyncBlocks * period;
+    if (due && !keep && s_audioSpeed == 1.0 && period) s_aiLostBlocks += (now - due) / period;
+    due = keep ? due + period : now + period;
     schedule(EV_AI, due);
 }
 
@@ -1409,6 +1464,33 @@ void peWrite(u32 off, u16 v) {
 
 }  // namespace
 
+// the perf lines: how late the audio clock's block boundaries came, and blocks it skipped
+// * Ported from Red Two (e80431a, MIT, Copyright (c) 2026 fhclimited)
+std::string aiClockText() {
+    const u64 n = s_aiBoundaries.exchange(0), sum = s_aiLateSumUs.exchange(0), mx = s_aiLateMaxUs.exchange(0),
+              lost = s_aiLostBlocks.exchange(0);
+    char t[128];
+    snprintf(t, sizeof t, "blocks late %.1f ms on average (at most %.0f), %llu skipped", n ? sum / 1000.0 / double(n) : 0.0,
+             mx / 1000.0, (unsigned long long)lost);
+    return t;
+}
+
+// threads.cpp safepoint: a block due now (catch-up, see onAi) starts at once when the game's
+// handler and MusyX are ready for it; else the timer's EV_AI keeps waiting as before.
+// * Ported from Red Two (fee44ce, MIT, Copyright (c) 2026 fhclimited)
+bool aiCatchUpPending() {
+    return aiCatchUp() && s_aiDma.on && s_audioSpeed == 1.0 && (dspCsr() & CSR_AIDMSK) && s_aiDue && tbNow() >= s_aiDue &&
+           musyxPlaying();
+}
+bool aiCatchUpStep() {
+    if (!aiCatchUpPending()) return false;
+    const u32 next = ((u32(dsp[0x30 / 2]) << 16) | dsp[0x32 / 2]) & 0x03FFFFE0;
+    if ((dspCsr() & CSR_AIDINT) || next == s_aiDma.addr || musyxFrameBusy()) return false;
+    unschedule(EV_AI);
+    onAi();
+    return true;
+}
+
 bool viIsFramebuffer(u32 addr) { return std::find(s_viFbs.begin(), s_viFbs.end(), addr) != s_viFbs.end(); }
 
 u8* aramBase() { return s_aram.data(); }
@@ -1438,11 +1520,23 @@ float viXfbScaleX() {
     return (hsr & 0x1000) && step ? 256.f / float(step) : 1.f;
 }
 
+void viSnapshot(ViSnap& s) {
+    s.lines = viXfbLines();
+    s.scaleX = viXfbScaleX();
+    s.top[0] = s_viTop[0], s.top[1] = s_viTop[1];
+    s.retraces = viRetraceCount();
+    s.skip = cinematicSkip();
+}
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines, u32 linesIfOff) {
-    lines = viXfbLines();
+    ViSnap s;
+    viSnapshot(s);
+    return viLocateCopy(s, dest, strideBytes, line, lines, linesIfOff);
+}
+bool viLocateCopy(const ViSnap& vi, u32 dest, u32 strideBytes, u32& line, u32& lines, u32 linesIfOff) {
+    lines = vi.lines;
     if (!lines) lines = linesIfOff;
     if (!strideBytes || !lines) return false;
-    for (u32 base : s_viTop) {
+    for (u32 base : vi.top) {
         if (!base || dest < base) continue;
         const u32 off = dest - base;
         if (off % strideBytes == 0 && off / strideBytes < lines) {
@@ -1531,6 +1625,30 @@ void hwInit() {
     s_logIo = envFlag("R2_IO_LOG");
     gxInit();
     sramInit();
+    // The European discs boot as a PAL console set to 60 Hz hands them over: the VI already
+    // enabled with NTSC timing (DCR 0x0001: enable, format 0, interlaced) and 0x800000CC = 1
+    // (main.cpp). The game's VIInit then makes the TV format EURGB60 (5); with the enable bit clear
+    // it would reset the VI to NTSC and stop with "RUNNING PAL SOFTWARE ON NTSC HARDWARE".
+    //
+    // The rest of the VI is preset too, as the boot ROM leaves it: since the enable bit is set,
+    // VIInit keeps the timing it finds instead of programming its own (__VIInit), and with the
+    // display interrupts at 0 no retrace interrupt ever came: the game sat in the OS idle loop at
+    // its first VIWaitForRetrace, no frame drawn. The values are the SDK's own __VIInit for
+    // interlaced NTSC timing (the USA build's writes at boot), EURGB60 being that timing: the
+    // vertical and horizontal timing, the blanking intervals, the horizontal scaling step, and
+    // display interrupts 0 (line 263, enabled) and 1 (line 1, enabled), the retrace's.
+    if constexpr (game::kPal) {
+        struct Reg { u32 off; u16 v; };
+        static constexpr Reg kBootVi[] = {
+            {0x00, 0x0006}, {0x02, 0x0001},                  // VTR, DCR (enabled)
+            {0x04, 0x4769}, {0x06, 0x01AD}, {0x08, 0x02EA}, {0x0A, 0x5140},  // HTR0, HTR1
+            {0x0C, 0x0005}, {0x0E, 0x01F6}, {0x10, 0x0004}, {0x12, 0x01F7},  // VTO, VTE
+            {0x14, 0x410C}, {0x16, 0x410C}, {0x18, 0x40ED}, {0x1A, 0x40ED},  // BBEI, BBOI
+            {0x30, 0x1107}, {0x32, 0x01AE}, {0x34, 0x1001}, {0x36, 0x0001},  // DI0, DI1
+            {0x48, 0x2828},                                  // HSW
+        };
+        for (const Reg& r : kBootVi) vi[r.off / 2] = r.v;
+    }
     // Memory card in slot A: R2_CARD_A=<path> (default saves/GSWE64_A.raw), R2_NO_CARD=1 for none.
     if (!envFlag("R2_NO_CARD")) {
         const std::string path = cardImagePath(0);

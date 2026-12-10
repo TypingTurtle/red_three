@@ -23,6 +23,7 @@
 #else
 #include <execinfo.h>
 #endif
+#include <sched.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -82,9 +83,7 @@ void logf(const char* tag, const char* fmt, ...) {
 #endif
 }
 
-#if R2_GAME_GLRE64
 void heapCheckOnFatal();  // hle_game_glre64.cpp (R2_HEAP_CHECK)
-#endif
 
 void fatal(const char* fmt, ...) {
     char buf[2048];
@@ -101,13 +100,11 @@ void fatal(const char* fmt, ...) {
         fprintf(stderr, "recent guest functions (oldest first):\n");
         printTraceRing(stderr, 40);
     }
-#if R2_GAME_GLRE64
     // (R2_HEAP_CHECK: the game's heap and who wrote over it, if the retraces had not said yet)
     if (static bool once = false; g_heapCheck && !once) {
         once = true;
         heapCheckOnFatal();
     }
-#endif
     fflush(stderr);
     quit(1);
 }
@@ -538,15 +535,11 @@ std::string discProblem(const std::string& path, std::string* what) {
     // from Red Two may pick their Rogue Leader image first
     if (id.compare(0, 3, "GSW") == 0 && strcmp(g.prefix, "GSW") != 0)
         return std::string("This is Star Wars Rogue Squadron II: Rogue Leader (") + id + "). " + g.app + " plays " + g.title +
-               " only (USA, " + g.id + "). For Rogue Leader, use Red Two.";
-    if (id.compare(0, 3, g.prefix) == 0) {
-        const char r = id[3];
-        const char* region = r == 'P' ? "the European" : r == 'F' ? "the French" : r == 'D' ? "the German" : r == 'J' ? "the Japanese"
-                           : r == 'U' ? "the Australian" : "another region's";
-        return std::string("This is ") + region + " release of " + g.title + " (" + id + "). " + g.app +
-               " only supports the USA release (" + g.id + ") so far.";
-    }
-    return "This is " + (name.empty() ? std::string("another game") : name) + " (" + id + "), not " + g.title + " (USA, " + g.id + ").";
+               " only (" R2_GAME_REGION ", " + g.id + "). For Rogue Leader, use Red Two.";
+    if (const char* rel = rt::game::otherRelease(id.c_str()))
+        return std::string("This is ") + rel + " of " + g.title + " (" + id + "). " + g.app + " only supports " R2_GAME_RELEASE " (" + g.id +
+               ")" R2_GAME_RELEASE_TAIL ".";
+    return "This is " + (name.empty() ? std::string("another game") : name) + " (" + id + "), not " + g.title + " (" R2_GAME_REGION ", " + g.id + ").";
 }
 
 static u32 be32(const u8* p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]; }
@@ -658,7 +651,32 @@ void viFrameHook() {
             std::this_thread::sleep_for(std::chrono::seconds(15));
         }
     }
+    // TEST ONLY, off by default. R2_TEST_HITCH=<ms>,<every ms>: the game thread sleeps <ms> ms
+    // every <every ms> of host time (checked once a frame), as a PC whose game thread hitches
+    // does (issue #21: 20-44 ms about three times a second). For A/B runs of the audio catch-up
+    // (hw.cpp onAi, R2_AI_CATCHUP): e.g. R2_TEST_HITCH=25,330; read the perf lines' sound fields.
+    if (static const char* hitch = getenv("R2_TEST_HITCH"); hitch && *hitch) [[unlikely]] {
+        static u32 ms = 0, every = 0;
+        static u64 next = 0;
+        if (!every) {
+            char* end;
+            ms = u32(strtoul(hitch, &end, 10));
+            every = *end == ',' ? u32(strtoul(end + 1, &end, 10)) : 0;
+            if (!ms || !every) {
+                logf("test", "R2_TEST_HITCH=%s: wants <ms>,<every ms>; off", hitch);
+                hitch = nullptr;
+            } else {
+                logf("test", "R2_TEST_HITCH: the game thread sleeps %u ms every %u ms (test only)", ms, every);
+                next = tbHostNow() + u64(every) * kTbClock / 1000;
+            }
+        } else if (tbHostNow() >= next) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            next += u64(every) * kTbClock / 1000;  // (a steady rate, the sleep included)
+            if (next <= tbHostNow()) next = tbHostNow() + u64(every) * kTbClock / 1000;
+        }
+    }
     if (s_frames % 120 == 0) vmAramReport();
+    vmSlotPeak();
     // R2_WATCH_PTR=<addr>[,<offset>,<len>[,<from seconds>]] (hex): R2_WATCH on what the pointer at addr points to,
     // offset -0x20 len 0x20 by default (the game's heap block header: who corrupts it?)
     if (static const char* wp = getenv("R2_WATCH_PTR"); wp) {
@@ -773,8 +791,14 @@ void viFrameHook() {
 static u32 bootDisc() {
     u8 hdr[0x440];
     if (!discRead(0, hdr, sizeof hdr)) fatal("cannot read the disc header");
-    if (memcmp(hdr, rt::game::kGame.id, 6) != 0)
-        fatal("this is not %s (USA, %s): game ID %.6s", rt::game::kGame.fullTitle, rt::game::kGame.id, (const char*)hdr);
+    if (memcmp(hdr, rt::game::kGame.id, 6) != 0) {
+        // another release of this game (Europe, Japan...): say which, and that it has a build of its own
+        if (const char* rel = rt::game::otherRelease(reinterpret_cast<const char*>(hdr))) {
+            fatal("this is %s of %s (game ID %.6s): this build of %s plays " R2_GAME_RELEASE " (%s) only (each release has a build of its own)",
+                  rel, rt::game::kGame.fullTitle, (const char*)hdr, rt::game::kGame.app, rt::game::kGame.id);
+        }
+        fatal("this is not %s (" R2_GAME_REGION ", %s): game ID %.6s", rt::game::kGame.fullTitle, rt::game::kGame.id, (const char*)hdr);
+    }
     if (hdr[7] != rt::game::kGame.revision)
         fatal("unsupported disc revision %u (rev %u is supported)", hdr[7], unsigned(rt::game::kGame.revision));
     const u32 dolOff = be32(hdr + 0x420), fstOff = be32(hdr + 0x424), fstSize = be32(hdr + 0x428),
@@ -807,7 +831,9 @@ static u32 bootDisc() {
     wr32(0x80000034, bi2Addr);          // arena high: below bi2/FST
     wr32(0x80000038, fstAddr);
     wr32(0x8000003C, fstMax);
-    wr32(0x800000CC, 0);                // video mode: NTSC
+    // video mode: NTSC; the European discs PAL (1), which with the VI already running NTSC timing
+    // (hw.cpp: DCR) makes the game's VIInit pick EURGB60, PAL at 60 Hz (docs/REGIONS.md)
+    wr32(0x800000CC, rt::game::kPal ? 1 : 0);
     wr32(0x800000D0, 0x01000000);       // ARAM size
     wr32(0x800000EC, 0x81800000);       // debug monitor top (none)
     wr32(0x800000F0, kMem1Size);        // simulated memory size
@@ -826,8 +852,8 @@ static u32 bootDisc() {
 // (the newest 30 are kept; redthree.log in the working directory if that folder cannot be made).
 static std::string s_sessionLog;
 
-// The session logs' name: redthree_<date>_<time>.log for Rebel Strike, red_two_... for Rogue Leader
-static std::string logPrefix() { return strcmp(rt::game::kGame.id, "GLRE64") ? "red_two" : "redthree"; }
+// The session logs' name: redthree_<date>_<time>.log
+static std::string logPrefix() { return "redthree"; }
 
 #ifndef _WIN32
 // Linux: the log goes to stderr when it is a terminal or a test run captured it, and otherwise
@@ -1025,11 +1051,17 @@ static std::string androidDisc() {
                     return path;
                 }
                 close(fd);
-                logf("disc", "%s is not %s (USA, %s)%s%s", uri.c_str(), rt::game::kGame.title, rt::game::kGame.id,
+                logf("disc", "%s is not %s (" R2_GAME_REGION ", %s)%s%s", uri.c_str(), rt::game::kGame.title, rt::game::kGame.id,
                      err.empty() ? "" : ": ", err.c_str());
-                if (asked)
+                const char* rel = img ? rt::game::otherRelease(id) : nullptr;
+                if (asked && rel)
                     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, rt::game::kGame.app,
-                                             (std::string("That file is not ") + rt::game::kGame.fullTitle + " (USA, " + rt::game::kGame.id +
+                                             (std::string("That is ") + rel + " of " + rt::game::kGame.fullTitle + ". " + rt::game::kGame.app +
+                                              " only supports " R2_GAME_RELEASE " (" + rt::game::kGame.id + ")" R2_GAME_RELEASE_TAIL ". Choose your " R2_GAME_REGION " disc image.").c_str(),
+                                             nullptr);
+                else if (asked)
+                    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, rt::game::kGame.app,
+                                             (std::string("That file is not ") + rt::game::kGame.fullTitle + " (" R2_GAME_REGION ", " + rt::game::kGame.id +
                                               "). Choose your disc image (.iso, .gcm, .ciso, .rvz or .wia).").c_str(),
                                              nullptr);
             } else {
@@ -1039,7 +1071,7 @@ static std::string androidDisc() {
         if (!asked)
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, rt::game::kGame.app,
                                      (std::string(rt::game::kGame.app) + " needs your own disc image of " + rt::game::kGame.fullTitle +
-                                      " (USA, " + rt::game::kGame.id + ") as .iso, .gcm, .ciso, .rvz or .wia.\n\nChoose it on the next screen; " +
+                                      " (" R2_GAME_REGION ", " + rt::game::kGame.id + ") as .iso, .gcm, .ciso, .rvz or .wia.\n\nChoose it on the next screen; " +
                                       rt::game::kGame.app + " remembers it.").c_str(),
                                      nullptr);
         asked = true;
@@ -1048,6 +1080,60 @@ static std::string androidDisc() {
     }
 }
 #endif
+
+// R2_TEST_AFFINITY=<hex mask> (test only): the process runs on those logical CPUs alone, so a
+// many-core PC can stand in for a 4-thread one (timer-spin A/B). Applied before the first
+// thread starts; the result is logged once logging works (testAffinityLog).
+static std::string s_affinityNote;
+static void testAffinityApply() {
+    const char* e = getenv("R2_TEST_AFFINITY");
+    if (!e || !*e) return;
+    char* end = nullptr;
+    const unsigned long long mask = strtoull(e, &end, 16);
+    char b[160];
+    if (end == e || !mask) {
+        snprintf(b, sizeof b, "R2_TEST_AFFINITY=%s: not a hex CPU mask, ignored", e);
+        s_affinityNote = b;
+        return;
+    }
+#ifdef _WIN32
+    DWORD_PTR proc = 0, sys = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    const bool ok = SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(mask) & sys) != 0;
+    DWORD_PTR now = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &now, &sys);
+    int n = 0;
+    for (DWORD_PTR m = now; m; m &= m - 1) n++;
+    snprintf(b, sizeof b, "R2_TEST_AFFINITY=%llX: %s; process mask now %llX (%d logical CPUs) of system %llX", mask,
+             ok ? "set" : "failed", (unsigned long long)now, n, (unsigned long long)sys);
+    s_affinityNote = b;
+    // which logical CPUs share a physical core (to choose a mask of separate cores)
+    DWORD len = 0;
+    GetLogicalProcessorInformation(nullptr, &len);
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) + 1);
+    if (len && GetLogicalProcessorInformation(info.data(), &len)) {
+        std::string cores = "; cores (logical CPU masks):";
+        for (DWORD i = 0; i < len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION); i++) {
+            if (info[i].Relationship != RelationProcessorCore) continue;
+            snprintf(b, sizeof b, " %llX", (unsigned long long)info[i].ProcessorMask);
+            cores += b;
+        }
+        s_affinityNote += cores;
+    }
+#elif defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n = 0;
+    for (int i = 0; i < 64; i++)
+        if (mask >> i & 1) CPU_SET(i, &set), n++;
+    const bool ok = sched_setaffinity(0, sizeof set, &set) == 0;  // (this thread; later threads inherit it)
+    snprintf(b, sizeof b, "R2_TEST_AFFINITY=%llX: %s (%d logical CPUs; threads started from now on)", mask, ok ? "set" : "failed", n);
+    s_affinityNote = b;
+#else
+    snprintf(b, sizeof b, "R2_TEST_AFFINITY=%llX: not supported on this system, ignored", mask);
+    s_affinityNote = b;
+#endif
+}
 
 int main(int argc, char** argv) {
     using namespace rt;
@@ -1100,6 +1186,7 @@ int main(int argc, char** argv) {
     std::set_terminate([] { onAbort(SIGABRT); });
     SetConsoleCtrlHandler([](DWORD) -> BOOL { quit(0); return TRUE; }, TRUE);  // Ctrl+C / console closed
 #endif
+    testAffinityApply();  // (R2_TEST_AFFINITY, test only; before any thread starts)
     debugInit();
     if (const char* w = getenv("R2_WATCHDOG")) {
         const int secs = atoi(w) > 0 ? atoi(w) : 2;
@@ -1114,6 +1201,10 @@ int main(int argc, char** argv) {
     }
     eventsInit();
     logSessionHeader(argc, argv);
+    if (!s_affinityNote.empty()) logf("main", "%s", s_affinityNote.c_str());
+#ifdef R2_VM_TEST_TWICE
+    logf("main", "R2_VM_TEST_TWICE build (test only): every guest access tests the VM twice (host-MMU gain probe)");
+#endif
     settings::load();  // after eventsInit: logging needs the time base
     // --import-dolphin[=saves,textures,codes]: bring this game's things over from Dolphin, exit
     for (int i = 1; i < argc; i++) {
@@ -1181,6 +1272,7 @@ int main(int argc, char** argv) {
     }
     audio::init();
     hwInit();
+    timeBaseInit();  // the game's clock: the PC's local time, as the console's boot ROM set it
     c.msr = 0x2032;  // FP, IR, DR, RI; interrupts off until the OS enables them
     logf("boot", "%u recompiled functions; jumping to %s", g_funcCount, describeAddr(entry).c_str());
     threadsRun(entry);  // the boot fiber runs the game; this thread only takes save states now

@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <timeapi.h>
 #else
+#include <pthread.h>
 #include <sys/prctl.h>
 #include <time.h>
 #include <condition_variable>
@@ -15,11 +16,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <thread>
 
 #include "runtime.h"
+#include "hw/gx_fifo.h"
 #include "settings.h"
 
 namespace rt {
@@ -125,11 +128,47 @@ void sleepUs(u64 us, bool wakeable) {
 #endif
 
 void raisePending() {
-    g_irqPending = 1;
+    // Sequentially consistent (an xchg on x86, once per wake): ordered after the mail a GP thread
+    // posted just before, against the safepoint's clear-then-check (threads.cpp safepoint).
+    __atomic_store_n(&g_irqPending, 1u, __ATOMIC_SEQ_CST);
     signalGuest();
 }
 
+// R2_TIMER_SPIN_US=<us> (test): how long before an event the timer thread stops sleeping and
+// spins. Waits longer than twice this sleep until <us> before the event, shorter ones are pure
+// spin. Default 150 (sleep when more than 300 us away), the long-standing behavior.
+u64 timerSpinUs() {
+    static const u64 us = [] {
+        const char* e = getenv("R2_TIMER_SPIN_US");
+        if (!e || !*e) return u64(150);
+        char* end = nullptr;
+        const long v = strtol(e, &end, 10);
+        return u64(end != e && v >= 0 ? (v > 5000 ? 5000 : v) : 150);
+    }();
+    return us;
+}
+
+// The timer thread's own CPU time (timerThreadCpuUs), for the perf line and the bench CSV.
+#ifdef _WIN32
+std::atomic<HANDLE> s_timerThread{nullptr};
+#else
+std::atomic<bool> s_timerClockSet{false};
+clockid_t s_timerClock{};
+#endif
+
 void timerThread() {
+#ifdef _WIN32
+    {
+        HANDLE t = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            s_timerThread.store(t, std::memory_order_release);
+    }
+#else
+    if (pthread_getcpuclockid(pthread_self(), &s_timerClock) == 0) s_timerClockSet.store(true, std::memory_order_release);
+#endif
+    const u64 spinUs = timerSpinUs();
+    if (spinUs != 150) logf("events", "R2_TIMER_SPIN_US=%llu: the timer thread sleeps until %llu us before an event, then spins",
+                            (unsigned long long)spinUs, (unsigned long long)spinUs);
     for (;;) {
         const u64 e = s_earliest.load();
         const u64 now = tbNow();
@@ -149,7 +188,7 @@ void timerThread() {
             continue;
         }
         const u64 waitUs = (e - now) * 1000000 / kTbClock;
-        if (waitUs > 300) sleepUs(waitUs - 150, true);  // wake a little early, then spin
+        if (waitUs > 2 * spinUs) sleepUs(waitUs - spinUs, true);  // wake a little early, then spin
         else
             while (tbNow() < e && s_earliest.load() == e) cpuRelax();
     }
@@ -195,11 +234,19 @@ void eventsInit() {
 
 void schedule(int id, u64 at) {
     if (!at) at = 1;
-    std::lock_guard lk(s_mu);
-    s_due[id] = at;
-    const u64 before = s_earliest.load();
-    recomputeEarliest();
-    if (s_earliest.load() < before) wakeTimer();
+    bool dueNow;
+    {
+        std::lock_guard lk(s_mu);
+        s_due[id] = at;
+        const u64 before = s_earliest.load();
+        recomputeEarliest();
+        if (s_earliest.load() < before) wakeTimer();
+        dueNow = at <= tbNow();
+    }
+    // already due: the guest's next safepoint runs it, not the timer thread's next pass (up to
+    // 0.2 ms later; from the Red Two Plus fork) * Ported from Red Two (fee44ce, MIT, Copyright (c)
+    // 2026 fhclimited)
+    if (dueNow) raisePending();
 }
 
 void unschedule(int id) {
@@ -215,6 +262,21 @@ void wakeGuest() { raisePending(); }
 u64 g_idleWaits = 0;  // R2_GX_LOG statistics
 
 u64 tbHostNow() { return tbNow() - s_warp.load(std::memory_order_relaxed); }
+
+u64 timerThreadCpuUs() {
+#ifdef _WIN32
+    HANDLE h = s_timerThread.load(std::memory_order_acquire);
+    FILETIME c, x, k, u;
+    if (!h || !GetThreadTimes(h, &c, &x, &k, &u)) return 0;
+    const u64 t = ((u64(k.dwHighDateTime) << 32) | k.dwLowDateTime) + ((u64(u.dwHighDateTime) << 32) | u.dwLowDateTime);
+    return t / 10;  // (100 ns units)
+#else
+    if (!s_timerClockSet.load(std::memory_order_acquire)) return 0;
+    timespec t;
+    if (clock_gettime(s_timerClock, &t) != 0) return 0;
+    return u64(t.tv_sec) * 1000000ull + u64(t.tv_nsec) / 1000ull;
+#endif
+}
 
 u64 g_warpTb = 0;  // total idle skip (R2_GX_LOG / the session log)
 u64 g_benchViWanted = 0;  // R2_BENCH_UNCAP: when the held retrace would be due (hw.cpp onVi)
@@ -253,6 +315,10 @@ static bool idleSkip(u64 now) {
         // their host-time pace (jumping over those too crashed a menu load: a guest race).
         const u64 w = g_benchViWanted;
         if (!w) return false;
+        // R2_PERF_GPTHREAD=3: not while the GP thread still has work. Jumping to the retrace then
+        // gave the game several retraces a frame and the runs stopped being comparable; the GP's
+        // mail (wakeGuest) ends the wait when it parks.
+        if (gpBusy()) return false;
         const u64 e = s_earliest.load();
         if (e != ~0ull && e < w && s_due[EV_VI] != e) {  // another event first
             // the audio interrupts (AI DMA blocks, the DSP's mixes) come every few ms of guest

@@ -64,7 +64,7 @@ echo "== build (the first one takes 30 minutes or more)"
 bdir="$src/build/deck"; rel=OFF
 [ $release -eq 1 ] && rel=ON
 "$src/tools/build_linux.sh" --disc "$disc" --build-dir "$bdir" \
-    -DR2_GAME=GLRE64 "-DR2_EXTRA_CODE=$rescode" "-DR2_RELEASE=$rel"
+    -DR2_GAME=GLRE64 "-DR2_EXTRA_CODE=$rescode" "-DR2_RELEASE=$rel" -DR2_FLAT_CALLS=ON
 
 echo "== AppImage"
 runtime="$src/build/runtime-x86_64"

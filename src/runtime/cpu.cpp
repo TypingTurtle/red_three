@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <vector>
 
@@ -27,10 +28,38 @@ namespace {
 struct Region {
     u32 base = 0, end = 0;
     std::vector<GuestFn> fns;
+    size_t count = 0;  // functions in it
 };
 std::vector<Region> s_regions;
 std::vector<std::pair<u32, GuestFn>> s_orig;
+#ifdef R2_FLAT_CALLS
+FlatCalls s_flatTables[2] = {};  // the two ranges, whether or not g_flatCalls uses them (the check)
+bool s_flatCheck = false;        // R2_FLAT_CALLS_CHECK=1
+std::atomic<u64> s_flatChecked{0}, s_flatFast{0}, s_flatBad{0};
+#endif
 }  // namespace
+
+#ifdef R2_FLAT_CALLS
+FlatCalls g_flatCalls[2] = {};
+
+// The two regions with the most functions as flat ranges (ctx.h). They point at the regions' own
+// tables, so later replaceFn writes are seen; s_regions is not changed after this.
+static void flatCallsInit() {
+    std::vector<const Region*> by(s_regions.size());
+    for (size_t i = 0; i < s_regions.size(); i++) by[i] = &s_regions[i];
+    std::stable_sort(by.begin(), by.end(), [](const Region* a, const Region* b) { return a->count > b->count; });
+    for (size_t i = 0; i < 2 && i < by.size(); i++)
+        s_flatTables[i] = {by[i]->base, by[i]->end - by[i]->base, const_cast<GuestFn*>(by[i]->fns.data())};
+    const char* e = getenv("R2_FLAT_CALLS");
+    const bool on = !(e && *e == '0');  // (on unless R2_FLAT_CALLS=0)
+    s_flatCheck = envFlag("R2_FLAT_CALLS_CHECK");
+    if (on && !s_flatCheck) memcpy(g_flatCalls, s_flatTables, sizeof g_flatCalls);
+    logf("perf", "R2_FLAT_CALLS: %s; ranges %08X-%08X, %08X-%08X (%zu regions)",
+         s_flatCheck ? "check (every indirect call compares the flat and the region lookups)" : on ? "on" : "off (=0)",
+         s_flatTables[0].base, s_flatTables[0].base + s_flatTables[0].size, s_flatTables[1].base,
+         s_flatTables[1].base + s_flatTables[1].size, s_regions.size());
+}
+#endif
 
 void tableInit() {
     std::vector<FuncEntry> all(g_funcTable, g_funcTable + g_funcCount);
@@ -43,10 +72,14 @@ void tableInit() {
         r.end = all[j - 1].addr + 4;
         r.fns.assign((r.end - r.base) / 4, nullptr);
         for (size_t k = i; k < j; k++) r.fns[(all[k].addr - r.base) / 4] = all[k].fn;
+        r.count = j - i;
         s_regions.push_back(std::move(r));
         i = j;
     }
     for (const FuncEntry* e = g_origTable; e->fn; e++) s_orig.push_back({e->addr, e->fn});
+#ifdef R2_FLAT_CALLS
+    flatCallsInit();
+#endif
 }
 
 GuestFn lookupFn(u32 addr) {
@@ -72,7 +105,32 @@ GuestFn lookupOrig(u32 addr) {
     return nullptr;
 }
 
+#ifdef R2_FLAT_CALLS
+// R2_FLAT_CALLS_CHECK=1: every indirect call comes here (g_flatCalls is empty) and the flat
+// lookup of the same ranges is compared with the region walk; the call itself goes on as always
+static void flatCheck(Ctx& c, u32 addr) {
+    const GuestFn flat = flatLookup(s_flatTables, addr);
+    const GuestFn walk = lookupFn(addr);
+    const u64 n = s_flatChecked.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (flat) s_flatFast.fetch_add(1, std::memory_order_relaxed);
+    if (flat && flat != walk) {  // (none: the call would take dispatchSlow, the default build's path)
+        const u64 bad = s_flatBad.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (bad <= 20)
+            logf("perf", "R2_FLAT_CALLS_CHECK: MISMATCH at %08X (from %s, lr=%08X): flat %p, walk %p", addr,
+                 describeAddr(c.curFn).c_str(), c.lr, (void*)flat, (void*)walk);
+    }
+    if (n >= (1u << 20) && !(n & (n - 1)))  // (at 2^20 calls, then each doubling)
+        logf("perf", "R2_FLAT_CALLS_CHECK: %llu indirect calls, %llu by the flat ranges, %llu mismatches",
+             (unsigned long long)n, (unsigned long long)s_flatFast.load(), (unsigned long long)s_flatBad.load());
+}
+
+// the default build's dispatch (ctx.h's inline dispatch comes here for what the flat ranges do
+// not give)
+void dispatchSlow(Ctx& c, u32 addr) {
+    if (s_flatCheck) [[unlikely]] flatCheck(c, addr);
+#else
 void dispatch(Ctx& c, u32 addr) {
+#endif
     if (GuestFn f = lookupFn(addr)) [[likely]] {
         f(c);
         return;
@@ -184,13 +242,8 @@ HostWrite s_hostWrites[kHostWrites];
 std::atomic<u32> s_hostWritePos{0};
 }  // namespace
 
-#if R2_GAME_GLRE64
 void heapCheckAfterWrite(u32 phys, u32 len, const char* who);  // hle_game_glre64.cpp (R2_HEAP_CHECK=2)
 static const bool heapCheckLevel2 = getenv("R2_HEAP_CHECK") && atoi(getenv("R2_HEAP_CHECK")) >= 2;
-#else
-static void heapCheckAfterWrite(u32, u32, const char*) {}
-static constexpr bool heapCheckLevel2 = false;
-#endif
 
 void heapNoteWrite(u32 phys, u32 len, const char* who) {
     phys &= 0x1FFFFFFFu;
@@ -353,9 +406,7 @@ std::string traceRing(int n) {
 // ---------------------------------------------------------------------------------------
 // Special purpose registers
 // ---------------------------------------------------------------------------------------
-#if R2_GAME_GLRE64
 u32 lockedCacheStoreLimit(u32 mem, u32 bytes);  // hle_game_glre64.cpp
-#endif
 
 namespace {
 u32 s_spr[1024];
@@ -372,9 +423,7 @@ void lockedCacheDma() {
     // MEM_ADDR is physical; LC_ADDR is the locked cache's effective address (0xE00xxxxx).
     u8* lcp = g_base + kLockedCache + (lc & (kLockedCacheSize - 1));
     if ((lc & (kLockedCacheSize - 1)) + bytes > kLockedCacheSize) fatal("locked cache DMA past the cache: lc=%08X len=%u", lc, bytes);
-#if R2_GAME_GLRE64
     if (!load) bytes = lockedCacheStoreLimit(mem, bytes);  // issue #9 (hle_game_glre64.cpp)
-#endif
     if (bytes) {  // (a store the ring clamp drops whole has none left)
         u8* mp = physPtr(mem, bytes);
         if (!mp) fatal("locked cache DMA to unmapped memory %08X (len %u)", mem, bytes);
@@ -433,6 +482,96 @@ u32 mftb(Ctx&, u32 which) {
     const u64 t = tbNow() + s_tbOffset;
     return which == 269 ? u32(t >> 32) : u32(t);
 }
+
+// --- The console's clock --------------------------------------------------------------------
+// A GameCube's boot ROM sets the time base from the real-time clock before the game starts: the
+// local date and time, counted from 2000-01-01 00:00, in time base ticks. The game reads it with
+// OSGetTime (0x80026C84) and OSTicksToCalendarTime (0x80026EFC): Tatooine Training's morning /
+// day / evening / night (0x7F326940), a level's day or night and another's music (0x7F32D504,
+// 0x7F334490), and the memory card's file times. Before this the guest time base started at 0,
+// so the game's clock read midnight, January 1 2000, for the first six hours of every session,
+// and Tatooine Training was always at night.
+// Only the guest's view moves (s_tbOffset: mftb and mfspr 268/269). Frame pacing, events and the
+// decrementer use tbNow() and are unchanged; time base differences (OSGetTick) are the same.
+// Automated runs (R2_INPUT, R2_HEADLESS, R2_BACKGROUND, R2_DETERMINISTIC) without R2_CLOCK are
+// left exactly as before: the offset stays 0 (the clock counts from 2000-01-01 00:00 at the
+// process start) and the EXI real-time clock reads the PC's UTC time (rtcSeconds), so their
+// results do not depend on when they run. R2_CLOCK=HH:MM starts the clock at that time on
+// 2000-01-01 (tests: each time of day); R2_CLOCK=local the PC's clock.
+// For whoever merges this into the experimental line: netplay must count as an automated
+// (deterministic) run here (netplay::active() / deterministic()), or the host must send its
+// start seconds and tatooine_time in SetupInfo (bump kProtocol). Otherwise the two players get
+// different times of day, card file times and the record 0x7F3EBBD4 keeps, and the memory hash
+// reports a desync.
+namespace {
+// days from 1970-01-01 to a date of the (proleptic) Gregorian calendar
+s64 daysFromCivil(s64 y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const s64 era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = unsigned(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + s64(doe) - 719468;
+}
+constexpr s64 kUnix2000 = 946684800;  // 2000-01-01 00:00 in Unix seconds
+bool s_clockAsBefore = false;  // an automated run without R2_CLOCK: offset 0, RTC in UTC
+}  // namespace
+
+void timeBaseInit() {
+    const char* env = getenv("R2_CLOCK");
+    const bool automated = envFlag("R2_BACKGROUND") || envFlag("R2_HEADLESS") || getenv("R2_INPUT") ||
+                           envFlag("R2_DETERMINISTIC");
+    s64 secs = 0;  // local time since 2000-01-01 00:00
+    const char* how = "fixed for an automated run: 2000-01-01 00:00 at start, as before; R2_CLOCK sets it";
+    int hh = 0, mm = 0;
+    if (env && *env && strcmp(env, "local") != 0) {
+        if (sscanf(env, "%d:%d", &hh, &mm) == 2 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+            secs = hh * 3600 + mm * 60;
+            how = "R2_CLOCK";
+        } else {
+            logf("clock", "R2_CLOCK=%s: wants HH:MM or local; the PC's clock is used", env);
+            env = "local";
+        }
+    }
+    if ((env && !strcmp(env, "local")) || (!automated && !(env && *env))) {
+        const time_t now = time(nullptr);
+        tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &now);
+#else
+        localtime_r(&now, &lt);
+#endif
+        // the local date and time read as if it were UTC: what the console's clock holds
+        secs = daysFromCivil(lt.tm_year + 1900, unsigned(lt.tm_mon + 1), unsigned(lt.tm_mday)) * 86400 +
+               lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec - kUnix2000;
+        if (secs < 0) secs = 0;
+        how = "the PC's local time";
+    }
+    if (automated && !(env && *env)) {
+        // as before this change: nothing moved (the clock reads 2000-01-01 00:00 plus the time
+        // since the process started)
+        s_clockAsBefore = true;
+        logf("clock", "the game's clock starts at 2000-01-01 00:00:00 plus the time since start (%s)", how);
+        return;
+    }
+    s_tbOffset = u64(secs) * kTbClock - tbNow();
+    const s64 s = secs % 86400, days = secs / 86400 + kUnix2000 / 86400;
+    // (the date back from the day count, for the log)
+    s64 z = days + 719468;
+    const s64 era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = unsigned(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    const unsigned d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+    const s64 y = s64(yoe) + era * 400 + (m <= 2);
+    logf("clock", "the game's clock starts at %04lld-%02u-%02u %02lld:%02lld:%02lld (%s)", (long long)y, m, d,
+         (long long)(s / 3600), (long long)(s / 60 % 60), (long long)(s % 60), how);
+}
+
+// the game's clock now, in seconds since 2000-01-01 00:00
+u32 guestClockSeconds() { return u32((tbNow() + s_tbOffset) / kTbClock); }
+// the EXI real-time clock: the game's clock; an automated run without R2_CLOCK the PC's UTC time,
+// as before this change
+u32 rtcSeconds() { return s_clockAsBefore ? u32(time(nullptr) - kUnix2000) : guestClockSeconds(); }
 
 extern volatile u32 g_irqLine;
 void mtmsr(Ctx& c, u32 v, u32 pc) {

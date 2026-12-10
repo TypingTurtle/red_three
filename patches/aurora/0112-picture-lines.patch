@@ -1,0 +1,80 @@
+The lines of the picture being drawn can be given with the draws (GX_AURORA_SET_PICTURE_LINES, Red
+Three): the letterbox factor of a letterboxed frame's draws comes from them instead of the last
+display copy's XFB height, which is a frame late at every change. Rebel Strike's first 450-line
+frame after a 304-line cinematic is two copies (226 + 224 lines): its top half was drawn for 304
+lines (the widened camera's y times 304/480: squeezed to 63% of its height) and its bottom half
+for 450, and the picture jumped for a frame; everything drawn before a frame's first copy had the
+old height's factor too. The bridge sends the lines the game's camera was built for (the VI's, or
+while the VI is off those its camera's aspect tells). The presentation still goes by the XFB's
+height. 0 (the default, and R2_LB_FROM_COPY=1 in Red Three): from the copies, as before.
+
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 8324928..7c03e2b 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -107,6 +107,16 @@ extern "C" {
+  */
+ #define GX_AURORA_SET_XFB_SCALE_X 0x003F
+ 
++/**
++ * Red Three: the lines the picture now being drawn is shown at (the video interface's, which the
++ * game's camera was built for), for the letterbox factor of its draws (AuroraSetLetterboxFill).
++ * Without it (0) the draws take it from the last display copy's XFB height, which is a frame
++ * late at a change (a cut to or from a letterboxed cinematic). The presentation still goes by the
++ * XFB's height. Followed by:
++ *   u32 lines (0 = not known: the XFB height of the last display copy, the default)
++ */
++#define GX_AURORA_SET_PICTURE_LINES 0x004D
++
+ /**
+  * Widescreen: orthographic draws that follow take their coordinates as screen positions of the
+  * target as it is (e.g. corners a game projected from 3D with a camera already widened for the
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index e4a89b5..61c066b 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -403,12 +403,18 @@ float widescreen_factor() noexcept {
+ // Letterboxed frames with letterboxFill: how much the presentation stretches them vertically
+ // (the logical frame buffer's height over the XFB's lines), 1 otherwise. Only clearly letterboxed
+ // frames (cinematics at 304 lines, not gameplay's 450).
++// The lines are the picture's being drawn when the game says so (GX_AURORA_SET_PICTURE_LINES, Red
++// Three: the VI's, which its camera was built for), else the last display copy's XFB height. That
++// one is a frame late at a change: Rebel Strike's first 450-line frame after a cinematic had its
++// top half (copied first, 226 lines) drawn for 304 lines (squeezed to 63% of its height) and its
++// bottom half for 450.
+ float letterbox_factor() noexcept {
+   if (!g_gxState.letterboxFill || g_gxState.xfbHeight == 0) {
+     return 1.f;
+   }
+   const float logicalHeight = static_cast<float>(logical_fb_size().y);
+-  const float lines = static_cast<float>(g_gxState.xfbHeight);
++  const float lines =
++      static_cast<float>(g_gxState.pictureLines != 0 ? g_gxState.pictureLines : g_gxState.xfbHeight);
+   return lines < logicalHeight * 0.85f ? logicalHeight / lines : 1.f;
+ }
+ 
+@@ -1654,6 +1660,12 @@ void handle_aurora(ByteReader& reader) noexcept {
+   } else if (subCmd == GX_AURORA_LOAD_DISP_COPY_DST) {
+     g_gxState.dispCopyDstY = reader.read<s32>();
+     g_gxState.xfbHeight = reader.read<u32>();
++  } else if (subCmd == GX_AURORA_SET_PICTURE_LINES) {
++    const u32 lines = reader.read<u32>();
++    if (lines != g_gxState.pictureLines) {
++      g_gxState.pictureLines = lines;
++      g_gxState.dirty |= DirtyUniform; // (the next draw decides its scales again)
++    }
+   } else if (subCmd == GX_AURORA_SET_XFB_SCALE_X) {
+     const f32 scale = reader.read<f32>();
+     g_gxState.xfbScaleX = std::isfinite(scale) && scale > 0.f ? scale : 1.f;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index e0fb1b1..00154f5 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -483,6 +483,7 @@ struct GXState {
+   gfx::ClipRect dispCopySrc{0, 0, 640, 480};
+   s32 dispCopyDstY = 0; // GX_AURORA_LOAD_DISP_COPY_DST: line within the XFB
+   u32 xfbHeight = 0;    // XFB height in logical lines (0 = the copy alone)
++  u32 pictureLines = 0; // GX_AURORA_SET_PICTURE_LINES: lines of the picture being drawn (0 = xfbHeight's)
+   f32 xfbScaleX = 1.f;  // GX_AURORA_SET_XFB_SCALE_X: the VI's horizontal scaling of the XFB
+ 
+   // Cache state

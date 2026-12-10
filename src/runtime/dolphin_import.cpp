@@ -293,11 +293,13 @@ void scanRawCard(DolphinScan& s, const fs::path& file, const std::string& label)
         if (isOurs(g.data())) addSave(s, std::move(g), label, file);
 }
 
-// "...\MemoryCardA.raw" -> also "...\MemoryCardA.USA.raw" (Dolphin adds the region)
+// "...\MemoryCardA.raw" -> also "...\MemoryCardA.USA.raw" (Dolphin adds the region: EUR for the
+// European discs, R2_GAME_DOLPHIN_REGION)
 std::vector<fs::path> rawCardNames(const fs::path& p) {
     std::vector<fs::path> v{p};
     const std::string stem = str(p.stem());
-    if (lower(stem).find(".usa") == std::string::npos) v.push_back(p.parent_path() / u8p(stem + ".USA" + str(p.extension())));
+    if (lower(stem).find("." R2_GAME_DOLPHIN_REGION_LC) == std::string::npos)
+        v.push_back(p.parent_path() / u8p(stem + "." R2_GAME_DOLPHIN_REGION + str(p.extension())));
     return v;
 }
 
@@ -311,7 +313,7 @@ void scanUserDir(DolphinScan& s, const fs::path& user) {
     for (int slot = 0; slot < 2; slot++) {
         const char letter = char('A' + slot);
         const std::string slotName = std::string("Card ") + letter;
-        std::vector<fs::path> gciDirs{user / "GC" / "USA" / slotName};
+        std::vector<fs::path> gciDirs{user / "GC" / R2_GAME_DOLPHIN_REGION / slotName};
         const std::string gciOverride = get(slot ? "Core.GCIFolderBPath" : "Core.GCIFolderAPath");
         if (!gciOverride.empty()) gciDirs.push_back(u8p(gciOverride));
         for (const auto& d : gciDirs) scanGciFolder(s, d, "Dolphin's card " + std::string(1, letter));

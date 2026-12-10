@@ -1,0 +1,3 @@
+# Executable layout of GLRP64 (Star Wars: Rebel Strike, Europe), found by tools/region_map.py
+# (see config/GLRE64/layout.txt). The packed image unpacks to text 0x7F200000-0x7F667554.
+embedded_zlib 80200000

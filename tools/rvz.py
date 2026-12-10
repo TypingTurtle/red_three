@@ -82,8 +82,10 @@ class LFG:
         self._bytes = None
 
     def _block(self):
+        # Disc junk takes byte 1 of each word from bits 18-25, not 16-23 (Dolphin: "shift by
+        # 18 instead of 16"); the change is linear, so it is applied on output.
         if self._bytes is None:
-            self._bytes = struct.pack(">521I", *self.buf)
+            self._bytes = struct.pack(">521I", *[(x & 0xFF00FFFF) | ((x >> 2) & 0x00FF0000) for x in self.buf])
         return self._bytes
 
     def skip(self, n):

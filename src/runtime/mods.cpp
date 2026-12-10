@@ -27,6 +27,7 @@
 #include <filesystem>
 
 #include "runtime.h"
+#include "hw/gx_fifo.h"
 #include "settings.h"
 
 // Aurora internals (lib/gx/texture.hpp, which needs Aurora's private include paths): the same
@@ -336,6 +337,29 @@ std::vector<std::string> packFolders(const std::string& root) {
         if (std::distance(rel.begin(), rel.end()) < 2) continue;  // a marker in the root itself
         add(r / *rel.begin());
     }
+    // None for this release: another release's pack, if this one takes them (game.h,
+    // kPackFallbackId: a Japanese build, the USA packs). Folders first, then markers, as above.
+    if constexpr (game::kPackFallbackPrefix != nullptr) {
+        if (out.empty()) {
+            if (fs::is_directory(r / game::kPackFallbackId, ec)) add(r / game::kPackFallbackId);
+            else if (fs::is_directory(r / game::kPackFallbackPrefix, ec)) add(r / game::kPackFallbackPrefix);
+            for (fs::recursive_directory_iterator it(r, fs::directory_options::skip_permission_denied, ec), end; it != end;
+                 it.increment(ec)) {
+                if (ec) break;
+                if (!it->is_regular_file(ec)) continue;
+                const std::string name = str(it->path().filename());
+                if (!ieq(name, (std::string(game::kPackFallbackId) + ".txt").c_str()) &&
+                    !ieq(name, (std::string(game::kPackFallbackPrefix) + ".txt").c_str()))
+                    continue;
+                const fs::path rel = it->path().lexically_relative(r);
+                if (std::distance(rel.begin(), rel.end()) < 2) continue;
+                add(r / *rel.begin());
+            }
+            if (!out.empty())
+                logf("mods", "textures: no %s or %s pack in %s; using the %s pack(s) found there (they replace the textures this release shares with it)",
+                     game::kGame.id, game::kGame.prefix, root.c_str(), game::kPackFallbackId);
+        }
+    }
     return out;
 }
 
@@ -352,6 +376,12 @@ FolderKind textureFolderKind(const std::string& dir, std::string* packDir) {
     if (ieq(name, game::kGame.id) || ieq(name, game::kGame.prefix)) return found(p, FolderKind::Pack);
     if (fs::is_directory(p / game::kGame.id, ec)) return found(p / game::kGame.id, FolderKind::HoldsPack);
     if (fs::is_directory(p / game::kGame.prefix, ec)) return found(p / game::kGame.prefix, FolderKind::HoldsPack);
+    if constexpr (game::kPackFallbackPrefix != nullptr) {  // another release's pack (packFolders)
+        if (ieq(name, game::kPackFallbackId) || ieq(name, game::kPackFallbackPrefix)) return found(p, FolderKind::Pack);
+        if (fs::is_directory(p / game::kPackFallbackId, ec)) return found(p / game::kPackFallbackId, FolderKind::HoldsPack);
+        if (fs::is_directory(p / game::kPackFallbackPrefix, ec))
+            return found(p / game::kPackFallbackPrefix, FolderKind::HoldsPack);
+    }
     return found(p, FolderKind::Other);
 }
 
@@ -372,6 +402,8 @@ void setTexturesEnabled(bool on) {
 // floor: the packs' 0 while the button prompts (1000) stay; nothing is unloaded and prefetched
 // textures stay in memory. With custom textures off in the settings it turns them on (loads).
 std::string toggleTexturesShown() {
+    GpBracket own;  // (the hotkey changes what the bridge reads)
+    gpAssertOwner("toggleTexturesShown");
     if (!s_aurora) return "TEXTURE PACKS: NOT AVAILABLE";
     settings::Settings& s = settings::get();
     if (!s.customTextures) {

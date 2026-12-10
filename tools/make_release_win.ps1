@@ -1,7 +1,12 @@
 # Packs a Windows build into a zip: the program, its symbols (crash call stacks in the session
 # logs), the DLLs next to it, the license and a short readme.
-#   powershell -ExecutionPolicy Bypass -File tools\make_release_win.ps1 [-BuildDir build\windows] [-Out build\RedTwo-windows-x64.zip]
-# Which port it packs (Red Two or Red Three) follows the build folder's R2_GAME.
+#   powershell -ExecutionPolicy Bypass -File tools\make_release_win.ps1 [-BuildDir build\windows] [-Out build\RedThree-windows-x64.zip]
+# The build folder must be a Rebel Strike build (R2_GAME=GLRE64, or GLRP64/GLRF64/GLRD64/GWXJ13 for
+# the other releases: RedThree-GLRP64-WindowsPC.zip).
+# Only the USA zip's name may end in "-windows-x64.zip": the updater of 0.3.1 and before takes the
+# last asset of a release whose name ends that way, and another release's build does not accept the
+# USA disc. The other names also avoid the words RecompLauncher reads as Windows or x64, so it never
+# gives a USA copy another release's zip (src/runtime/update_asset.h says why, and has the names).
 # The program holds the recompiled game: the zip is for the person whose disc it was built from.
 param(
     [string]$BuildDir = "",
@@ -11,13 +16,27 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) { $BuildDir = Join-Path $root "build\windows" }
 $cache = Join-Path $BuildDir "CMakeCache.txt"
-$red3 = Select-String -Path $cache -Pattern '^R2_GAME:[A-Z]*=GLRE64' -Quiet
-if ($red3) { $App = "Red Three"; $Exe = "red_three"; $Zip = "RedThree" } else { $App = "Red Two"; $Exe = "red_two"; $Zip = "RedTwo" }
-if (-not $Out) { $Out = Join-Path $root "build\$Zip-windows-x64.zip" }
+$game = ""
+$m = Select-String -Path $cache -Pattern '^R2_GAME:[A-Z]*=([A-Z0-9]+)'
+if ($m) { $game = $m.Matches[0].Groups[1].Value }
+$regions = @{ GLRE64 = "USA"; GLRP64 = "Europe"; GLRF64 = "France"; GLRD64 = "Germany"; GWXJ13 = "Japan" }
+if (-not $regions.ContainsKey($game)) {
+    throw "$BuildDir is not a Rebel Strike build (R2_GAME=GLRE64, GLRP64, GLRF64, GLRD64 or GWXJ13): R2_GAME=$game"
+}
+$Region = $regions[$game]
+$App = "Red Three"; $Exe = "red_three"; $Zip = if ($game -eq "GLRE64") { "RedThree-windows-x64" } else { "RedThree-$game-WindowsPC" }
+if (-not $Out) { $Out = Join-Path $root "build\$Zip.zip" }
 # Downloads install newer releases themselves (update.cpp) only when built with -DR2_RELEASE=ON
 # (powershell -File tools\build.ps1 -BuildDir build\release-win -Configure -CMakeArgs -DR2_RELEASE=ON).
 if (-not (Select-String -Path $cache -Pattern '^R2_RELEASE:BOOL=ON' -Quiet)) {
     throw "$BuildDir is not a release build (-DR2_RELEASE=ON): its downloads could not update themselves"
+}
+# A Windows release is profile-optimized (cmake/r2_lto_pgo.cmake R2_PGO_AUTO): a build that ended up without its
+# profile (e.g. a clang of another version than the profiles') is refused unless PGO was turned off on purpose
+$pgoOff = Select-String -Path $cache -Pattern '^R2_PGO_AUTO:BOOL=OFF' -Quiet
+$pgo = Select-String -Path $cache -Pattern '^R2_PGO_APPLIED:INTERNAL=(.+)$'
+if (-not $pgo -and -not $pgoOff) {
+    throw "$BuildDir has no PGO profile (see the R2_PGO_AUTO message when it was configured): configure it again with a matching clang, or -DR2_PGO_AUTO=OFF to release without"
 }
 $stage = Join-Path $root "build\release-windows\$App"
 if (Test-Path (Split-Path $stage)) { Remove-Item -Recurse -Force (Split-Path $stage) }
@@ -51,7 +70,7 @@ foreach ($dll in "msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll",
 "Visual C++ runtime {0} ({1})" -f $redist.Name, (Split-Path -Leaf $crt)
 
 # Portable: settings, the memory card, save states, logs, the shader cache, texture packs and
-# codes go into user\ next to red_two.exe (mods.cpp portableDir), so the folder can live anywhere
+# codes go into user\ next to red_three.exe (mods.cpp portableDir), so the folder can live anywhere
 New-Item -ItemType Directory -Force (Join-Path $stage "user") | Out-Null
 @"
 $App keeps everything of yours in this folder: settings.ini, input.json (controls), saves\ (the
@@ -62,8 +81,14 @@ $App folder and it comes along.
 Updating: unzip the new version, then copy this folder over the new one's.
 "@ | Set-Content -Encoding utf8 (Join-Path $stage "user\README.txt")
 Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE.txt")
-# RecompLauncher's profile at the top of the zip, next to the program (Red Three's)
-if ($red3) { Copy-Item (Join-Path $root "recomplauncher.json") $stage }
+# RecompLauncher's profile at the top of the zip, next to the program (Red Three's). Another
+# release's build folder has its own (CMakeLists.txt writes it: that disc's ID and name).
+$rl = Join-Path $BuildDir "recomplauncher.json"
+if ($game -eq "GLRE64" -or -not (Test-Path $rl)) {
+    if ($game -ne "GLRE64") { throw "$BuildDir has no recomplauncher.json of its own (configure it again): the repository's is the USA release's" }
+    $rl = Join-Path $root "recomplauncher.json"
+}
+Copy-Item $rl $stage
 # The starter shader list (tools\make_shader_seed.py): Aurora merges it into the player's shader
 # cache at every start, so a new install compiles those shaders before the game begins.
 $seed = Join-Path $root "build\initial_pipeline_cache.db"
@@ -71,7 +96,6 @@ if (Test-Path $seed) { Copy-Item $seed $stage }
 else { Write-Warning "no build\initial_pipeline_cache.db: the zip has no starter shader list (python tools\make_shader_seed.py)" }
 python (Join-Path $root "tools\third_party_notices.py") $BuildDir (Join-Path $stage "THIRD_PARTY_NOTICES.txt")
 if ($LASTEXITCODE) { throw "third_party_notices.py failed" }
-if ($red3) {
 @"
 Red Three - Star Wars: Rogue Squadron III - Rebel Strike, recompiled for PC
 https://github.com/TypingTurtle/red_three
@@ -81,7 +105,7 @@ Requirements
   with Direct3D 12 or Vulkan.
 
 Your own disc image
-  Red Three needs your Rebel Strike disc (USA, GLRE64) as .iso, .gcm, .rvz or .wia. Start
+  Red Three needs your Rebel Strike disc ($Region, $game) as .iso, .gcm, .rvz or .wia. Start
   red_three.exe and choose it on the launcher's disc page; it remembers it. One next to
   red_three.exe is found by itself.
 
@@ -96,34 +120,6 @@ Where things are
 Known issues: https://github.com/TypingTurtle/red_three/blob/main/docs/KNOWN_ISSUES.md
   The Microsoft Visual C++ runtime DLLs come with it: nothing to install.
 "@ | Set-Content -Encoding utf8 (Join-Path $stage "README.txt")
-} else {
-@"
-Red Two - Star Wars: Rogue Squadron II - Rogue Leader, recompiled for PC
-
-Requirements
-  64-bit Windows 10 or 11, a CPU with AVX2 (Intel Haswell / AMD Zen or newer), a graphics card
-  with Direct3D 12 or Vulkan.
-
-Your own disc image
-  Red Two needs your Rogue Leader disc (USA, GSWE64, revision 0) as .iso, .gcm, .ciso, .rvz or .wia
-  (Dolphin's formats), wherever it is: start red_two.exe and choose it on the launcher's disc
-  page (type or paste its path, the file dialog, or the built-in browser). Red Two remembers
-  it. One next to red_two.exe is found by itself; --disc "<path>" overrides for one start.
-
-Playing
-  F1 or the controller's Back/View button opens the menu: display, controls, cheats and the
-  game's passcode unlocks, RetroAchievements (log in on the ACHIEVEMENTS page), mods, reset
-  and quit (first page). Save states: Back + RB / Back + LB (F5 / F8).
-
-Where things are (portable: everything stays in this folder)
-  user\ next to red_two.exe: settings, the memory card (user\saves\GSWE64_A.raw; Dolphin and
-  Nintendont .raw cards of any size work there), save states, session logs, the shader cache,
-  texture packs (user\textures\GSWE64\) and codes. Coming from 1.0, the first start copies your
-  settings and controls into it, and the memory card if you unzipped over the old folder (else
-  copy its saves\GSWE64_A.raw to user\saves\); the old files stay where they were.
-  The Microsoft Visual C++ runtime DLLs come with it: nothing to install.
-"@ | Set-Content -Encoding utf8 (Join-Path $stage "README.txt")
-}
 
 New-Item -ItemType Directory -Force (Split-Path -Parent ([IO.Path]::GetFullPath($Out))) | Out-Null
 if (Test-Path $Out) { Remove-Item -Force $Out }

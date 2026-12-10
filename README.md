@@ -2,7 +2,8 @@
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-Red Three runs **Star Wars: Rogue Squadron III – Rebel Strike** (GameCube, USA) natively on PC.
+Red Three runs **Star Wars: Rogue Squadron III – Rebel Strike** (GameCube: USA, Europe, France,
+Germany and Japan) natively on PC.
 It's a static recompilation: when you build it, the game's machine code is translated from your
 own disc into C++ and compiled into a Windows or Linux program.
 
@@ -27,8 +28,11 @@ sound, saves to a memory card, and runs missions at 60 fps, including two-player
   view. HUD pieces move to the screen's corners, targeting reticles stay on their targets and HUD
   flashes stay on their HUD pieces.
 - **Hold B** for a second to skip a cutscene or movie, also ones the game itself won't let you
-  skip yet, including the opening.
-- **Two-player split screen** (co-op and versus) in widescreen.
+  skip yet, including the opening. A skipped cutscene cuts straight to what comes next.
+- **Two-player split screen** (co-op and versus) in widescreen, with each player's own stick
+  and trigger settings.
+- **European and Japanese discs**: each builds as its own release. The European discs start at
+  60 Hz (the game's own 50 Hz option still works) and have a Language setting.
 - **Cheats tab**: every Rebel Strike passcode as an on/off switch, kept in the game's save as if
   entered in Options > Passcodes; they can be set in the launcher before the game starts.
 - **High resolution** up to 4K, with anti-aliasing and anisotropic filtering.
@@ -57,8 +61,9 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
 
 ## What you need
 
-- Your own copy of Rebel Strike, USA version (`GLRE64`), as `.iso`, `.gcm`, `.ciso`, `.rvz` or `.wia`.
-  This repository contains no game code or data.
+- Your own copy of Rebel Strike as `.iso`, `.gcm`, `.ciso`, `.rvz` or `.wia`: USA (`GLRE64`),
+  Europe (`GLRP64`), France (`GLRF64`), Germany (`GLRD64`) or Japan (`GWXJ13`). This repository
+  contains no game code or data.
 - Python 3.
 - **Windows:** Visual Studio 2022 Build Tools with the C++ workload and its Clang tools, CMake
   3.25 or newer, Ninja.
@@ -97,14 +102,15 @@ Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
    tools/build_linux.sh --disc "<path to your disc image>" --build-dir build/rs -DR2_GAME=GLRE64 -DR2_EXTRA_CODE=<full path to rescode>
    ```
 
+   For another release, put its ID in `-DR2_GAME=` (`GLRP64`, `GLRF64`, `GLRD64` or `GWXJ13`) and
+   use a build folder of its own; details in [docs/REGIONS.md](docs/REGIONS.md).
+
    The first build takes 30 minutes or more. Later builds only rebuild what changed.
 
 4. Run `build\rs\red_three.exe` (Windows) or `build/rs/red_three` (Linux). The launcher asks for
    your disc image the first time.
 
 The C++ a build generates from your disc goes into `build/`. Don't commit or share it.
-
-Without `-DR2_GAME=GLRE64` you get Red Two for Rogue Leader instead.
 
 ### Steam Deck
 
@@ -135,7 +141,8 @@ Settings are in the launcher and in the in-game menu (F1).
   Controls page.
 - **Keyboard:** WASD or the arrow keys fly, Space is A, Left Shift is B, E is X, Q is Y, R is Z,
   1 and 2 are the L and R triggers, Enter is Start, T/F/G/H are the D-pad and I/J/K/L the C-stick.
-- **Co-op and versus:** plug in a second controller and it plays player 2. To use the keyboard
+- **Co-op and versus:** plug in a second controller and it plays player 2. The Controls page
+  edits one player at a time (stick feel and trigger clicks each). To use the keyboard
   for player 2 instead, set Controls → Multiplayer → Player 2 to "Keyboard"; one controller and
   a keyboard is then enough for two players.
 - **Graphics:** internal resolution, anti-aliasing and anisotropic filtering are on the Display
@@ -191,4 +198,6 @@ Taken from other projects after Red Three forked, with thanks:
     (water reflections, Red Two issue #60, `d88b057`).
   - CISO disc images (`09a328c`, rengar).
   - Faster float loads, and "Full CPU speed" on SteamOS (`fdee314`).
+  - Audio catch-up after a slow frame, so sound isn't dropped (issue #21; `fee44ce`, from the
+    Red Two Plus fork).
 

@@ -35,7 +35,7 @@ void printHostStack(FILE* f, int skip);  // main.cpp: the host call stack, symbo
 
 // --- memory ---------------------------------------------------------------------------
 constexpr u32 kMem1Size = 0x01800000;
-constexpr u32 kVmBase = 0x7E000000, kVmSize = 0x02000000;
+constexpr u32 kVmBase = kVmStart, kVmSize = kVmLen;  // the VM region: ctx.h, from game_addr.h
 constexpr u32 kLockedCache = 0xE0000000, kLockedCacheSize = 0x4000;
 // The port's own guest memory, past the end of MEM1 in the BAT window (no game code addresses
 // it): enlarged copies of tables the game sizes for its 4:3 view (hle_game.cpp, port tables).
@@ -57,6 +57,9 @@ u8* physPtr(u32 phys, u32 len);
 void vmFlushAll();
 void vmSetSdr1(u32 v);
 void vmAramReport();  // R2_VM_SLOTS: the game's ARAM swap slots
+void vmSlotPeak();    // R2_VM_PEAK=1: the most ARAM swap slots in use, every 30 s (main.cpp: each frame)
+void vmStatsFrame();          // R2_VM_STATS=1: per presented frame (profiler.cpp)
+std::string vmStatsText();    // R2_VM_STATS=1: ", VM per frame ..." for the 30 s perf line ("" off)
 // whether the page holding a is in the game's page table now (an access there cannot fault)
 bool vmMapped(u32 a);
 
@@ -69,6 +72,7 @@ void interpret(Ctx& c, u32 addr);  // interp.cpp: code with no recompiled functi
 GuestFn lookupExtra(u32 addr);      // interp.cpp: recompiled resource code the game copied to addr
 bool runExtra(Ctx& c, u32 addr);    // runs it there (relocation base: addr); false: none
 void profilerStart();  // profiler.cpp: R2_PROFILE=<seconds> (call on the guest's host thread)
+void profilerGpThread();  // profiler.cpp: called on the GP thread as it starts (R2_PROFILE_THREAD=gp|both)
 // profiler.cpp, always on: stall reports (no frame for 250 ms: where the game thread is) and a
 // perf line every 30 s. diagStart on the guest's host thread; diagFramePresented per frame.
 void diagStart();
@@ -79,8 +83,14 @@ extern u64 g_idleTb;  // time the guest's host thread waited for the next event 
 // --- time and events ------------------------------------------------------------------
 constexpr u64 kBusClock = 162000000, kCpuClock = 486000000, kTbClock = kBusClock / 4;
 u64 tbNow();
+// The game's clock (cpu.cpp): the guest time base set from the PC's local time at boot, as a
+// GameCube's boot ROM sets it from its real-time clock; R2_CLOCK=HH:MM / local (tests)
+void timeBaseInit();
+u32 guestClockSeconds();  // the game's clock now: seconds since 2000-01-01 00:00 (local time)
+u32 rtcSeconds();         // what the EXI real-time clock reads (hw.cpp)
 extern u64 g_warpTb;  // total idle skip (events.cpp)
 u64 tbHostNow();  // the host's clock in time base units (tbNow less any idle skip, events.cpp)                       // guest time base (40.5 MHz)
+u64 timerThreadCpuUs();  // events.cpp: CPU time the event timer thread has used, in us (0: not known)
 void schedule(int id, u64 atTb);   // (re)arm event id at time base value
 void unschedule(int id);
 bool scheduled(int id);
@@ -159,7 +169,11 @@ u32 viXfbLines();          // lines the VI scans out (304 for letterboxed cinema
 void setAudioSpeed(double speed, bool mute);  // hw.cpp: AI (audio) clock speed-up, output muted
 void setDvdBoost(double boost);               // hw.cpp: disc reads that much faster
 bool cinematicSkip();                         // hle_game.cpp: a cinematic is being skipped
+std::string aiClockText();  // hw.cpp: perf lines - how late audio blocks came, blocks skipped (since the last call)
+bool aiCatchUpPending();  // hw.cpp: an audio (AI) block is due and MusyX may take it (threads.cpp safepoint)
+bool aiCatchUpStep();     // hw.cpp: start that block now if MusyX is ready for it
 float cinematicHoldProgress();                // hle_game.cpp: 0-1 while B is held to skip one (0: not held)
+bool moviePlaying();                          // hle_game_glre64.cpp: a movie is streaming
 extern u16 g_injectButtons;                   // input.cpp: pressed on port 1 for the game (the cinematic skip)
 void hleFrame();                              // hle_game.cpp: once per guest frame (viFrameHook)
 void hleInit();                               // hle_game.cpp: once, after the function table is built
@@ -168,6 +182,17 @@ void setGameAspect(double aspect);  // hle_game.cpp: the game's camera aspect (w
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines, u32 linesIfOff = 0);  // (linesIfOff: the height to assume while the VI shows nothing)
 float viXfbScaleX();  // hw.cpp: the VI's horizontal scaling of the XFB (1: none)
 std::string viDescribe();  // hw.cpp: the VI registers that place the picture (for logs)
+// hw.cpp: what the GX bridge reads of the VI (and the cinematic skip) while it executes, taken by
+// the game thread at a kick (R2_PERF_GPTHREAD=2 and up: the bridge runs on the GP thread)
+struct ViSnap {
+    u32 lines = 0;        // viXfbLines
+    float scaleX = 1.f;   // viXfbScaleX
+    u32 top[2] = {};      // the frame buffers viLocateCopy looks in
+    u32 retraces = 0;     // viRetraceCount
+    bool skip = false;    // cinematicSkip
+};
+void viSnapshot(ViSnap& s);
+bool viLocateCopy(const ViSnap& vi, u32 dest, u32 strideBytes, u32& line, u32& lines, u32 linesIfOff = 0);
 // hw.cpp: memory card images (the save importer, dolphin_import.cpp)
 std::string cardImagePath(int slot);                       // the image file of slot A
 bool cardCurrentImage(int slot, std::vector<u8>& out);     // the inserted card (false: none yet)
@@ -208,6 +233,8 @@ void touchDraw();
 bool touchApply(void* padStatus);
 void setHudAnchoring(bool on);  // gfx/menu.cpp: widescreen HUD pieces at the screen edges (in flight)
 u32 lastFrameDraws();  // gfx/gx_bridge.cpp: draws in the last presented frame (a movie: one or two)
+void notePictureLines(u32 lines);  // gfx/gx_bridge.cpp: the lines of the picture a camera was just built for (Aurora's letterbox factor; game thread)
+float movieCenterAbove();  // gfx/gx_bridge.cpp: a movie is shown at 16:9 in windows wider than this (0: none)
 u32 widenedAspects(float* out, u32& count);  // gfx/menu.cpp: the list (at most 8) and its generation
 u32 widenedAspectsGen();
 void noteWidenedAspect(float aspect, bool deferred = false);  // gfx/menu.cpp: a projection aspect a camera was widened to (deferred: Aurora gets it at the next frame boundary; for game-thread hooks mid-frame)
@@ -223,14 +250,16 @@ void rumble(int chan, u32 cmd);  // SI motor bits: 0 stop, 1 rumble, 2 hard stop
 bool isPlayStation(int sdlGamepadType);  // an SDL_GamepadType of a PS3 / PS4 / PS5 controller
 bool port1PlayStation();  // port 1's controller is a PlayStation one (as of the last poll; button prompts)
 // the settings' deadzone (round, rescaled) and sensitivity of the control stick or the C-stick; -1..1
-void shapeStick(float& x, float& y, bool mainStick);
+void shapeStick(float& x, float& y, bool mainStick, int port = 0);  // port: whose settings (0-based)
 // The control stick (-1..1, as the controller reports it) as the game gets it: raw PADStatus
 // values, which the game's own PADClamp then takes 15 off and limits to 72 (stick menu meter: the
 // turn / pitch rate that gives in flight, 0..1 of the craft's maximum, in rateX / rateY).
-void mainStickToGame(float x, float y, s8& rawX, s8& rawY, float* rateX = nullptr, float* rateY = nullptr);
+// shaped false: x, y are taken as they are (a flight stick: its own deadzone, no sensitivity); port: whose settings (0-based)
+void mainStickToGame(float x, float y, s8& rawX, s8& rawY, float* rateX = nullptr, float* rateY = nullptr, bool shaped = true,
+                     int port = 0);
 // The C-stick likewise (PADClamp: 15 off, at most 59, 31 each on the diagonal); gameX / gameY: the
 // fraction of its range the game reads (stick menu meter).
-void cStickToGame(float x, float y, s8& rawX, s8& rawY, float* gameX = nullptr, float* gameY = nullptr);
+void cStickToGame(float x, float y, s8& rawX, s8& rawY, float* gameX = nullptr, float* gameY = nullptr, int port = 0);
 // Port 1's triggers for the menu's trigger meter: how far each is pulled (0..1, from SDL), what
 // the game gets (analog 0..255 after the travel curve; the click bit) and where the click sits on
 // the travel (0: not on the trigger - the bumpers have it). 1: read; 0: no controller on port 1;
@@ -241,7 +270,7 @@ struct TriggerView {
     bool click[2];
     float clickAt[2];
 };
-int port1Triggers(TriggerView& v);
+int portTriggers(TriggerView& v, int port = 0);  // port 0 or 1 (player 1 or 2)
 // The game thread may call SDL's controller API while this is held. Not held: the input thread
 // is updating the controllers, maybe a device scan of seconds - use the previous state instead.
 class JoystickAccess {

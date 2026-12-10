@@ -10,6 +10,14 @@ struct PADStatus;
 
 namespace rt::gyro {
 
+// Gyro aiming is hidden in Red Three. Its only "the craft flies" signal (setFlight, called from
+// Rogue Leader's hle_game code) left with that code in 6c737bdb7, so nothing turns it on and it
+// can never steer. Unless R2_GYRO=1 is set, the menu shows no gyro rows, settings.ini gets no
+// gyro keys (old ones are still read, silently), and input.cpp neither registers the sensor layer
+// nor calls apply (no sensors opened, no gyro log lines). The code stays to be revived: it needs a
+// setFlight caller in hle_game_glre64.cpp first.
+bool enabled();
+
 void init();  // with Aurora's pads: registers the input layer that collects sensor samples
 // once per retrace from input::poll, after PADRead: adds the gyro to port 1's main stick.
 // joy: the input thread's controller lock is held (SDL's controller API may be called)

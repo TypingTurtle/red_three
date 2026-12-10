@@ -1,8 +1,9 @@
 // In-app updates: see update.h.
 //
 // The check: GitHub's API for the repository's latest release (drafts and pre-releases are never
-// "latest"), its tag (v1.3) against this build's version, and its assets: the Windows zip
-// (*-windows-x64.zip) or the AppImage (*-x86_64.AppImage), and SHA256SUMS.txt.
+// "latest"), its tag (v1.3) against this build's version, and its assets: this build's own
+// Windows zip or AppImage, by its exact name (update_asset.h: one per disc release, all in the
+// same GitHub release), and SHA256SUMS.txt.
 //
 // The install, on a worker thread:
 // - Windows: the zip goes to <program folder>\update\, is checked, and every file in it except
@@ -39,6 +40,7 @@
 #include "mods.h"
 #include "settings.h"
 #include "game.h"
+#include "update_asset.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -53,6 +55,7 @@
 #endif
 
 namespace fs = std::filesystem;
+namespace ua = rt::update::asset;  // (a local "asset" is the file's name)
 
 namespace rt::update {
 namespace {
@@ -80,11 +83,14 @@ std::string text(const fs::path& p) {
     return std::string(s.begin(), s.end());
 }
 
-std::string userAgent() {
+// the app's name without spaces: "RedTwo", "RedThree" (user agent, download names)
+std::string appToken() {
     std::string a = game::kGame.app;
-    a.erase(std::remove(a.begin(), a.end(), ' '), a.end());  // "RedTwo", "RedThree"
-    return a + "/" + version();
+    a.erase(std::remove(a.begin(), a.end(), ' '), a.end());
+    return a;
 }
+
+std::string userAgent() { return appToken() + "/" + version(); }
 
 // "v1.2.3-rc" -> {1, 2, 3}
 std::vector<int> parseVersion(std::string v) {
@@ -106,11 +112,6 @@ bool newer(const std::string& a, const std::string& b) {  // a > b
     x.resize(n);
     y.resize(n);
     return x > y;
-}
-
-bool endsWith(const std::string& s, const char* suffix) {
-    const size_t n = strlen(suffix);
-    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
 // --- SHA-256 (FIPS 180-4) ---------------------------------------------------------------------
@@ -440,23 +441,26 @@ void checkWorker() {
     const std::string latest = tag.size() > 1 && (tag[0] == 'v' || tag[0] == 'V') ? tag.substr(1) : tag;
     std::string asset, assetUrl, sumsUrl;
     u64 assetSize = 0;
+    // This build's own file, by its exact name (update_asset.h): never another disc release's,
+    // which does not accept this build's disc
 #ifdef _WIN32
-    const char* suffix = "-windows-x64.zip";
+    const ua::Platform platform = ua::Platform::Windows;
 #else
-    const char* suffix = "-x86_64.AppImage";
+    const ua::Platform platform = ua::Platform::Linux;
 #endif
+    const std::string wanted = ua::nameFor(appToken(), game::kGame.id, game::kUsaRelease, platform);
+    // the release's file names, in its order, for ua::pick (the function the test checks)
+    std::vector<std::string> names;
+    std::vector<const nlohmann::json*> entries;
     if (j.contains("assets") && j["assets"].is_array())
         for (const auto& a : j["assets"]) {
-            const std::string name = a.value("name", ""), url = a.value("browser_download_url", "");
-            if (endsWith(name, suffix)) {
-                asset = name;
-                assetUrl = url;
-                assetSize = a.value("size", u64(0));
-            } else if (name == "SHA256SUMS.txt") {
-                sumsUrl = url;
-            }
+            if (!a.is_object()) continue;
+            const std::string name = a.value("name", "");
+            if (name == "SHA256SUMS.txt") sumsUrl = a.value("browser_download_url", "");
+            names.push_back(name);
+            entries.push_back(&a);
         }
-    const bool isNewer = newer(latest, version());
+    // (installable: this copy can replace itself, below)
 #ifdef _WIN32
 #ifdef R2_RELEASE_BUILD
     const bool installable = true;
@@ -468,12 +472,23 @@ void checkWorker() {
 #else
     const bool installable = getenv("APPIMAGE") != nullptr;
 #endif
-    const bool can = installable && !assetUrl.empty() && !sumsUrl.empty();
+    const ua::Choice choice = ua::choose(names, wanted, installable, !sumsUrl.empty());
+    const int own = choice.own;
+    const bool found = own >= 0;
+    if (found) {
+        asset = names[size_t(own)];
+        assetUrl = entries[size_t(own)]->value("browser_download_url", "");
+        assetSize = entries[size_t(own)]->value("size", u64(0));
+    }
+    const bool isNewer = newer(latest, version());
+    const bool can = choice.install && !assetUrl.empty();
+    std::string how;
+    if (can) how = " (" + asset + ", " + std::to_string(assetSize >> 20) + " MiB)";
+    else if (choice.noAsset) how = " (no download for this build in the release: " + wanted + "; the release page)";
+    else if (choice.noSums) how = " (the release has no SHA256SUMS.txt to check the download: the release page)";
+    else how = " (this copy does not update itself: the release page)";
     logf("update", "latest release %s, this is %s: %s%s", latest.c_str(), version(),
-         isNewer ? "an update" : "up to date",
-         isNewer ? (can ? (" (" + asset + ", " + std::to_string(assetSize >> 20) + " MiB)").c_str()
-                        : " (this copy does not update itself: the release page)")
-                 : "");
+         isNewer ? "an update" : "up to date", isNewer ? how.c_str() : "");
     {
         std::lock_guard lk(s_mutex);
         s_assetUrl = assetUrl;
@@ -483,6 +498,8 @@ void checkWorker() {
         s_status.pageUrl = j.value("html_url", "https://github.com/" + kRepo + "/releases/latest");
         s_status.asset = asset;
         s_status.canInstall = can;
+        s_status.noAsset = choice.noAsset;
+        s_status.noSums = choice.noSums;
         if (s_status.phase == Phase::Checking) s_status.phase = isNewer ? Phase::Available : Phase::Current;
     }
     static const bool autoInstall = getenv("R2_UPDATE_TEST") && !strcmp(getenv("R2_UPDATE_TEST"), "install");
@@ -504,20 +521,9 @@ void installWorker() {
     sreq.url = sumsUrl;
     sreq.userAgent = userAgent();
     const http::Response sums = http::fetch(sreq);
+    // the line naming exactly this build's file (update_asset.h)
     std::string expected;
-    if (sums.ok && sums.status == 200) {
-        size_t pos = 0;
-        while (pos < sums.body.size()) {
-            size_t end = sums.body.find('\n', pos);
-            if (end == std::string::npos) end = sums.body.size();
-            std::string line = sums.body.substr(pos, end - pos);
-            pos = end + 1;
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-            const size_t sp = line.find(' ');
-            if (sp == 64 && endsWith(line, asset.c_str()) && (line.size() == 64 + 2 + asset.size() || line.size() == 64 + 1 + asset.size()))
-                expected = line.substr(0, 64);
-        }
-    }
+    if (sums.ok && sums.status == 200) expected = ua::checksumFor(sums.body, asset);
     if (expected.empty()) {
         fail("The release's checksum list could not be read. Try again later, or download it from the release page.");
         return;

@@ -156,7 +156,10 @@ public:
             const size_t take = std::min(n, size_t(K * 4) - pos_);
             for (size_t i = 0; i < take; i++) {
                 const size_t p = pos_ + i;
-                out[i] = uint8_t(b_[p / 4] >> (24 - 8 * (p % 4)));
+                // Byte 1 of each word comes from bits 18-25, not 16-23 (as on the discs).
+                const uint32_t w = b_[p / 4];
+                const uint32_t x = (w & 0xFF00FFFFu) | ((w >> 2) & 0x00FF0000u);
+                out[i] = uint8_t(x >> (24 - 8 * (p % 4)));
             }
             out += take;
             pos_ += take;

@@ -7,11 +7,13 @@
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
+#include <SDL3/SDL_keyboard.h>
 #include <aurora/input.hpp>
 #include <aurora/pad.hpp>
 #include <dolphin/pad.h>
 
 #include <algorithm>
+#include <utility>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include "gyro.h"
+#include "hotas.h"
 #include "hw/gx_fifo.h"
 #include "hotkeys.h"
 #include "runtime.h"
@@ -120,22 +123,34 @@ void defaultKeyboard() {
     aurora::pad::replace_default_keyboard_bindings(0, s_keyboardKeys);
 }
 
-// Player 2 (the option): port 2 off, automatic (the next controller no other port has), or the
-// keyboard's (its default bindings move from port 1 to port 2, so one controller plus the
-// keyboard is a two-player game). Applied when the option changes, and once at start.
-void applyPlayer2() {  // JoystickAccess held
+// Player 1 and Player 2 (the options). Player 2: port 2 off, automatic (the next controller no
+// other port has), or the keyboard's (its default bindings move from port 1 to port 2, so one
+// controller plus the keyboard is a two-player game). Player 1: automatic (the controller in use,
+// followActiveController, and the keyboard unless player 2 has it), a controller alone (no
+// keyboard), or the keyboard alone (no controller on port 1, so player 2's automatic controller
+// can be the first one). Only one player has the keyboard (settings::player2Effective). Applied
+// when an option changes, and once at start.
+void applyPlayers() {  // JoystickAccess held
     static int s_applied = -1;
-    const auto mode = settings::get().player2;
-    if (int(mode) == s_applied) return;
-    s_applied = int(mode);
-    const bool keyboard = mode == settings::Player2::Keyboard;
-    aurora::pad::replace_default_keyboard_bindings(0, keyboard ? std::vector<aurora::binding::Binding>{} : s_keyboardKeys);
-    aurora::pad::replace_default_keyboard_bindings(1, keyboard ? s_keyboardKeys : std::vector<aurora::binding::Binding>{});
-    if (mode == settings::Player2::Controller) aurora::pad::set_port_auto(1);
+    const auto p1 = settings::get().player1;
+    const auto p2 = settings::player2Effective();
+    const int now = int(p1) * 16 + int(p2);
+    if (now == s_applied) return;
+    s_applied = now;
+    using Keys = std::vector<aurora::binding::Binding>;
+    const bool p2Keys = p2 == settings::Player2::Keyboard, p1Keys = !p2Keys && p1 != settings::Player1::Controller;
+    aurora::pad::replace_default_keyboard_bindings(0, p1Keys ? s_keyboardKeys : Keys{});
+    aurora::pad::replace_default_keyboard_bindings(1, p2Keys ? s_keyboardKeys : Keys{});
+    if (p1 == settings::Player1::Keyboard) aurora::pad::clear_port(0);
+    else if (!aurora::pad::port_controller(0)) aurora::pad::set_port_auto(0);
+    if (p2 == settings::Player2::Controller) aurora::pad::set_port_auto(1);
     else aurora::pad::clear_port(1);
-    logf("input", "player 2: %s", mode == settings::Player2::Controller ? "the next free controller"
-                                  : keyboard                            ? "the keyboard (port 1: the controller alone)"
-                                                                        : "off");
+    logf("input", "player 1: %s; player 2: %s",
+         p1 == settings::Player1::Keyboard     ? "the keyboard alone"
+         : p1 == settings::Player1::Controller ? "a controller alone"
+         : p1Keys                              ? "the controller in use and the keyboard"
+                                               : "the controller in use",
+         p2 == settings::Player2::Controller ? "the next free controller" : p2Keys ? "the keyboard" : "off");
 }
 
 // --- controller updates off the game thread ---------------------------------------------------
@@ -226,6 +241,7 @@ void applyRumble() {  // JoystickAccess held
 // input.json (the menu saves the profiles) is undone at the next start, and a pin whose
 // controller went away goes back to automatic.
 void followActiveController() {  // JoystickAccess held
+    if (settings::get().player1 == settings::Player1::Keyboard) return;  // (port 1 has no controller)
     const aurora::input::SourceId current = aurora::pad::port_controller(0);
     if (!current && aurora::pad::port_preference(0).state == aurora::pad::PortAssignment::Controller) aurora::pad::set_port_auto(0);
     static std::vector<std::pair<SDL_JoystickID, bool>> s_active;  // per gamepad: in use at the last poll
@@ -236,7 +252,7 @@ void followActiveController() {  // JoystickAccess held
     for (int i = 0; i < n; i++) {
         SDL_Gamepad* g = SDL_GetGamepadFromID(ids[i]);
         const aurora::input::SourceId src = g ? aurora::input::source_for_gamepad(ids[i]) : 0;
-        if (!src) continue;
+        if (!src || hotas::stickGamepad(ids[i])) continue;  // (a flight stick SDL takes for a gamepad: never a player's)
         bool active = false;
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && !active; b++) active = SDL_GetGamepadButton(g, SDL_GamepadButton(b));
         for (SDL_GamepadAxis a : {SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER})
@@ -342,18 +358,74 @@ void placeClicks(aurora::pad::ProfileTarget target, bool bumpers, u32 port) {
     }
 }
 
+// A flight stick that SDL takes for a gamepad (hotas::stickGamepad) is never a player's
+// controller: Aurora's automatic assignment could give it port 1 or 2 (the first gamepad it saw),
+// and then it would play as a controller beside the flight stick's own mapping - or, with the
+// flight stick off, at all. A port that has it gets another free gamepad, or none until one comes.
+bool s_portKeptFromStick[2] = {};
+void keepStickOffPorts() {  // JoystickAccess held
+    if (!settings::get().hotas) {  // off: Aurora's assignment as in 0.3.2 (a port this kept goes back to automatic)
+        for (u32 port = 0; port < 2; port++)
+            if (std::exchange(s_portKeptFromStick[port], false)) aurora::pad::set_port_auto(port);
+        return;
+    }
+    const bool wanted[2] = {settings::get().player1 != settings::Player1::Keyboard,
+                            settings::player2Effective() == settings::Player2::Controller};
+    for (u32 port = 0; port < 2; port++) {
+        if (!wanted[port]) {  // (applyPlayers cleared it)
+            s_portKeptFromStick[port] = false;
+            continue;
+        }
+        const aurora::input::SourceId src = aurora::pad::port_controller(port);
+        const bool stick = src && hotas::stickGamepad(aurora::input::gamepad_for_source(src));
+        if (src && !stick) continue;
+        if (!src && !s_portKeptFromStick[port]) continue;  // (no controller: Aurora's own business)
+        // another gamepad: not a flight stick, not on another port
+        aurora::input::SourceId other = 0;
+        int n = 0;
+        if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
+            for (int i = 0; i < n && !other; i++) {
+                const aurora::input::SourceId o = aurora::input::source_for_gamepad(ids[i]);
+                if (!o || o == src || hotas::stickGamepad(ids[i])) continue;
+                bool taken = false;
+                for (u32 p = 0; p < 4; p++) taken |= p != port && aurora::pad::port_controller(p) == o;
+                if (!taken) other = o;
+            }
+            SDL_free(ids);
+        }
+        if (other && aurora::pad::set_port_controller(port, other)) {
+            logf("input", "port %u: '%s' instead of the flight stick SDL takes for a gamepad", port + 1,
+                 aurora::input::source_name(other).c_str());
+            s_portKeptFromStick[port] = true;
+        } else if (stick) {
+            aurora::pad::clear_port(port);
+            logf("input", "port %u: no controller (the only one is a flight stick SDL takes for a gamepad)", port + 1);
+            s_portKeptFromStick[port] = true;
+        }
+    }
+}
+
 void setUpControllers() {  // JoystickAccess held
-    applyPlayer2();
+    applyPlayers();
+    keepStickOffPorts();
     auto& s_done = s_setUp;
-    // the option changed: every controller is set up again
+    // an option changed (player 1's or player 2's): every controller is set up again
     static int s_bumpersApplied = -1;
-    const bool bumpers = settings::get().bumperClicks;
-    if (int(bumpers) != s_bumpersApplied) {
-        s_bumpersApplied = int(bumpers);
+    const int bumpersNow = int(settings::padFeel(0).bumperClicks) | int(settings::padFeel(1).bumperClicks) << 1;
+    if (bumpersNow != s_bumpersApplied) {
+        s_bumpersApplied = bumpersNow;
         s_done.clear();
     }
+    // a controller that moved to another port (the Player 1 / Player 2 options, a hand-over) is
+    // set up again: the two players' trigger clicks can differ
+    static aurora::input::SourceId s_portSrc[4] = {};
     for (u32 port = 0; port < 4; port++) {
+        const bool bumpers = settings::padFeel(int(port)).bumperClicks;
         const auto src = aurora::pad::port_controller(port);
+        if (src != s_portSrc[port]) {
+            if (src) std::erase(s_done, src);
+            s_portSrc[port] = src;
+        }
         const auto target = aurora::pad::ProfileTarget::controller(src);
         const aurora::pad::Profile* prof = src ? aurora::pad::profile(target) : nullptr;
         s_curveTriggers[port] = prof && prof->settings.emulateTriggers;
@@ -386,12 +458,14 @@ void setUpControllers() {  // JoystickAccess held
 }
 
 // A controller's analog trigger spread over its travel up to the click. The game takes a trigger
-// through the SDK's PADClamp (values up to 30 read 0, 170 and more full: (v - 30) / 140, measured
-// in flight) as an analog throttle and brake (0x7FC31D30: half a trigger = half throttle, the
-// click adds the boost / full brake). Aurora reports the travel as 0-255, so the throttle was
-// full at 67% and the last quarter before the click did nothing; a GameCube trigger builds up
-// until it clicks. Now 4% of the travel reads 0 and the click's threshold full (170) - or the
-// whole travel when the clicks are on the bumpers (wholeTravel).
+// through the SDK's PADClamp (values up to 30 read 0, about 180 full: roughly (v - 30) / 150;
+// logged in flight: 102 -> 0.48, 170 -> 0.94, 180 -> 1.0) as an analog throttle and brake
+// (0x7FC31D30: half a trigger = half throttle, the click adds the boost / full brake). Aurora
+// reports the travel as 0-255, so the throttle was full at 67% and the last quarter before the
+// click did nothing; a GameCube trigger builds up until it clicks. Now 4% of the travel reads 0
+// and the click's threshold gives 170 (about 94% of the game's scale; the click itself is
+// Aurora's 180, the full press) - or the whole travel does, when the clicks are on the bumpers
+// (wholeTravel). 170 stays the cap on purpose: an analog full press alone starts the boost surge.
 void curveTrigger(u8& v, bool clicked, bool wholeTravel = false) {
     if (clicked) return;  // Aurora's full press with the click (180)
     constexpr float kRest = 0.04f, kClick = 31151.f / 32767.f;  // Aurora's trigger threshold
@@ -591,8 +665,8 @@ s8 stickRaw(float v, int max) {
     return u ? s8(v < 0 ? -(kStickDead + u) : kStickDead + u) : 0;
 }
 
-void cStickToGame(float x, float y, s8& rawX, s8& rawY, float* gameX, float* gameY) {
-    shapeStick(x, y, false);  // its deadzone and sensitivity
+void cStickToGame(float x, float y, s8& rawX, s8& rawY, float* gameX, float* gameY, int port) {
+    shapeStick(x, y, false, port);  // its deadzone and sensitivity
     rawX = stickRaw(x, kSubMax);
     rawY = stickRaw(y, kSubMax);
     if (gameX || gameY) {
@@ -603,12 +677,14 @@ void cStickToGame(float x, float y, s8& rawX, s8& rawY, float* gameX, float* gam
     }
 }
 
-void mainStickToGame(float x, float y, s8& rawX, s8& rawY, float* rateX, float* rateY) {
-    shapeStick(x, y, true);  // deadzone and sensitivity
+void mainStickToGame(float x, float y, s8& rawX, s8& rawY, float* rateX, float* rateY, bool shaped, int port) {
+    if (shaped) shapeStick(x, y, true, port);  // deadzone and sensitivity
     const float m = std::min(1.f, std::sqrt(x * x + y * y));
     float g[2] = {0.f, 0.f};
     if (m > 0.f) {
-        const auto curve = settings::get().stickCurve;
+        // (a port whose stick a flight stick set: its own response curve already shaped each axis,
+        // hotas.cpp shapeAxis: linear here, so the two curves do not stack)
+        const auto curve = shaped ? settings::padFeel(port).stickCurve : settings::StickCurve::Linear;
         const float target = curve == settings::StickCurve::Smooth ? std::pow(m, 1.5f) : m;
         const float n = std::sqrt(x * x + y * y);
         const float t[2] = {x / n * target, y / n * target};
@@ -626,9 +702,10 @@ void mainStickToGame(float x, float y, s8& rawX, s8& rawY, float* rateX, float* 
 
 // A round deadzone (settings stick_deadzone) the output rescales from, so it starts at 0 at the
 // deadzone's edge and keeps its direction, then the control stick's sensitivity; x, y in -1..1
-// (a keyboard's diagonal reaches past 1: it stays full on both axes).
-void shapeStick(float& x, float& y, bool mainStick) {
-    const auto& s = settings::get();
+// (a keyboard's diagonal reaches past 1: it stays full on both axes). port: whose settings
+// (player 2's for port 2).
+void shapeStick(float& x, float& y, bool mainStick, int port) {
+    const settings::PadFeel s = settings::padFeel(port);
     const float dz = float(std::clamp(mainStick ? s.stickDeadzone : s.cStickDeadzone, 0, 50)) / 100.f;
     const float sens = float(std::clamp(mainStick ? s.stickSensitivity : s.cStickSensitivity, 25, 200)) / 100.f;
     const float m = std::sqrt(x * x + y * y);
@@ -673,7 +750,7 @@ void init(bool pads) {
             .onEvent = [](const aurora::input::InputEvent&, void*) { return aurora::input::EventResult::Pass; },
             .pointerMode = [](void*) { return aurora::input::PointerMode::AutoHide; },
         });
-        gyro::init();
+        if (gyro::enabled()) gyro::init();  // (hidden unless R2_GYRO=1: gyro.h)
         std::thread(joystickThread).detach();
         scanTest();
     }
@@ -689,7 +766,7 @@ void rumble(int chan, u32 cmd) {
 }
 
 namespace {
-PADStatus s_port1Game{};  // port 1 as the last poll shaped it (the trigger meter)
+PADStatus s_portGame[2]{};  // ports 1 and 2 as the last poll shaped them (the trigger meter)
 u64 s_port1Tb = 0;
 
 void curvePort(PADStatus& e, int i) {
@@ -699,30 +776,142 @@ void curvePort(PADStatus& e, int i) {
 }
 }  // namespace
 
-int port1Triggers(TriggerView& v) {
-    if (!s_ready || !s_pads) return 0;
+int portTriggers(TriggerView& v, int port) {
+    if (!s_ready || !s_pads || port < 0 || port > 1) return 0;
     JoystickAccess joy;
     if (!joy) return -1;
-    const auto src = aurora::pad::port_controller(0);
+    const auto src = aurora::pad::port_controller(u32(port));
     SDL_Gamepad* g = src ? SDL_GetGamepadFromID(aurora::input::gamepad_for_source(src)) : nullptr;
     if (!g) return 0;
-    PADStatus p = s_port1Game;
+    PADStatus p = s_portGame[port];
     if (!s_port1Tb || tbNow() - s_port1Tb > kTbClock / 10) {  // no game reading the pads (the launcher)
         setUpControllers();
         PADStatus st[PAD_CHANMAX] = {};
         PADRead(st);
-        curvePort(st[0], 0);
-        p = st[0];
+        curvePort(st[port], port);
+        p = st[port];
     }
     const aurora::pad::Profile* prof = aurora::pad::profile(aurora::pad::ProfileTarget::controller(src));
     for (int i = 0; i < 2; i++) {
         v.travel[i] = float(SDL_GetGamepadAxis(g, i ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER : SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) / 32767.f;
         v.analog[i] = i ? p.triggerRight : p.triggerLeft;
         v.click[i] = p.button & (i ? PAD_TRIGGER_R : PAD_TRIGGER_L);
-        v.clickAt[i] = !prof || !prof->settings.emulateTriggers || s_bumperClicks[0] ? 0.f
+        v.clickAt[i] = !prof || !prof->settings.emulateTriggers || s_bumperClicks[port] ? 0.f
                        : i ? prof->settings.rightTriggerThreshold : prof->settings.leftTriggerThreshold;
     }
     return 1;
+}
+
+// Fire watch (the fourth playtest session: "my guns are shooting a bunch, even when I'm not controlling
+// them" - from a flight on, to the end of the run, whatever he touched; the log could not tell who
+// held the button). When the game's port 1 has A or B held for 5 s on end, the log says who holds
+// it: Aurora's own controller and keyboard bindings, the flight stick's mapped buttons, the keys
+// down, the cinematic skip's taps, a test script; then every 60 s while it lasts, and when it ends.
+constexpr u16 kFireButtons = 0x0300;  // A, B
+u16 s_fireRawPad = 0;          // port 1 as Aurora's PADRead gave it (controller and keyboard), this poll
+bool s_fireWatchWant = false;  // a long hold is on: name the flight stick's part at the next poll
+std::string s_fireHotas;
+
+void fireWatch(u32 scripted, bool menu) {
+    static const bool on = [] {  // R2_FIRE_WATCH=1: the fire watch (off by default, as in 0.3.2)
+        const char* e = getenv("R2_FIRE_WATCH");
+        return e && *e == '1';
+    }();
+    if (!on) return;
+    static u64 heldSince[2] = {}, lastLog[2] = {};
+    const u64 now = tbNow();
+    const PadState& p = padState(0);
+    bool want = false;
+    for (int i = 0; i < 2; i++) {
+        const u16 bit = i ? 0x0200 : 0x0100;
+        const bool held = (p.buttons & bit) && !menu;
+        if (!held) {
+            if (heldSince[i] && lastLog[i])
+                logf("input", "port 1: %s let go after %.0f s held", i ? "B" : "A", double(now - heldSince[i]) / double(kTbClock));
+            heldSince[i] = lastLog[i] = 0;
+            continue;
+        }
+        if (!heldSince[i]) heldSince[i] = now;
+        const double secs = double(now - heldSince[i]) / double(kTbClock);
+        want |= secs > 4.0;
+        if (secs < 5.0 || (lastLog[i] && now - lastLog[i] < 60 * kTbClock)) continue;
+        lastLog[i] = now;
+        std::string keys;
+        int n = 0;
+        if (const bool* k = SDL_GetKeyboardState(&n))
+            for (int sc = 0; sc < n; sc++)
+                if (k[sc]) keys += std::string(keys.empty() ? "" : ", ") + SDL_GetScancodeName(SDL_Scancode(sc));
+        logf("input", "port 1: %s held for %.0f s (fire watch): Aurora's controller/keyboard %s, flight stick %s, keys down: %s%s%s",
+             i ? "B" : "A", secs, (s_fireRawPad & bit) ? "holds it" : "no", s_fireHotas.empty() ? "no" : s_fireHotas.c_str(),
+             keys.empty() ? "none" : keys.c_str(), (g_injectButtons & bit) ? "; the cinematic skip's taps" : "",
+             (scripted & bit) ? "; the test script" : "");
+    }
+    s_fireWatchWant = want;
+    if (!want) s_fireHotas.clear();
+}
+
+// D-pad watch (the fifth playtest session: "after entering a wingman command on the D-pad, I couldn't
+// shoot for about a second"; the log could not say why). The hotkeys are not it there: the D-pad is
+// a modifier only while port 1's binding set has no controller (his first log of December 1: no
+// gamepad until 1476 s), and heldPad reads SDL gamepads only, which the flight stick is not; with
+// the Xbox controller on port 1 (his second log) the modifiers were Back, LB and the stick clicks. When port 1's D-pad goes down in
+// play, the next 2 s are watched poll by poll: where A was held (the flight stick, Aurora's
+// controller), whether a hotkey muted the game, and whether A reached the game. One line each, the
+// first 40 times: if A was held but did not reach the game the runtime dropped it; if it reached
+// the game all along, the game itself held its fire.
+constexpr u16 kDpad = 0x000F;
+struct DpadWatch {
+    u64 until = 0;
+    u16 dir = 0;
+    bool fromStick = false, fromPad = false;
+    u32 polls = 0, stickA = 0, padA = 0, muted = 0, gameA = 0, heldNotGame = 0;
+    u64 gapStart = 0, longestGap = 0;
+} s_dpad;
+
+void dpadWatch(u16 rawPad, u16 stick, bool muted, bool menu) {
+    static const bool off = [] {  // R2_DPAD_WATCH=1: the D-pad watch (off by default, as in 0.3.2)
+        const char* e = getenv("R2_DPAD_WATCH");
+        return !(e && *e == '1');
+    }();
+    if (off) return;
+    static u16 was = 0;
+    static int logs = 0;
+    const u64 now = tbNow();
+    const u16 game = padState(0).buttons;
+    const u16 dpad = u16((rawPad | stick) & kDpad);  // (as the devices hold it: a muted press counts too)
+    const u16 down = u16(dpad & ~was);
+    was = menu ? 0 : dpad;
+    if (s_dpad.until && now >= s_dpad.until) {
+        if (s_dpad.gapStart) s_dpad.longestGap = std::max(s_dpad.longestGap, now - s_dpad.gapStart);
+        static const char* const kDir[4] = {"left", "right", "down", "up"};
+        std::string dir;
+        for (int b = 0; b < 4; b++)
+            if (s_dpad.dir & (1 << b)) dir += (dir.empty() ? "" : "+") + std::string(kDir[b]);
+        logf("input", "port 1: D-pad %s (%s): the next 2 s, %u polls: A held on the flight stick %u, on Aurora's controller %u; "
+             "a hotkey muted the game %u; A reached the game %u; held but not in the game %u (longest %.0f ms)%s",
+             dir.c_str(), s_dpad.fromStick && s_dpad.fromPad ? "stick hat and controller" : s_dpad.fromStick ? "the stick's hat" : "a controller",
+             s_dpad.polls, s_dpad.stickA, s_dpad.padA, s_dpad.muted, s_dpad.gameA, s_dpad.heldNotGame,
+             double(s_dpad.longestGap) * 1000.0 / double(kTbClock), logs == 40 ? " (last report)" : "");
+        s_dpad = DpadWatch{};
+    }
+    if (down && !menu && !s_dpad.until && logs < 40) {
+        logs++;
+        s_dpad.until = now + 2 * kTbClock;
+        s_dpad.dir = down;
+        s_dpad.fromStick = (stick & down) != 0;
+        s_dpad.fromPad = (rawPad & down) != 0;
+    }
+    if (!s_dpad.until) return;
+    s_dpad.polls++;
+    const bool sA = stick & 0x0100, pA = rawPad & 0x0100, gA = (game & 0x0100) && !menu;
+    s_dpad.stickA += sA, s_dpad.padA += pA, s_dpad.muted += muted, s_dpad.gameA += gA;
+    const bool lost = (sA || pA) && !gA;
+    s_dpad.heldNotGame += lost;
+    if (lost && !s_dpad.gapStart) s_dpad.gapStart = now;
+    if (!lost && s_dpad.gapStart) {
+        s_dpad.longestGap = std::max(s_dpad.longestGap, now - s_dpad.gapStart);
+        s_dpad.gapStart = 0;
+    }
 }
 
 void poll() {
@@ -731,14 +920,18 @@ void poll() {
     PADStatus st[PAD_CHANMAX] = {};
     // the sticks' deadzone and sensitivity (settings) and the triggers' travel, then gyro aiming
     // on port 1's main stick (its own scale: not through the thumb's deadzone and sensitivity)
+    // (ports whose main stick a flight stick set: its own deadzone, not the controller's)
+    static u32 hotasSticks = 0;
     auto shape = [&st] {
         for (int i = 0; i < PAD_CHANMAX; i++)
             if (auto& e = st[i]; e.err == PAD_ERR_NONE) {
-                mainStickToGame(float(e.stickX) / 127.f, float(e.stickY) / 127.f, e.stickX, e.stickY);
-                cStickToGame(float(e.substickX) / 127.f, float(e.substickY) / 127.f, e.substickX, e.substickY);
+                mainStickToGame(float(e.stickX) / 127.f, float(e.stickY) / 127.f, e.stickX, e.stickY, nullptr, nullptr,
+                                !(hotasSticks >> i & 1), i);
+                cStickToGame(float(e.substickX) / 127.f, float(e.substickY) / 127.f, e.substickX, e.substickY, nullptr,
+                             nullptr, i);
                 curvePort(e, i);
             }
-        s_port1Game = st[0];
+        for (int i = 0; i < 2; i++) s_portGame[i] = st[i];
         s_port1Tb = tbNow();
     };
     if (!s_pads) {
@@ -748,6 +941,9 @@ void poll() {
         logPort1();
         setUpControllers();
         PADRead(st);
+        s_fireRawPad = st[0].err == PAD_ERR_NONE ? st[0].button : 0;  // (the fire watch: Aurora's own, before the stick)
+        hotasSticks = hotas::apply(st, true);  // (experimental) a flight stick's axes and buttons
+        if (s_fireWatchWant) s_fireHotas = hotas::heldFor(kFireButtons);
         if (s_curveTriggers[0] && st[0].err == PAD_ERR_NONE) {  // (the test's log: after the curve)
             PADStatus p1 = st[0];
             curveTrigger(p1.triggerRight, p1.button & PAD_TRIGGER_R);
@@ -760,14 +956,15 @@ void poll() {
         shape();
         bumperTest(st[0]);
         stickTest(st[0]);
-        gyro::apply(st[0], true);
+        if (gyro::enabled()) gyro::apply(st[0], true);
     } else {
         memcpy(st, s_lastPads, sizeof st);
         shape();
-        gyro::apply(st[0], false);
+        if (gyro::enabled()) gyro::apply(st[0], false);
     }
     // a hotkey's modifier (Back) is down, or a hotkey just fired: its buttons are not the game's
-    if (hotkeys::muteGame())
+    const bool hotkeyMute = hotkeys::muteGame();
+    if (hotkeyMute)
         for (auto& e : st) {
             e.button = 0;
             e.triggerLeft = e.triggerRight = 0;
@@ -851,6 +1048,8 @@ void poll() {
         p.triggerL = st[i].triggerLeft;
         p.triggerR = st[i].triggerRight;
     }
+    fireWatch(scripted, menu);
+    dpadWatch(s_fireRawPad, hotas::gameButtons(), hotkeyMute, menu);
 }
 
 }  // namespace rt::input
