@@ -141,7 +141,14 @@ inline void wr32(u32 a, u32 v) {
 //    direction (vm.cpp), which does exactly what the default build's inline code does.
 // The entries are filled and cleared by vm.cpp exactly as g_vmRead/g_vmWrite are (same
 // permissions, same C-bit rule: a write entry exists only once C is set and PP allows writes).
+// Android: 128 GiB, not 2 TiB. Its arm64 kernels mostly give a process a 39-bit address space
+// (512 GiB), where 2 TiB does not exist; 128 GiB lies between the 4 GiB the runtime's Java heap
+// keeps low and the program and libraries near the top (memory.cpp kFixedGuestBase).
+#if defined(__ANDROID__)
+constexpr u64 kGuestBase = 0x0000002000000000ull;
+#else
 constexpr u64 kGuestBase = 0x0000020000000000ull;
+#endif
 #define R2_GMEM (reinterpret_cast<u8*>(::rt::kGuestBase))
 #define R2_VMP(d, a) reinterpret_cast<u8*>((d) + intptr_t(a))
 extern intptr_t g_vmReadDelta[1u << 20];   // by guest page (a >> 12); 0: walk the page table

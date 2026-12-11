@@ -235,8 +235,10 @@ SourceId pickSource() {
 }
 
 void enableSensors(SourceId src, bool on) {
-    aurora::input::set_sensor_enabled(src, SensorKind::Gyro, on);
-    if (aurora::input::has_sensor(src, SensorKind::Accel)) aurora::input::set_sensor_enabled(src, SensorKind::Accel, on);
+    R2_ON_HOST_STACK(  // (Android: a Java call: runtime.h)
+        aurora::input::set_sensor_enabled(src, SensorKind::Gyro, on);
+        if (aurora::input::has_sensor(src, SensorKind::Accel)) aurora::input::set_sensor_enabled(src, SensorKind::Accel, on);
+    )
 }
 
 void selectSource(bool want) {  // JoystickAccess held

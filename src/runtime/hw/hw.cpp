@@ -1399,13 +1399,97 @@ void onAiCount() {
     piSetIrq(PI_AI, ai[0] & 0x04);
 }
 
+#ifdef __ANDROID__
+// The SDK's AIInit measures the sample counter against the time base (__AI_SRC_INIT) with
+// interrupts off: it waits for a 32 kHz count and reads the time, switches the running counter
+// to 48 kHz, waits for the next count and reads the time again. It goes on only when the two
+// readings are under 28.5 us apart (or 34.5 to 39.0), and otherwise measures again, for as long
+// as it takes. The counter here runs on the host's clock, so the 48 kHz count comes 20.8 us
+// after the switch and everything the host adds on top (a clock read for every register access
+// and time base read in between, about eight) has to fit into the remaining 7.7 us. Where a
+// clock read takes a microsecond or more (an emulator whose kernel has no fast clock) it never
+// does, and the game stays in that loop before its first frame: no log line, a black window.
+// The first emulator run of the desktop's APK stopped exactly there (December 10, the log's last
+// line is the first read of this counter).
+// After 8 tries in a row that the SDK did not accept (a console needs one), the game's second time
+// reading of each further try is its first plus one 48 kHz sample period, as on the console
+// (cpu.cpp guestTbHoldAfterLastRead): the measurement passes and the game goes on. The log says
+// so once, when that happens. A host that passes by itself never gets there and logs nothing
+// here. Android only.
+struct AiSrcProbe {
+    u64 startTb = 0;    // when a running counter was switched to 48 kHz (0: no try under way)
+    u64 lastTryTb = 0;  // the try before (tries far apart are not the same measurement)
+    u32 first = 0;      // the count the game read first after the switch
+    bool haveFirst = false;
+    u32 tries = 0;
+    u32 told = 0;  // the log lines below written (1: given the console's timing, 2: could not be given)
+} s_aiProbe;
+constexpr u32 kAiSrcTriesAlone = 8;  // then the console's timing is given
+
+void aiProbeControl(u32 v) {  // a write of AICR, before it takes effect
+    AiSrcProbe& p = s_aiProbe;
+    if ((v & 0x03) != 0x03) {  // not counting at 48 kHz
+        p.startTb = 0;
+        return;
+    }
+    if (!(ai[0] & 0x02)) {  // 32 -> 48 kHz while it counts: a try starts
+        const u64 now = tbNow();
+        if (now - p.lastTryTb > kTbClock / 10) p.tries = 0;
+        p.lastTryTb = p.startTb = now;
+        p.tries++;
+    }
+    p.haveFirst = false;  // (the SDK writes the control register once more, then reads the count)
+}
+
+u32 aiProbeCount(u32 n) {  // a read of AISCNT
+    AiSrcProbe& p = s_aiProbe;
+    if (!p.startTb) [[likely]] return n;
+    if (!p.haveFirst) {
+        p.first = n;
+        p.haveFirst = true;
+        return n;
+    }
+    if (n == p.first) return n;
+    // the 48 kHz count the game waited for
+    const double us = double(tbNow() - p.startTb) * 1e6 / double(kTbClock);
+    p.startTb = 0;
+    if (p.tries > kAiSrcTriesAlone) {
+        // (the SDK reads the time next; its last reading was just before the switch to 48 kHz)
+        const bool held = guestTbHoldAfterLastRead(kTbClock / 48000 + 1, kTbClock / 10);
+        // One line, the first time each way (us: from the switch to 48 kHz to the count; the SDK's
+        // own difference is about three clock reads longer, so this is less than what the SDK saw)
+        const u32 bit = held ? 1u : 2u;
+        if (!(p.told & bit)) {
+            p.told |= bit;
+            if (held)
+                logf("ai", "slow clock: the game's audio clock check at startup failed %u times in a row (the last count came "
+                           "%.1f us after the switch, the console takes 20.8); it now gets the console's timing and goes on",
+                     p.tries - 1, us);
+            else
+                logf("ai", "slow clock: the game's audio clock check at startup failed %u times in a row (the last count came "
+                           "%.1f us after the switch, the console takes 20.8), and the console's timing could not be given "
+                           "(no time reading just before): the game keeps trying",
+                     p.tries - 1, us);
+        }
+    }
+    return n;
+}
+#endif
+
 u32 aiRead(u32 off) {
+#ifdef __ANDROID__
+    if (off == 0x08) return aiProbeCount(aiCounter());
+#else
     if (off == 0x08) return aiCounter();
+#endif
     return ai[(off & 0xF) / 4];
 }
 void aiWrite(u32 off, u32 v) {
     const u32 r = (off & 0xF) / 4;
     if (r == 0) {
+#ifdef __ANDROID__
+        aiProbeControl(v);
+#endif
         const u32 cur = aiCounter();
         const u32 ack = v & 0x08;  // AIINT
         ai[0] = (ai[0] & 0x08) | (v & ~0x08u);

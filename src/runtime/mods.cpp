@@ -134,7 +134,12 @@ void load() {
         const u64 budget = GlobalMemoryStatusEx(&ms) ? ms.ullTotalPhys / 2 : (u64(4) << 30);
 #else
         const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+#ifdef __ANDROID__
+        // (turned on by the player: an eighth of the RAM, at most 1 GiB - the low-memory killer)
+        const u64 budget = std::min(pages > 0 && page > 0 ? u64(pages) * u64(page) / 8 : (u64(1) << 30), u64(1) << 30);
+#else
         const u64 budget = pages > 0 && page > 0 ? u64(pages) * u64(page) / 2 : (u64(4) << 30);
+#endif
 #endif
         aurora::texture::prefetch_replacements(budget);
     }

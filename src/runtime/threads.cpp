@@ -20,6 +20,9 @@
 #else
 #include <sys/mman.h>
 #endif
+#ifdef __ANDROID__
+#include <pthread.h>
+#endif
 
 #include <unordered_map>
 #include <vector>
@@ -107,6 +110,32 @@ struct Root {
     void *base = nullptr, *limit = nullptr, *dealloc = nullptr;  // the main thread's stack (TEB)
 } s_root;
 void (*s_rootFn)() = nullptr;  // what the root does when a fiber hands it control
+#ifdef __ANDROID__
+bool s_inRootFn = false;  // the root runs it now (onHostStack's fn must not ask for the root again)
+// The root's stack: the thread SDL's activity starts, with Java's default size (about 1 MiB,
+// its low end the VM's guard pages), where onHostStack now runs the menu and a frame's ends.
+// Logged once if less than 256 KiB of it is left.
+const u8* s_rootLo = nullptr;
+size_t s_rootSize = 0, s_rootLeast = ~size_t(0);
+void rootStackInit() {
+    pthread_attr_t a;
+    void* lo = nullptr;
+    if (pthread_getattr_np(pthread_self(), &a) != 0) return;
+    if (pthread_attr_getstack(&a, &lo, &s_rootSize) == 0) s_rootLo = static_cast<const u8*>(lo);
+    pthread_attr_destroy(&a);
+    if (s_rootLo) logf("thread", "host stack: %zu KiB", s_rootSize >> 10);
+}
+void rootStackNote(const u8* sp) {
+    if (!s_rootLo || sp < s_rootLo || sp >= s_rootLo + s_rootSize) return;  // (another thread's)
+    const size_t left = size_t(sp - s_rootLo);
+    if (left >= s_rootLeast) return;
+    const bool was = s_rootLeast < (256u << 10);
+    s_rootLeast = left;
+    if (!was && left < (256u << 10))
+        logf("thread", "host stack: %zu KiB of %zu KiB left (low-water mark) in a call on the thread's own stack", left >> 10,
+             s_rootSize >> 10);
+}
+#endif
 
 std::unordered_map<u32, Rec> s_recs;
 bool s_log = false;
@@ -304,19 +333,54 @@ void threadsRun(u32 entry) {
     HostFiber* f = &s_fibers[0];
     f->bootEntry = entry;
     initJb(f);
+#ifdef __ANDROID__
+    rootStackInit();
+#endif
     for (;;) {
         switchStack(&s_root.jb, s_cur);
         if (void (*fn)() = s_rootFn) {
             s_rootFn = nullptr;
+#ifdef __ANDROID__
+            s_inRootFn = true;
             fn();
+            s_inRootFn = false;
+#else
+            fn();
+#endif
         }
     }
 }
 
 void threadsYieldToRoot(void (*fn)()) {
+#ifdef __ANDROID__
+    if (s_inRootFn) fatal("threadsYieldToRoot from the root (onHostStack fn must not yield)");
+#endif
     s_rootFn = fn;
     switchToRoot(&s_cur->jb);
 }
+
+#ifdef __ANDROID__
+// (runtime.h) On a fiber's stack: only the main thread runs fibers, and its root waits in
+// threadsRun. Anywhere else (the root, a call from inside fn, another thread): a plain call.
+namespace {
+void (*s_hostFn)(void*) = nullptr;
+void* s_hostArg = nullptr;
+}  // namespace
+void onHostStack(void (*fn)(void*), void* arg) {
+    const u8* sp = static_cast<const u8*>(__builtin_frame_address(0));
+    const u8* lo = fiberStackRegion();
+    if (!lo || sp < lo || sp >= lo + u64(kMaxFibers) * kFiberStackSize) {
+        rootStackNote(sp);  // (a call from inside fn: how deep the root's stack got)
+        return fn(arg);
+    }
+    s_hostFn = fn;
+    s_hostArg = arg;  // (on the fiber's stack, which stays as it is meanwhile)
+    threadsYieldToRoot([] {
+        rootStackNote(static_cast<const u8*>(__builtin_frame_address(0)));
+        s_hostFn(s_hostArg);
+    });
+}
+#endif
 
 // --- HLE: the OS context primitives -----------------------------------------------------
 void hle_OSSaveContext(Ctx& c) {
@@ -419,6 +483,9 @@ void deliverException(Ctx& c, u32 exc, u32 pc) {
 }
 
 u64 g_safepoints = 0, g_exceptions = 0;  // R2_GX_LOG statistics
+#ifdef __ANDROID__
+volatile u32 g_lastSafepointPc = 0, g_lastSafepointMsr = 0;  // (profiler.cpp noFirstFrame)
+#endif
 
 // OSCurrentContext (0x800000D4) is where an exception saves what it interrupted. The OS keeps
 // it set whenever interrupts are on, together with its physical address at 0x800000C0 (which
@@ -440,6 +507,10 @@ bool currentContextReady() {
 
 void safepoint(Ctx& c, u32 pc) {
     g_safepoints++;
+#ifdef __ANDROID__
+    g_lastSafepointPc = pc;
+    g_lastSafepointMsr = c.msr;
+#endif
     // the GP thread's interrupts (R2_PERF_GPTHREAD=2 and up), before a save state is taken
     if (gpMailPending()) [[unlikely]] gpServiceMail();
     // a save state request: the snapshot is taken here, with only recompiled frames (and the

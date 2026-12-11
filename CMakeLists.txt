@@ -204,6 +204,15 @@ add_executable(r2recomp
     src/common/disc_image.cpp)
 target_compile_definitions(r2recomp PRIVATE ${R2_DEFS})
 target_link_libraries(r2recomp PRIVATE zstd::libzstd ZLIB::ZLIB)
+# Windows: the DLLs it links (zlib1.dll when zlib is built as one) next to r2recomp.exe, so it
+# runs from any build step or shell (without them: 0xC0000135, a DLL not found), also when an
+# Android build runs this build folder's r2recomp (R2_HOST_RECOMP). None: a note instead.
+if(WIN32)
+    set(_r2recomp_dlls "$<TARGET_RUNTIME_DLLS:r2recomp>")
+    add_custom_command(TARGET r2recomp POST_BUILD
+        COMMAND "$<IF:$<BOOL:${_r2recomp_dlls}>,${CMAKE_COMMAND};-E;copy_if_different;${_r2recomp_dlls};$<TARGET_FILE_DIR:r2recomp>,${CMAKE_COMMAND};-E;echo;r2recomp links no DLLs to copy>"
+        COMMAND_EXPAND_LISTS VERBATIM)
+endif()
 
 # disc_compare <a> <b>: check the disc image reader (not built by default)
 add_executable(disc_compare EXCLUDE_FROM_ALL src/common/disc_compare.cpp src/common/disc_image.cpp)
@@ -294,7 +303,8 @@ endif()
 # instruction instead of a call into the C library and big-endian loads/stores one MOVBE.
 # Floating-point contraction stays off: the game's separate multiplies and adds round as on
 # the GameCube. Empty: the compiler's baseline (any x86-64; ARM builds: always the baseline).
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+# Android x86-64 (the emulator's system images): the baseline, as Android's x86-64 ABI defines it.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT ANDROID)
     set(R2_ARCH "x86-64-v3" CACHE STRING "x86-64 level for the game and runtime code (empty: baseline)")
 else()
     set(R2_ARCH "" CACHE STRING "x86-64 level for the game and runtime code (empty: baseline)")
@@ -456,6 +466,9 @@ endif()
 # with a profile), default OFF; R2_PGO_AUTO (default ON): Windows release builds use pgo/'s
 # profile of R2_GAME: cmake/r2_lto_pgo.cmake
 include(cmake/r2_lto_pgo.cmake)
+# Android: PGO with Android's own profiles (tools/build_android.ps1 -PgoGen / -PgoUse), never the
+# Windows release's: those are made with LLVM 19, and the NDK's clang (r27: clang 18) cannot
+# read them. The NDK's llvm-profdata merges the Android profiles.
 r2_lto_setup()
 r2_pgo_setup()
 

@@ -38,15 +38,29 @@ static int s_mem1 = -1;  // memfd: MEM1, mapped twice (0x80000000 and 0xC0000000
 #endif
 static u8* s_stacks = nullptr;
 
+#if defined(__ANDROID__)
+// (39-bit address spaces on arm64: 128 GiB, below the program, libraries and stacks; the fiber
+// stacks at 136 GiB, not right after the guest's 4 GiB, so an access past it faults instead of
+// landing in fiber 0's stack)
+constexpr u64 kFixedGuestBase = 0x0000002000000000ull;
+constexpr u64 kFixedStacks = 0x0000002200000000ull;
+#else
 constexpr u64 kFixedGuestBase = 0x0000020000000000ull;  // 2 TiB: free in practice
 constexpr u64 kFixedStacks = 0x0000021000000000ull;
+#endif
 #ifdef R2_FAST_MEM
 // R2_FAST_MEM (ctx.h): the generated code has the guest base built in; anywhere else is fatal.
 static_assert(kFixedGuestBase == kGuestBase, "ctx.h kGuestBase and memory.cpp disagree");
 static bool fastMemBaseOk(const u8* base) {
     if (u64(base) == kFixedGuestBase) return true;
+#ifdef __ANDROID__
+    // (logf: stderr as elsewhere, and the system log, where stderr goes nowhere on Android)
+    logf("mem", "R2_FAST_MEM build: guest memory could not be reserved at %p (got %p); this build needs that address",
+         reinterpret_cast<void*>(kFixedGuestBase), static_cast<const void*>(base));
+#else
     fprintf(stderr, "R2_FAST_MEM build: guest memory could not be reserved at %p (got %p); this build needs that address\n",
             reinterpret_cast<void*>(kFixedGuestBase), static_cast<const void*>(base));
+#endif
     return false;
 }
 #endif

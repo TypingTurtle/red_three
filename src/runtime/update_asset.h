@@ -5,7 +5,12 @@
 //   Windows: RedThree-windows-x64.zip (USA), RedThree-GLRP64-WindowsPC.zip (Europe), GLRF64
 //            (France), GLRD64 (Germany), GWXJ13 (Japan)
 //   Linux:   RedThree-x86_64.AppImage (USA), RedThree-GLRP64-linux.AppImage, ...
-// (tools/make_release_win.ps1 and tools/make_appimage.sh write these names.)
+//   Android: RedThree-GLRE64-android-arm64.apk (every release with its disc ID, USA too; the
+//            emulator's builds -android-x86_64.apk)
+// (tools/make_release_win.ps1, tools/make_appimage.sh and tools/build_android.ps1 write these names.)
+// An APK's name ends in ".apk": neither updater of Windows or Linux can take it (they want their
+// exact name, 0.3.1's a "-windows-x64.zip" or "-x86_64.AppImage" end), nor RecompLauncher (no
+// Windows or Linux file kind; it sets ".apk" aside as another platform's).
 // The USA names are the ones the updater of 0.3.1 and before, already in players' hands, looks
 // for: it takes the LAST asset whose name ends in "-windows-x64.zip" (Windows) or
 // "-x86_64.AppImage" (Linux). The other releases' names must never end that way, or a USA copy
@@ -32,6 +37,13 @@ enum class Platform { Windows, Linux };
 inline std::string nameFor(const std::string& base, const std::string& discId, bool usa, Platform p) {
     if (p == Platform::Windows) return usa ? base + "-windows-x64.zip" : base + "-" + discId + "-WindowsPC.zip";
     return usa ? base + "-x86_64.AppImage" : base + "-" + discId + "-linux.AppImage";
+}
+
+// Android's APK of a release: "RedThree-GLRP64-android-arm64.apk" (abi: "arm64" or "x86_64", as
+// tools/build_android.ps1 names it). The app does not install it itself (update.cpp): the menu
+// says which file on the release page is this app's.
+inline std::string apkNameFor(const std::string& base, const std::string& discId, const std::string& abi) {
+    return base + "-" + discId + "-android-" + abi + ".apk";
 }
 
 // The index in `names` of the one that is exactly `wanted`, or -1: never another release's file.

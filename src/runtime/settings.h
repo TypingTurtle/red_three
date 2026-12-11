@@ -291,6 +291,15 @@ struct Settings {
     // show and switch them before the game has loaded its save: passcodesSet marks the bits this
     // record decides, passcodes their state. Applied when the game loads its save (unlocks::).
     unsigned long long passcodes = 0, passcodesSet = 0;
+    // The graphics thread (hw/gx_fifo.cpp, R2_PERF_GPTHREAD): the emulated graphics processor on
+    // a thread of its own, beside the game. -1: this system's default (on for Windows; off on
+    // Android until an arm64 phone test passes, gpThreadDefault); 0 off; 3 on; 1 and 2 are test
+    // modes (lockstep). Read when the game boots: from the launcher at once, from the in-game menu
+    // at the next start of the process (on Android: after the app is closed). The environment
+    // variable wins over it. settings.ini: gp_thread=auto|0|1|2|3, written only when not auto.
+    // Android's menu has a row for testers (there are no environment variables to set there).
+    // (Last in the struct: the fields before it keep 0.3.2's offsets.)
+    int gpThread = -1;
 };
 // hotkey actions (the index into hotkeyPad / hotkeyKeys)
 // (HkToggleTextures: texture packs hidden / shown at once, mods.cpp toggleTexturesShown)

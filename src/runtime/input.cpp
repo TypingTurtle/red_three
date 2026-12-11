@@ -182,6 +182,11 @@ void joystickThread() {
         WaitForSingleObject(timer, INFINITE);
 #else
         next += std::chrono::milliseconds(2);  // 500 Hz
+#ifdef __ANDROID__
+        // parked in the background; after that (or the process frozen) from now on, not one pass
+        // for every 2 ms missed back to back with s_joyMutex held (the game's pads went stale)
+        if (hostBackgroundPark() || next < std::chrono::steady_clock::now()) next = std::chrono::steady_clock::now();
+#endif
         std::this_thread::sleep_until(next);
 #endif
         // A controller came or went: Aurora opens or closes it on the game thread (SDL calls that
@@ -229,7 +234,7 @@ void applyRumble() {  // JoystickAccess held
     for (u32 i = 0; i < PAD_CHANMAX; i++)
         if (s_rumbleWant[i] != s_rumbleSent[i]) {
             s_rumbleSent[i] = s_rumbleWant[i];
-            PADControlMotor(i, s_rumbleWant[i]);
+            R2_ON_HOST_STACK(PADControlMotor(i, s_rumbleWant[i]);)  // (Android: a Java call: runtime.h)
         }
 }
 

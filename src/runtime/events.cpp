@@ -89,6 +89,43 @@ void sleepUs(u64 us, bool wakeable) {
 #else
 // Linux: auto-reset events from a mutex and a condition variable; the timer thread asks for a
 // 1 us timer slack (the default 50 us would make every retrace late by that much).
+#ifdef __ANDROID__
+// Android: on a CLOCK_MONOTONIC condition variable. libc++ built for API 29 times cv.wait_for on
+// the wall clock: a clock change (network time) mid-wait stalled the timer thread and the game.
+struct Event {
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv;
+    bool set = false;
+    Event() {
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&cv, &a);
+        pthread_condattr_destroy(&a);
+    }
+    void signal() {
+        pthread_mutex_lock(&m);
+        set = true;
+        pthread_mutex_unlock(&m);
+        pthread_cond_signal(&cv);
+    }
+    void wait(u64 us) {
+        timespec d;
+        clock_gettime(CLOCK_MONOTONIC, &d);
+        d.tv_sec += time_t(us / 1000000);
+        d.tv_nsec += long(us % 1000000) * 1000;
+        if (d.tv_nsec >= 1000000000) {
+            d.tv_sec++;
+            d.tv_nsec -= 1000000000;
+        }
+        pthread_mutex_lock(&m);
+        while (!set)
+            if (pthread_cond_timedwait(&cv, &m, &d) != 0) break;  // (ETIMEDOUT)
+        set = false;
+        pthread_mutex_unlock(&m);
+    }
+};
+#else
 struct Event {
     std::mutex m;
     std::condition_variable cv;
@@ -106,6 +143,7 @@ struct Event {
         set = false;
     }
 };
+#endif
 Event s_wakeEv, s_guestEv;
 void wakeTimer() { s_wakeEv.signal(); }
 void signalGuest() { s_guestEv.signal(); }
@@ -148,6 +186,20 @@ u64 timerSpinUs() {
     return us;
 }
 
+#ifdef __ANDROID__
+// The app in the background (hostBackground): helper threads park in hostBackgroundPark, and
+// the guest clock stands still (tbNow) so nothing is overdue on return. Android only (its
+// lifecycle watch, main.cpp): elsewhere none of this exists, as in 0.3.2.
+std::atomic<bool> s_bg{false};
+std::mutex s_bgMu;
+std::condition_variable s_bgCv;
+// (a seqlock: s_bgGen odd while in the background, changed after the stores below)
+std::atomic<u64> s_bgGen{0};
+std::atomic<u64> s_frozenTb{0};  // in the background: tbNow's value less the warp
+std::atomic<u64> s_bgNs{0};      // time spent in the background, left out of tbNow
+u64 s_bgStartNs = 0;
+#endif
+
 // The timer thread's own CPU time (timerThreadCpuUs), for the perf line and the bench CSV.
 #ifdef _WIN32
 std::atomic<HANDLE> s_timerThread{nullptr};
@@ -170,6 +222,9 @@ void timerThread() {
     if (spinUs != 150) logf("events", "R2_TIMER_SPIN_US=%llu: the timer thread sleeps until %llu us before an event, then spins",
                             (unsigned long long)spinUs, (unsigned long long)spinUs);
     for (;;) {
+#ifdef __ANDROID__
+        if (hostBackgroundPark()) continue;  // (only Android goes to the background: hostBackground)
+#endif
         const u64 e = s_earliest.load();
         const u64 now = tbNow();
         if (e <= now) {
@@ -190,7 +245,11 @@ void timerThread() {
         const u64 waitUs = (e - now) * 1000000 / kTbClock;
         if (waitUs > 2 * spinUs) sleepUs(waitUs - spinUs, true);  // wake a little early, then spin
         else
-            while (tbNow() < e && s_earliest.load() == e) cpuRelax();
+#ifdef __ANDROID__
+            while (tbNow() < e && s_earliest.load() == e && !s_bg.load(std::memory_order_relaxed)) cpuRelax();
+#else
+            while (tbNow() < e && s_earliest.load() == e) cpuRelax();  // (the loop as in 0.3.2: Windows' profile)
+#endif
     }
 }
 }  // namespace
@@ -215,16 +274,58 @@ void eventsInit() {
     std::thread(timerThread).detach();
 }
 #else
-u64 tbNow() {
+namespace {
+u64 hostNs() {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    const u64 ns = u64(t.tv_sec - s_start.tv_sec) * 1000000000ull + u64(t.tv_nsec) - u64(s_start.tv_nsec);
-    return (ns / 1000000000ull) * kTbClock + (ns % 1000000000ull) * kTbClock / 1000000000ull +
-           s_warp.load(std::memory_order_relaxed);
+    return u64(t.tv_sec - s_start.tv_sec) * 1000000000ull + u64(t.tv_nsec) - u64(s_start.tv_nsec);
+}
+u64 tbOfNs(u64 ns) { return (ns / 1000000000ull) * kTbClock + (ns % 1000000000ull) * kTbClock / 1000000000ull; }
+}  // namespace
+
+u64 tbNow() {
+#ifdef __ANDROID__
+    for (;;) {
+        const u64 g = s_bgGen.load(std::memory_order_acquire);
+        if (g & 1) return s_frozenTb.load(std::memory_order_acquire) + s_warp.load(std::memory_order_relaxed);
+        const u64 ns = hostNs() - s_bgNs.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s_bgGen.load(std::memory_order_relaxed) == g) return tbOfNs(ns) + s_warp.load(std::memory_order_relaxed);
+    }
+#else
+    return tbOfNs(hostNs()) + s_warp.load(std::memory_order_relaxed);
+#endif
 }
 
 void eventsInit() {
     clock_gettime(CLOCK_MONOTONIC, &s_start);
+#ifdef __ANDROID__
+    // What a clock read costs on this device, for the log. Everything the game times goes through
+    // tbNow: with a fast clock (the kernel answers without a system call) a read takes well under
+    // 100 ns. An emulator or a kernel whose clock source needs a system call or a trip to the
+    // hypervisor takes microseconds, and the SDK's AI clock measurement at boot (hw.cpp
+    // aiProbeCount) only passes when a handful of reads fit into 7 us.
+    {
+        // (the slowest of the reads too: on an idle process the average can understate what a
+        // read costs later, beside the timer thread)
+        constexpr int kReads = 256;
+        timespec a{}, b{}, prev{}, t{}, res{};
+        double slowest = 0.0;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        prev = a;
+        for (int i = 0; i < kReads; i++) {
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            const double d = double(t.tv_sec - prev.tv_sec) * 1e9 + double(t.tv_nsec - prev.tv_nsec);
+            if (d > slowest) slowest = d;
+            prev = t;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        clock_getres(CLOCK_MONOTONIC, &res);
+        const double ns = (double(b.tv_sec - a.tv_sec) * 1e9 + double(b.tv_nsec - a.tv_nsec)) / double(kReads);
+        logf("clock", "a clock read takes %.0f ns here, the slowest of %d %.0f ns (resolution %ld ns)%s", ns, kReads, slowest,
+             long(res.tv_nsec), ns >= 500.0 ? ": slow, the game's own time measurements will read long" : "");
+    }
+#endif
     std::thread([] {
         prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
         timerThread();
@@ -262,6 +363,40 @@ void wakeGuest() { raisePending(); }
 u64 g_idleWaits = 0;  // R2_GX_LOG statistics
 
 u64 tbHostNow() { return tbNow() - s_warp.load(std::memory_order_relaxed); }
+
+#ifdef __ANDROID__
+void hostBackground(bool on) {
+    {
+        std::lock_guard lk(s_bgMu);
+        if (s_bg.load() == on) return;
+        // The clock stops 1 ms ahead (a reader that had just passed the check stays behind it)
+        // and goes on from there: the paused time, less that 1 ms, is left out from then on.
+        constexpr u64 kAheadNs = 1000000;
+        if (on) {
+            s_bgStartNs = hostNs();
+            s_frozenTb.store(tbOfNs(s_bgStartNs + kAheadNs - s_bgNs.load()), std::memory_order_relaxed);
+            s_bgGen.fetch_add(1, std::memory_order_release);  // (odd: readers take s_frozenTb)
+        } else {
+            const u64 away = hostNs() - s_bgStartNs;
+            s_bgNs.store(s_bgNs.load() + away - kAheadNs, std::memory_order_relaxed);  // (modulo 2^64: back within 1 ms too)
+            s_bgGen.fetch_add(1, std::memory_order_release);  // (even: readers take the new offset)
+            logf("events", "back from the background after %.1f s: the guest clock stood still meanwhile", double(away) / 1e9);
+        }
+        s_bg = on;
+    }
+    if (!on) {
+        s_bgCv.notify_all();
+        wakeTimer();
+    }
+}
+
+bool hostBackgroundPark() {
+    if (!s_bg.load(std::memory_order_relaxed)) return false;
+    std::unique_lock lk(s_bgMu);
+    s_bgCv.wait(lk, [] { return !s_bg.load(); });
+    return true;
+}
+#endif
 
 u64 timerThreadCpuUs() {
 #ifdef _WIN32

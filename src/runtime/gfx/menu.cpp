@@ -1201,14 +1201,16 @@ void pageBrowse(settings::Settings& s);
 // --- updates (update.cpp): a newer release, its download and install, the restart into it ---
 void infoRow(const char* text, const std::string& value, const char* help, ImU32 col);  // (below)
 void openUrl(const std::string& url) {
-    if (!SDL_OpenURL(url.c_str())) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
-    else logf("menu", "opened %s", url.c_str());
+    R2_ON_HOST_STACK(  // (Android: a Java call: runtime.h)
+        if (!SDL_OpenURL(url.c_str())) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
+        else logf("menu", "opened %s", url.c_str());
+    )
 }
 
 bool s_confirmUpdateRestart = false;
 
 void restartIntoUpdate() {
-    logf("menu", "restarting into Red Two %s", update::status().latest.c_str());
+    logf("menu", "restarting into %s %s", game::kGame.app, update::status().latest.c_str());
     setRestartProgram(update::restartProgram());
     if (s_launcher) restartGame(true);  // (returns only if it could not start the new version)
     else resetGame(true);
@@ -1250,12 +1252,21 @@ void updateSection() {
                           kAmber))
                 update::install();
         } else if (buttonRow("Update", "OPEN THE DOWNLOAD PAGE",
+#ifdef __ANDROID__
+                             // (Android: the app never installs itself; the player installs the APK)
+                             u.noAsset ? "The new release has no Android download for this disc release yet: see its "
+                                         "release page."
+                                       : (std::string("Opens the release page. Download ") + u.asset +
+                                          " there and open it to install it over this app: your settings, saves and "
+                                          "disc choice stay.").c_str(),
+#else
                              u.noAsset  ? "The new release has no download for this build's disc release: see its "
                                           "release page."
                              : u.noSums ? "The new release has no checksum list (SHA256SUMS.txt), so this copy cannot "
                                           "check the download: get the new version from its release page."
                                         : "This copy cannot replace itself (built from source, or not the release download): "
                                           "get the new version from its release page.",
+#endif
                              kAmber)) {
             openUrl(u.pageUrl);
         }
@@ -1363,7 +1374,12 @@ void pageDisplay(settings::Settings& s) {
             if (s.checkUpdates) update::check();
         }
     }
-    if (confirmRow("Quit to desktop", "QUIT", "PRESS AGAIN: QUIT", s_confirmQuit,
+#ifdef __ANDROID__
+    constexpr const char* kQuitRow = "Quit";  // (no desktop on a phone)
+#else
+    constexpr const char* kQuitRow = "Quit to desktop";
+#endif
+    if (confirmRow(kQuitRow, "QUIT", "PRESS AGAIN: QUIT", s_confirmQuit,
                    "Close Red Two. What the game saved to its memory card and your save states are kept; a mission in "
                    "progress is not.")) {
         logf("menu", "quit to desktop");
@@ -1462,6 +1478,26 @@ void pageDisplay(settings::Settings& s) {
                   "A shader seen for the first time is drawn with a generic one while it compiles: no pop-in, but more "
                   "GPU work."))
         s_changed = s_display = true;
+#ifdef __ANDROID__
+    // The graphics thread (settings.h gpThread; gx_fifo.cpp reads it when the game boots). A row
+    // on Android only: elsewhere R2_PERF_GPTHREAD and settings.ini do it, here a tester has
+    // neither an environment nor, on many phones, a way into Android/data.
+    {
+        const int def = gpThreadDefault();
+        bool on = (s.gpThread < 0 ? def : s.gpThread) >= 3;
+        // (the mode is decided when the game boots: after the launcher, so a change there applies at once)
+        const char* help = s_launcher ? "For testers: the game's graphics commands run on a processor core of their own, "
+                                        "beside the game. Not tested on phones yet. Turn it off if the picture breaks or "
+                                        "the game stops responding, and please report it."
+                                      : "For testers: the game's graphics commands run on a processor core of their own, "
+                                        "beside the game. Not tested on phones yet. Takes effect after the app is closed "
+                                        "and started again.";
+        if (toggleRow("Graphics thread", on, help)) {
+            s.gpThread = on == (def >= 3) ? -1 : on ? 3 : 0;  // (back at the default: auto again)
+            s_changed = true;
+        }
+    }
+#endif
     // Full CPU speed (SteamOS only) * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited)
     if (cpuspeed::available()) {
         const std::string help = "SteamOS keeps the CPU near its base clock unless a game asks for more, and the busiest "
@@ -1815,8 +1851,10 @@ void openFolder(const std::string& dir) {
             url += kHex[c & 15];
         }
     }
-    if (!SDL_OpenURL(url.c_str())) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
-    else logf("menu", "opened %s", url.c_str());
+    R2_ON_HOST_STACK(  // (Android: a Java call: runtime.h)
+        if (!SDL_OpenURL(url.c_str())) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
+        else logf("menu", "opened %s", url.c_str());
+    )
 }
 
 // text shortened with "..." to fit `w` pixels in the current font
@@ -2105,15 +2143,17 @@ void discDialogOpen() {
     }
     s_dialogOpen = true;
     logf("menu", "disc: file dialog");
-    SDL_ShowOpenFileDialog(
-        [](void*, const char* const* files, int) {
-            std::lock_guard lk(s_dialogMutex);
-            s_dialogDone = true;
-            s_dialogFailed = files == nullptr;
-            if (!files) s_dialogErrorText = SDL_GetError();
-            else s_dialogFile = files[0] ? files[0] : "";
-        },
-        nullptr, aurora_get_window(), filters, 2, start.empty() ? nullptr : start.c_str(), false);
+    R2_ON_HOST_STACK(  // (Android: a Java call: runtime.h)
+        SDL_ShowOpenFileDialog(
+            [](void*, const char* const* files, int) {
+                std::lock_guard lk(s_dialogMutex);
+                s_dialogDone = true;
+                s_dialogFailed = files == nullptr;
+                if (!files) s_dialogErrorText = SDL_GetError();
+                else s_dialogFile = files[0] ? files[0] : "";
+            },
+            nullptr, aurora_get_window(), filters, 2, start.empty() ? nullptr : start.c_str(), false);
+    )
 }
 
 void discDialogPoll() {
@@ -4442,7 +4482,17 @@ bool isFullscreen() {
     return s_winMode == WinMode::Spanned || (win && (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0);
 }
 
+#ifdef __ANDROID__
+// (Android: SDL's fullscreen is a Java call: runtime.h onHostStack. Elsewhere setFullscreen is
+// this function itself, as before.)
+static void setFullscreenHost(bool on);
 void setFullscreen(bool on) {
+    onHostStack([on] { setFullscreenHost(on); });
+}
+static void setFullscreenHost(bool on) {
+#else
+void setFullscreen(bool on) {
+#endif
     SDL_Window* win = aurora_get_window();
     if (!win) return;
     // (SDL's fullscreen may have been left some other way: the flag says what it is)

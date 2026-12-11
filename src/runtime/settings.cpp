@@ -81,6 +81,7 @@ void set(const std::string& key, const std::string& value) {
     else if (key == "hud_edges") s.hudEdges = parseBool(value);
     else if (key == "glow_occlusion") s.glowOcclusion = parseBool(value);
     else if (key == "deck_defaults") s.deckDefaults = atoi(value.c_str());
+    else if (key == "gp_thread") s.gpThread = value.empty() || value[0] < '0' || value[0] > '9' ? -1 : n > 3 ? 3 : n;  // (auto: -1)
     else if (key == "wide_culling") s.wideCulling = parseBool(value);
     else if (key == "tile_menus") s.tileMenus = parseBool(value);
     else if (key == "game_dither") s.gameDither = parseBool(value);
@@ -371,12 +372,16 @@ void load() {
         } else {
 #ifdef __ANDROID__
             // the first start on Android: the picture as wide as the screen (match window: up to
-            // 52:9), rendered at 960 lines rather than the screen's own (a phone's GPU)
+            // 52:9), rendered at 960 lines rather than the screen's own (a phone's GPU); texture
+            // packs read when used, not prefetched (as on the Deck: a phone has no swap, and the
+            // low-memory killer ends the game long before half of its RAM is taken)
             s_settings.fullscreen = true;
             s_settings.aspect = Aspect::Window;
             s_settings.resolution = Resolution::X2;
+            s_settings.prefetchTextures = false;
             s_settings.ubershaders = false;
-            logf("config", "first start on Android: aspect of the screen, 960p");
+            s_settings.glowOcclusion = false;  // (the depth readback, slow on the Steam Deck's GPU: issue #7)
+            logf("config", "first start on Android: aspect of the screen, 960p, no texture prefetch, glows not hidden behind objects");
 #endif
         }
     }
@@ -429,6 +434,7 @@ std::string summary() {
                  s.gyroButton.c_str(), s.gyroSpeedX, s.gyroSpeedY, s.gyroInvertY);
         out += g;
     }
+    out += s.gpThread < 0 ? " gp_thread=auto" : " gp_thread=" + std::to_string(s.gpThread);
     {
         char pl[192];
         snprintf(pl, sizeof pl, " player1=%s p2_feel=%d/%d/%d/%d/%s/%d", player1Name(s.player1), s.p2Feel.stickDeadzone,
@@ -492,6 +498,10 @@ void save() {
     fprintf(f, "glow_occlusion=%d\n", s.glowOcclusion);
     fprintf(f, "# Steam Deck defaults applied (1: glow_occlusion turned off once; turning it on again stays on)\n");
     fprintf(f, "deck_defaults=%d\n", s.deckDefaults);
+    if (s.gpThread >= 0) {  // (auto, the default, is not written: the file stays as it was)
+        fprintf(f, "# the graphics thread: 0 off, 3 on (1, 2: test modes); remove the line for the default (on for Windows, off on Android)\n");
+        fprintf(f, "gp_thread=%d\n", s.gpThread);
+    }
     fprintf(f, "tile_menus=%d\n", s.tileMenus);
     fprintf(f, "# the game's own dither pattern (made for 640x480: a grid at higher resolutions)\n");
     fprintf(f, "game_dither=%d\n", s.gameDither);

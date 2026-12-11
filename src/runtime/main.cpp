@@ -17,7 +17,11 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <unwind.h>
+#include <atomic>
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_init.h>
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL_system.h>
 #else
@@ -79,7 +83,7 @@ void logf(const char* tag, const char* fmt, ...) {
     fprintf(stderr, "[%9.3f %-6s] %s\n", t, tag, buf);
     fflush(stderr);
 #ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_INFO, "RedTwo", "[%9.3f %-6s] %s", t, tag, buf);  // (adb logcat)
+    __android_log_print(ANDROID_LOG_INFO, "RedThree", "[%9.3f %-6s] %s", t, tag, buf);  // (adb logcat)
 #endif
 }
 
@@ -93,7 +97,7 @@ void fatal(const char* fmt, ...) {
     va_end(ap);
     fprintf(stderr, "\n[%9.3f] FATAL: %s\n", double(tbNow() - s_t0Tb) / double(kTbClock), buf);
 #ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_FATAL, "RedTwo", "FATAL: %s", buf);
+    __android_log_print(ANDROID_LOG_FATAL, "RedThree", "FATAL: %s", buf);
 #endif
     fprintf(stderr, "%s", guestBacktrace().c_str());
     if (g_trace) {
@@ -134,7 +138,8 @@ void setRestartProgram(const std::string& path) { s_restartProgram = path; }
 
 #ifdef __ANDROID__
 // Android: static methods of the activity (android/java/.../RedTwoActivity.java), called on
-// this thread (SDL attaches it to the Java VM).
+// this thread (SDL attaches it to the Java VM), on its own stack (onHostStack: the menu's
+// reset comes from a fiber).
 namespace android {
 struct Call {
     JNIEnv* env = nullptr;
@@ -169,29 +174,43 @@ struct Call {
     }
 };
 std::string callString(const char* name) {
-    Call c(name, "()Ljava/lang/String;");
-    return c.m ? c.str(static_cast<jstring>(c.env->CallStaticObjectMethod(c.cls, c.m))) : std::string();
+    std::string r;
+    onHostStack([&] {
+        Call c(name, "()Ljava/lang/String;");
+        if (c.m) r = c.str(static_cast<jstring>(c.env->CallStaticObjectMethod(c.cls, c.m)));
+    });
+    return r;
 }
 int callIntWithString(const char* name, const std::string& arg) {
-    Call c(name, "(Ljava/lang/String;)I");
-    if (!c.m) return -1;
-    jstring a = c.env->NewStringUTF(arg.c_str());
-    const int r = c.env->CallStaticIntMethod(c.cls, c.m, a);
-    c.env->DeleteLocalRef(a);
-    return c.env->ExceptionCheck() ? -1 : r;
+    int r = -1;
+    onHostStack([&] {
+        Call c(name, "(Ljava/lang/String;)I");
+        if (!c.m) return;
+        jstring a = c.env->NewStringUTF(arg.c_str());
+        const int v = c.env->CallStaticIntMethod(c.cls, c.m, a);
+        c.env->DeleteLocalRef(a);
+        if (!c.env->ExceptionCheck()) r = v;
+    });
+    return r;
 }
 void callVoidWithString(const char* name, const std::string& arg) {
-    Call c(name, "(Ljava/lang/String;)V");
-    if (!c.m) return;
-    jstring a = c.env->NewStringUTF(arg.c_str());
-    c.env->CallStaticVoidMethod(c.cls, c.m, a);
-    c.env->DeleteLocalRef(a);
+    onHostStack([&] {
+        Call c(name, "(Ljava/lang/String;)V");
+        if (!c.m) return;
+        jstring a = c.env->NewStringUTF(arg.c_str());
+        c.env->CallStaticVoidMethod(c.cls, c.m, a);
+        c.env->DeleteLocalRef(a);
+    });
 }
 bool callVoid(const char* name) {
-    Call c(name, "()V");
-    if (!c.m) return false;
-    c.env->CallStaticVoidMethod(c.cls, c.m);
-    return !c.env->ExceptionCheck();
+    bool ok = false;
+    onHostStack([&] {
+        Call c(name, "()V");
+        if (!c.m) return;
+        c.env->CallStaticVoidMethod(c.cls, c.m);
+        ok = !c.env->ExceptionCheck();
+    });
+    return ok;
 }
 }  // namespace android
 #endif
@@ -201,6 +220,62 @@ void quitToDesktop() {
     cardFlushNow();         // (written once a retrace: the last one's writes may be pending)
     quit(0);
 }
+
+#ifdef __ANDROID__
+// Android may end a process in the background at any moment, without a signal (swiped from
+// Recents, low memory, a reinstall): before that, the card and a save state being written
+// reach their files and the session marker goes (else the next start takes the kill for a crash
+// and moves the shader caches aside). SDL sends these events from its event pump on the thread
+// that pumps (the game's: a fiber stack once the game runs), so nothing here calls into Java.
+// The card and save states belong to that thread; from any other only the marker goes.
+namespace {
+std::atomic<bool> s_inBackground{false};
+
+void androidWriteOut(const char* why, bool marker) {
+    const bool own = SDL_IsMainThread();
+    if (own) {
+        state::finishWrites();
+        cardFlushNow();
+    }
+    if (marker) gfx::markSessionClean();
+    logf("main", "%s: %s%s", why, own ? "memory card and save states written" : "not the game's thread, card not written",
+         marker ? ", session marked ended" : "");
+}
+
+bool SDLCALL lifecycleWatch(void*, SDL_Event* e) {
+    switch (e->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    case SDL_EVENT_DID_ENTER_BACKGROUND:
+        if (!s_inBackground.exchange(true)) {
+            // helper threads park and the guest clock stops (first: the clock stops at the
+            // moment the app leaves) - only while SDL holds this thread in its event pump until
+            // the app is back (its default), else the game could not go on
+            const bool freeze = SDL_GetHintBoolean(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, true);
+            if (freeze) hostBackground(true);
+            androidWriteOut("to the background", true);
+            if (!freeze) logf("main", "SDL does not block in the background: the game runs on");
+        }
+        break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND:
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        if (s_inBackground.exchange(false)) {
+            hostBackground(false);
+            gfx::markSessionRunning();
+            logf("main", "back in the foreground: session marked running");
+        }
+        break;
+    case SDL_EVENT_TERMINATING: androidWriteOut("ending (Android)", true); break;
+    case SDL_EVENT_LOW_MEMORY: androidWriteOut("low memory (Android)", false); break;
+    default: break;
+    }
+    return true;
+}
+}  // namespace
+
+void androidLifecycleInit() {
+    if (!SDL_AddEventWatch(lifecycleWatch, nullptr)) logf("main", "Android: no lifecycle watch: %s", SDL_GetError());
+}
+#endif
 
 // After a save import: the game read its save at boot, so a new instance (same program, same
 // arguments, same working folder) takes over and this one quits.
@@ -330,7 +405,7 @@ void printHostStack(FILE* f, int skip) {
         const char* lib = strrchr(di.dli_fname, '/');
         fprintf(f, "  %s+0x%lx (%s+0x%lx)\n", name.c_str(), (unsigned long)(pc - uintptr_t(di.dli_saddr)),
                 lib ? lib + 1 : di.dli_fname, (unsigned long)(pc - uintptr_t(di.dli_fbase)));
-        __android_log_print(ANDROID_LOG_ERROR, "RedTwo", "  %s+0x%lx (%s+0x%lx)", name.c_str(),
+        __android_log_print(ANDROID_LOG_ERROR, "RedThree", "  %s+0x%lx (%s+0x%lx)", name.c_str(),
                             (unsigned long)(pc - uintptr_t(di.dli_saddr)), lib ? lib + 1 : di.dli_fname,
                             (unsigned long)(pc - uintptr_t(di.dli_fbase)));
     }
@@ -1045,7 +1120,7 @@ static std::string androidDisc() {
                 std::string err;
                 auto img = disc::open(path, err);
                 char id[8] = {};
-                if (img && img->read(0, id, 8) && !memcmp(id, rt::game::kGame.id, 6) && u8(id[7]) == rt::game::kGame.revision) {
+                if (img && img->read(0, id, 8) && !memcmp(id, rt::game::kGame.id, 6) && rt::u8(id[7]) == rt::game::kGame.revision) {
                     rt::android::callVoidWithString("saveDiscUri", uri);
                     logf("disc", "the picked disc %s", uri.c_str());
                     return path;
@@ -1076,7 +1151,23 @@ static std::string androidDisc() {
                                      nullptr);
         asked = true;
         uri = rt::android::callString("pickDisc");
-        if (uri.empty()) return {};  // canceled
+        if (!uri.empty()) continue;
+        // canceled: say why the game cannot start, then the picker again or quit
+        logf("disc", "the disc picker was canceled");
+        const SDL_MessageBoxButtonData buttons[] = {
+            {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Choose"},
+            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Quit"},
+        };
+        const std::string msg = std::string(rt::game::kGame.app) + " cannot start without your disc image of " + rt::game::kGame.fullTitle +
+                                " (" R2_GAME_REGION ", " + rt::game::kGame.id + ").\n\nChoose it now, or quit.";
+        SDL_MessageBoxData box{};
+        box.flags = SDL_MESSAGEBOX_WARNING;
+        box.title = rt::game::kGame.app;
+        box.message = msg.c_str();
+        box.numbuttons = 2;
+        box.buttons = buttons;
+        int choice = -1;
+        if (!SDL_ShowMessageBox(&box, &choice) || choice != 1) return {};  // quit (or no dialog: no loop)
     }
 }
 #endif
@@ -1125,7 +1216,7 @@ static void testAffinityApply() {
     CPU_ZERO(&set);
     int n = 0;
     for (int i = 0; i < 64; i++)
-        if (mask >> i & 1) CPU_SET(i, &set), n++;
+        if (mask >> i & 1) { CPU_SET(i, &set); n++; }
     const bool ok = sched_setaffinity(0, sizeof set, &set) == 0;  // (this thread; later threads inherit it)
     snprintf(b, sizeof b, "R2_TEST_AFFINITY=%llX: %s (%d logical CPUs; threads started from now on)", mask, ok ? "set" : "failed", n);
     s_affinityNote = b;
@@ -1245,7 +1336,10 @@ int main(int argc, char** argv) {
     if (disc.empty()) disc = findDisc();
 #ifdef __ANDROID__
     if (disc.empty()) disc = androidDisc();
-    if (disc.empty()) fatal("no disc image picked");
+    if (disc.empty()) {  // (the player chose to quit)
+        logf("disc", "no disc image picked: quitting");
+        quit(0);
+    }
 #endif
     if (disc.empty() && !gfxOn) fatal("no disc image: pass --disc <your %s .iso or .rvz>", rt::game::kGame.title);
     ra::init(disc);  // RetroAchievements: logs in meanwhile, hashes the disc once it is known (if enabled)

@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#ifdef __ANDROID__
+#include <type_traits>  // (onHostStack)
+#endif
 
 #include "ctx.h"
 
@@ -90,6 +93,19 @@ u32 guestClockSeconds();  // the game's clock now: seconds since 2000-01-01 00:0
 u32 rtcSeconds();         // what the EXI real-time clock reads (hw.cpp)
 extern u64 g_warpTb;  // total idle skip (events.cpp)
 u64 tbHostNow();  // the host's clock in time base units (tbNow less any idle skip, events.cpp)                       // guest time base (40.5 MHz)
+#ifdef __ANDROID__
+// events.cpp: the app went to the background or came back (Android): meanwhile the host's helper
+// threads park (hostBackgroundPark: true if it waited) and the guest clock stands still
+void hostBackground(bool on);
+bool hostBackgroundPark();
+// threads.cpp: the safepoints so far, and the last one's guest pc and MSR (profiler.cpp: the
+// log's "no frame yet" lines; read from the watchdog's thread, for the log only)
+extern u64 g_safepoints;
+extern volatile u32 g_lastSafepointPc, g_lastSafepointMsr;
+// cpu.cpp: the game's next reading of the time base is its last one plus plusTb (hw.cpp: the
+// SDK's AI clock measurement on a host with slow clock reads)
+bool guestTbHoldAfterLastRead(u64 plusTb, u64 maxBackTb);
+#endif
 u64 timerThreadCpuUs();  // events.cpp: CPU time the event timer thread has used, in us (0: not known)
 void schedule(int id, u64 atTb);   // (re)arm event id at time base value
 void unschedule(int id);
@@ -139,6 +155,28 @@ void decAck();
 
 // --- threads (threads.cpp) ------------------------------------------------------------
 void threadsInit(Ctx*& bootCtx);
+// threads.cpp: fn on the thread's own stack. Android's Java VM checks the stack pointer of a
+// thread that calls into Java against that thread's own stack, and the fibers' stacks lie far
+// below it: every such call from a fiber threw StackOverflowError instead of running. So
+// whatever may end in a Java call (SDL's event pump, window, cursor, text input, rumble, URLs
+// and dialogs; Aurora's and ImGui's use of those; the activity's own methods) goes through
+// here: from a fiber the root runs it (the same thread: SDL's main thread, attached to the VM),
+// then the fiber continues. A plain call from the root and from other threads. fn must not run
+// guest code or need the root itself (a save state: those are taken at a safepoint).
+// Shared code writes R2_ON_HOST_STACK(statements) (no semicolon after it, no return or
+// preprocessor lines inside): on Android the statements in a lambda through onHostStack; on
+// every other system the statements themselves, as written, with no lambda and no extra
+// function, so Windows compiles the same code as before (and its PGO profile still matches).
+#ifdef __ANDROID__
+void onHostStack(void (*fn)(void*), void* arg);
+template <class F>
+void onHostStack(F&& fn) {
+    onHostStack([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &fn);
+}
+#define R2_ON_HOST_STACK(...) ::rt::onHostStack([&] { __VA_ARGS__ });
+#else
+#define R2_ON_HOST_STACK(...) __VA_ARGS__
+#endif
 Ctx& curCtx();
 void deliverException(Ctx& c, u32 exc, u32 pc);
 
@@ -207,6 +245,12 @@ void setRestartProgram(const std::string& path);  // main.cpp: restarts start th
 // main.cpp: the window was closed or the menu's quit chosen: a save state being written and the
 // memory card's last writes reach their files, then the process ends
 [[noreturn]] void quitToDesktop();
+#ifdef __ANDROID__
+// main.cpp: going to the background (where Android may kill the process without notice) or
+// ending: the memory card and save states reach their files and the session counts as ended
+// cleanly; back in the foreground it runs again. Once SDL is up (gx_bridge.cpp init).
+void androidLifecycleInit();
+#endif
 
 // hle_game.cpp: the game's own passcode unlocks (flags of its progress block, kept in its save),
 // for the menu's cheats page. Each game has its own list (Item: Rogue Leader's).

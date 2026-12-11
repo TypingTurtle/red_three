@@ -443,12 +443,21 @@ void checkWorker() {
     u64 assetSize = 0;
     // This build's own file, by its exact name (update_asset.h): never another disc release's,
     // which does not accept this build's disc
+#if defined(__ANDROID__)
+    // (Android: this release's APK for this processor; never a Windows or Linux file)
+#if defined(__aarch64__)
+    const std::string wanted = ua::apkNameFor(appToken(), game::kGame.id, "arm64");
+#else
+    const std::string wanted = ua::apkNameFor(appToken(), game::kGame.id, "x86_64");
+#endif
+#else
 #ifdef _WIN32
     const ua::Platform platform = ua::Platform::Windows;
 #else
     const ua::Platform platform = ua::Platform::Linux;
 #endif
     const std::string wanted = ua::nameFor(appToken(), game::kGame.id, game::kUsaRelease, platform);
+#endif
     // the release's file names, in its order, for ua::pick (the function the test checks)
     std::vector<std::string> names;
     std::vector<const nlohmann::json*> entries;
@@ -472,7 +481,12 @@ void checkWorker() {
 #else
     const bool installable = getenv("APPIMAGE") != nullptr;
 #endif
-    const ua::Choice choice = ua::choose(names, wanted, installable, !sumsUrl.empty());
+    ua::Choice choice = ua::choose(names, wanted, installable, !sumsUrl.empty());
+#if defined(__ANDROID__)
+    // Android installs an APK itself (the player, from the release page): the menu says whether
+    // the release has one for this app (noAsset) and names it (asset)
+    choice.noAsset = choice.own < 0;
+#endif
     const int own = choice.own;
     const bool found = own >= 0;
     if (found) {
@@ -484,6 +498,9 @@ void checkWorker() {
     const bool can = choice.install && !assetUrl.empty();
     std::string how;
     if (can) how = " (" + asset + ", " + std::to_string(assetSize >> 20) + " MiB)";
+#if defined(__ANDROID__)
+    else if (found) how = " (" + asset + " on the release page: Android installs it over this app)";
+#endif
     else if (choice.noAsset) how = " (no download for this build in the release: " + wanted + "; the release page)";
     else if (choice.noSums) how = " (the release has no SHA256SUMS.txt to check the download: the release page)";
     else how = " (this copy does not update itself: the release page)";

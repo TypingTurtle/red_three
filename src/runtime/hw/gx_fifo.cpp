@@ -21,6 +21,7 @@
 #include <SDL3/SDL_thread.h>
 
 #include "../runtime.h"
+#include "../settings.h"
 
 namespace rt {
 namespace {
@@ -423,11 +424,17 @@ void gpPost(u8 kind, u16 token) {
     if (s_gpMode >= 3) wakeGuest();
 }
 
+// One step of a spin wait, about as long on arm64 as on x86-64: the spin counts (gpAwait's 4000,
+// R2_GP_SPIN's 3000 "~100 us") were chosen with x86's pause, which takes tens of cycles. arm64's
+// yield is a no-op on most cores (a spin of a few microseconds: the GP thread would park, and need
+// a futex wake, about ten times as often); isb takes about as long as a pause and touches nothing
+// (what Rust's spin_loop hint and others use there). Not wfe: in user mode it can sleep until the
+// kernel's event stream ticks (100 us or more), far too long for a handoff.
 inline void gpRelax() {
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_pause();
 #elif defined(__aarch64__)
-    asm volatile("yield");
+    asm volatile("isb");
 #endif
 }
 // Until s_gpState is no longer `seen`: a short spin (a handoff usually comes back within
@@ -638,13 +645,24 @@ void gxInit() {
     if (const char* v = getenv("R2_FIFO_LOG")) s_cmdLog = atoi(v);
     s_gpPerfOn = envFlag("R2_GP_PERF");
     if (s_gpPerfOn) logf("gx", "R2_GP_PERF=1: GP stretches timed (the bench CSV's gp_*_us columns)");
-#ifdef _WIN32
-    s_gpMode = 3;  // (playtest, Dec 6: on by default on Windows; R2_PERF_GPTHREAD=0 turns it off. The Deck waits for a tester's log)
-#endif
-    if (const char* v = getenv("R2_PERF_GPTHREAD")) s_gpMode = std::clamp(atoi(v), 0, 3);  // (1-2 lockstep, 3 overlap)
+    // The mode: this system's default (gpThreadDefault), then the setting gp_thread (settings.ini,
+    // and the launcher's "Graphics thread" row on Android, where there are no environment
+    // variables to set), then R2_PERF_GPTHREAD. What decided it and what lowered it are logged below.
+    std::string why = gpThreadDefault() ? "this system's default" : "this system's default: off";
+    s_gpMode = gpThreadDefault();
+    if (const int set = settings::get().gpThread; set >= 0) {
+        s_gpMode = std::clamp(set, 0, 3);
+        why = "the setting gp_thread=" + std::to_string(set);
+    }
+    if (const char* v = getenv("R2_PERF_GPTHREAD")) {
+        s_gpMode = std::clamp(atoi(v), 0, 3);  // (1-2 lockstep, 3 overlap)
+        why = std::string("R2_PERF_GPTHREAD=") + v;
+    }
+    const int asked = s_gpMode;
     if (s_gpMode >= 3 && std::thread::hardware_concurrency() < 4) {
         s_gpMode = 2;  // (the GP thread would compete with the game thread, Aurora's and the audio's)
-        logf("gx", "R2_PERF_GPTHREAD=3 needs 4 hardware threads (%u here): level 2", std::thread::hardware_concurrency());
+        logf("gx", "graphics thread mode 3 needs 4 hardware threads (%u here): level 2", std::thread::hardware_concurrency());
+        why += "; lowered from 3: fewer than 4 hardware threads";
     }
     if (const char* v = getenv("R2_GP_CHUNK")) s_gpChunk = std::clamp<u32>(u32(atoi(v)), 32, 1u << 20);
     if (const char* v = getenv("R2_GP_SPIN")) s_gpSpin = std::clamp(atoi(v), 0, 1000000);
@@ -667,7 +685,21 @@ void gxInit() {
     if (s_gpMode && g_heapCheck) {
         s_gpMode = 0;  // (heapCheckAfterWrite only sees the game thread's writes into guest memory)
         logf("gx", "R2_PERF_GPTHREAD off: R2_HEAP_CHECK is set");
+        why += "; off: R2_HEAP_CHECK is set";
     }
+    // One line that says which mode runs and why (every system, every mode: the line to look for in
+    // a tester's log; "asked" differs from the mode only when something lowered it)
+    logf("gx", "graphics thread: mode %d (%s), asked %d by %s; %u hardware threads, %s", s_gpMode,
+         s_gpMode >= 3 ? "on: the GP runs beside the game" : s_gpMode ? "lockstep: test only" : "off: the GP runs on the game thread",
+         asked, why.c_str(), std::thread::hardware_concurrency(),
+#if defined(__aarch64__)
+         "arm64"
+#elif defined(__x86_64__) || defined(_M_X64)
+         "x86-64"
+#else
+         "other CPU"
+#endif
+    );
     if (s_gpMode < 3) s_bpAhead = false, s_runNoStop = false;  // (level 3 only)
     g_gpAssert = s_gpMode >= 2 && envFlag("R2_GP_ASSERT");
     if (g_gpAssert) logf("gx", "R2_GP_ASSERT=1: bridge entries check that they own the bridge");
@@ -677,6 +709,17 @@ void gxInit() {
 }
 
 int gpThreadMode() { return s_gpMode; }
+// Windows: on since the Dec 6 playtest (the Deck waits for a tester's log). Android: off until an
+// arm64 phone test passes (never run there; the Dec 9 review of what the two threads share found
+// one place that leaned on x86's memory ordering, the safepoint's look at the mail, and fixed it).
+// Testers turn it on with the setting gp_thread=3 or Android's launcher row.
+int gpThreadDefault() {
+#if defined(_WIN32)
+    return 3;
+#else
+    return 0;
+#endif
+}
 bool gpOnGpThread() { return t_onGp; }
 
 bool g_gpAssert = false;

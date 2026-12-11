@@ -411,6 +411,12 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes);  // hle_game_glre64.cpp
 namespace {
 u32 s_spr[1024];
 u64 s_tbOffset = 0;  // guest TB = host TB + offset (TBL/TBU writes)
+#ifdef __ANDROID__
+// (guestTbHoldAfterLastRead, below mftb)
+u64 s_tbLastLow = 0;    // the guest time base at the game's last read of its low word
+u64 s_tbHold = 0;       // what the game's next reading of the time base returns
+u32 s_tbHoldState = 0;  // 2: held until the low word was read; 1: the read after that ends the hold
+#endif
 
 void lockedCacheDma() {
     const u32 u = s_spr[922], l = s_spr[923];
@@ -443,6 +449,8 @@ u32 mfspr(Ctx& c, u32 spr) {
     case 26: return c.srr0;
     case 27: return c.srr1;
     case 272: case 273: case 274: case 275: return c.sprg[spr - 272];
+    // (mfspr 268/269 does not take part in Android's held reading, mftb's below: the SDK reads
+    // the time base with mftb, and the hold is for its AI clock measurement only)
     case 268: return u32(tbNow() + s_tbOffset);
     case 269: return u32((tbNow() + s_tbOffset) >> 32);
     case 287: return 0x00083214;  // PVR: Gekko
@@ -478,10 +486,45 @@ void mtspr(Ctx& c, u32 spr, u32 v) {
     }
 }
 
+#ifdef __ANDROID__
+u32 mftb(Ctx&, u32 which) {
+    if (s_tbHoldState) [[unlikely]] {  // (guestTbHoldAfterLastRead)
+        const u64 h = s_tbHold;
+        if (s_tbHoldState == 2) {
+            if (which != 269) s_tbHoldState = 1;
+        } else {
+            s_tbHoldState = 0;
+            s_tbOffset = h - tbNow();  // the game's time goes on from the held value
+        }
+        if (which != 269) s_tbLastLow = h;
+        return which == 269 ? u32(h >> 32) : u32(h);
+    }
+    const u64 t = tbNow() + s_tbOffset;
+    if (which != 269) s_tbLastLow = t;
+    return which == 269 ? u32(t >> 32) : u32(t);
+}
+
+// The game's next reading of the time base (OSGetTime: high word, low word, high word again) is
+// its last reading plus `plusTb`, whatever the host's clock says, and its time goes on from
+// there. For hw.cpp's AI clock measurement, where the SDK accepts only what the console's timing
+// gives and a host with slow clock reads never gets there. Only the game's view moves, back by
+// the time the host took too long (s_tbOffset: events, retraces and the decrementer run on
+// tbNow), and never behind a value the game has read. False, and nothing changes, when there is
+// no last reading or it is not within `maxBackTb` before now.
+bool guestTbHoldAfterLastRead(u64 plusTb, u64 maxBackTb) {
+    if (!s_tbLastLow || s_tbHoldState) return false;
+    const u64 h = s_tbLastLow + plusTb, cur = tbNow() + s_tbOffset;
+    if (cur < h || cur - h > maxBackTb) return false;
+    s_tbHold = h;
+    s_tbHoldState = 2;
+    return true;
+}
+#else
 u32 mftb(Ctx&, u32 which) {
     const u64 t = tbNow() + s_tbOffset;
     return which == 269 ? u32(t >> 32) : u32(t);
 }
+#endif
 
 // --- The console's clock --------------------------------------------------------------------
 // A GameCube's boot ROM sets the time base from the real-time clock before the game starts: the

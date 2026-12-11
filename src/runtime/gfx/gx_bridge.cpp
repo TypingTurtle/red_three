@@ -155,7 +155,17 @@ void aur(u16 sub) {
 // ---------------------------------------------------------------------------------------
 u64 s_lastPollTb = 0;
 
+#ifdef __ANDROID__
+// (Android: SDL's event pump, Aurora and the menu's handlers call Java: runtime.h onHostStack.
+// Elsewhere pollEvents is this function itself, as before.)
+void pollEventsHost();
 void pollEvents() {
+    onHostStack([] { pollEventsHost(); });
+}
+void pollEventsHost() {
+#else
+void pollEvents() {
+#endif
     GpBracket own;  // (level 2: SDL events reach the menu, settings, F10, the window)
     gpAssertOwner("pollEvents");
     s_lastPollTb = tbNow();
@@ -239,6 +249,17 @@ void precompileShaders() {
 // pipeline and Dawn caches are moved aside (into crashed_cache\) so this start builds afresh.
 static std::string s_sessionMarker;
 
+#ifdef __ANDROID__
+// (again when the app comes back from the background: main.cpp, markSessionRunning)
+void sessionRunning() {
+    if (s_sessionMarker.empty()) return;
+    if (FILE* f = fopen(s_sessionMarker.c_str(), "w")) {
+        fputs("Red Three is running (removed when it quits normally)\n", f);
+        fclose(f);
+    }
+}
+#endif
+
 void guardCacheAgainstCrashes(std::string dir) {
     if (envFlag("R2_HEADLESS") || envFlag("R2_BACKGROUND") || getenv("R2_INPUT")) return;  // (tests: their own cache)
     if (dir.empty()) {  // Aurora's own folder (as aurora.cpp picks it)
@@ -265,10 +286,14 @@ void guardCacheAgainstCrashes(std::string dir) {
         logf("gfx", "the last session did not end normally: the shader caches were moved to %s (%d files) and are "
              "built again", aside.c_str(), moved);
     }
+#ifdef __ANDROID__
+    sessionRunning();
+#else
     if (FILE* f = fopen(s_sessionMarker.c_str(), "w")) {
         fputs("Red Three is running (removed when it quits normally)\n", f);
         fclose(f);
     }
+#endif
 }
 
 void sessionClean() {
@@ -348,8 +373,11 @@ void gpSync() {
 // bridge runs on the GP thread and this runs as a main job (gpOnMain); the FIFO writes after it
 // stay on the caller.
 void beginFrameOnMain() {
-    pollEvents();
-    s_inFrame = aurora_begin_frame();
+    // (Android: ImGui's new frame sets the cursor, a Java call)
+    R2_ON_HOST_STACK(
+        pollEvents();
+        s_inFrame = aurora_begin_frame();
+    )
 }
 void ensureFrame() {
     if (s_inFrame) return;
@@ -595,7 +623,17 @@ void savePicture(Picture pic) {
 
 // A frame's end is all main-thread work (menu, touch, the present, the perf line, pictures, the
 // pad's Start, menu tiling): a main job with R2_PERF_GPTHREAD (gpOnMain).
+#ifdef __ANDROID__
+// (Android: the menu's actions and ImGui's text input and clipboard call Java: onHostStack.
+// Elsewhere endFrameOnMain is this function itself, as before.)
+void endFrameHost();
 void endFrameOnMain() {
+    onHostStack([] { endFrameHost(); });
+}
+void endFrameHost() {
+#else
+void endFrameOnMain() {
+#endif
     menuDraw();
     touchDraw();
     const u64 endStart = tbNow();
@@ -2699,6 +2737,9 @@ void requestFrameDump() {
 
 
 void markSessionClean() { sessionClean(); }
+#ifdef __ANDROID__
+void markSessionRunning() { sessionRunning(); }
+#endif
 
 void setMenuTiling(bool on) {
     GpBracket own;  // (the Rogue Leader build's hook; Rebel Strike calls it in endFrame, a main job)
@@ -3568,6 +3609,9 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     // (patch 0028) - Aurora's own default is on, and applyDisplaySettings below comes too late.
     AuroraSetUberShaders(uberShaderMode());
     const AuroraInfo info = aurora_initialize(argc, argv, &cfg);
+#ifdef __ANDROID__
+    androidLifecycleInit();  // (SDL is up: background and end events)
+#endif
     if (background) {
         if (SDL_Window* w = aurora_get_window()) {
             if (void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(w), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))
@@ -3632,12 +3676,15 @@ static void scriptedResize() {
 void vblank() {
     s_vblanks++;
     if (!s_enabled) return;
-    scriptedResize();
-    hotkeys::tick();  // (before the game's input: a hotkey's buttons are muted for it)
-    input::poll();
-    // Keep the window responsive (and closable) while the game is not presenting: loading
-    // screens, or a frame that never ends. Polling only reads SDL events, so it is safe mid-frame.
-    if (tbNow() - s_lastPollTb > kTbClock / 10) pollEvents();
+    // (Android: SDL and Aurora's controllers call Java - rumble, sensors: runtime.h onHostStack)
+    R2_ON_HOST_STACK(
+        scriptedResize();
+        hotkeys::tick();  // (before the game's input: a hotkey's buttons are muted for it)
+        input::poll();
+        // Keep the window responsive (and closable) while the game is not presenting: loading
+        // screens, or a frame that never ends. Polling only reads SDL events, so it is safe mid-frame.
+        if (tbNow() - s_lastPollTb > kTbClock / 10) pollEvents();
+    )
 }
 
 u64 frames() { return s_frames; }

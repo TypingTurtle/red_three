@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Red Two for Android (tools/build_android.ps1 packs it; version numbers come from there). -->
+<!-- Red Three for Android (tools/build_android.ps1 packs it; version numbers, the app ID and the
+     launcher name come from there). * Red Two's Android port. `package` is the Java classes'
+     package (Red Two's, kept); the app ID each release installs as is set when the APK is
+     linked (aapt2 rename-manifest-package), so the Java code needs no rename. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.fhclimited.redtwo"
     android:installLocation="auto">

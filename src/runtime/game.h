@@ -109,13 +109,9 @@ inline constexpr const char* kConfigId = R2_GAME_ADDR_RELEASE;
 // download, by its exact name (update_asset.h: RedThree-<ID>-WindowsPC.zip,
 // RedThree-<ID>-linux.AppImage). A release without that file (a USA-only hotfix, say) is no update
 // for this build: the menu says so and offers the release page, never another release's file.
-// Android keeps no updater for these releases, as before (its update rules are the Android
-// line's: the USA Android build checks and only points to the release page).
-#if defined(__ANDROID__)
-#define R2_GAME_UPDATE_REPO nullptr
-#else
+// Android (every release, as the USA one): the check only, never an install; the menu names
+// this release's own APK (update_asset.h apkNameFor) and opens the release page.
 #define R2_GAME_UPDATE_REPO "TypingTurtle/red_three"
-#endif
 inline constexpr Profile kGame = {
     R2_GAME_ID,
 #if defined(R2_GAME_GWXJ13)

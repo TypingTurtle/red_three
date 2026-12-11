@@ -454,13 +454,16 @@ int main() {
     }
 
     // --- The 0.3.2 main release (notes/updater_regions.md, "upload rules"), the optional files in --
-    // (regional AppImages, Android APKs: android-032's tools/build_android.ps1 names)
+    // (regional AppImages, Android APKs: tools/build_android.ps1's names, phones' and the emulator's)
     Names mainRelease = {"RedThree-windows-x64.zip", "RedThree-x86_64.AppImage", "RedThree-linux-x64.zip", "SHA256SUMS.txt"};
     for (size_t b = 1; b < 5; b++) mainRelease.push_back(expectWin[b]);
     Names withAppImages = mainRelease;
     for (size_t b = 1; b < 5; b++) withAppImages.push_back(expectLinux[b]);
     Names everything = withAppImages;
-    for (const Build& b : kBuilds) everything.push_back(std::string("RedThree-") + b.id + "-android-arm64-v8a.apk");
+    for (const Build& b : kBuilds) {
+        everything.push_back(std::string("RedThree-") + b.id + "-android-arm64.apk");
+        everything.push_back(std::string("RedThree-") + b.id + "-android-x86_64.apk");
+    }
     // The Experimental zips belong in a separate pre-release; the in-app updaters are checked with
     // them in the same release too (the worst case for them)
     const Names experimental = {"RedThree-ExperimentalVR-win64.zip", "RedThree-ExperimentalVR-GLRP64-win64.zip",
@@ -511,6 +514,32 @@ int main() {
             check(i < 0, std::string("own file missing: ") + kBuilds[b].id + (p == ua::Platform::Windows ? " Windows" : " Linux"),
                   i < 0 ? "(none)" : list[size_t(i)]);
         }
+    // Android (update.cpp: the check names this app's APK, never installs): each of the five
+    // releases, both processors, finds its own APK and nothing else, and none when it is missing;
+    // no Windows or Linux build's name is an APK's
+    {
+        int bad = 0;
+        std::string sample;
+        for (size_t b = 0; b < 5; b++)
+            for (const char* abi : {"arm64", "x86_64"}) {
+                const std::string want = ua::apkNameFor("RedThree", kBuilds[b].id, abi);
+                if (want != std::string("RedThree-") + kBuilds[b].id + "-android-" + abi + ".apk") bad++, sample = want;
+                for (int k = 0; k < kOrders; k++) {
+                    const Names list = ordered(worst, k);
+                    const int i = ua::pick(list, want);
+                    if (i < 0 || list[size_t(i)] != want) bad++, sample = want;
+                }
+                Names without;
+                for (const std::string& n : worst)
+                    if (n != want) without.push_back(n);
+                if (ua::pick(without, want) >= 0) bad++, sample = want + " (missing)";
+                for (ua::Platform p : {ua::Platform::Windows, ua::Platform::Linux})
+                    for (size_t c = 0; c < 5; c++)
+                        if (ua::nameFor("RedThree", kBuilds[c].id, kBuilds[c].usa, p) == want) bad++, sample = want + " (a desktop name)";
+            }
+        check(bad == 0, "Android: each of 5 releases x 2 processors names its own APK, finds it, none when missing",
+              bad ? sample : "RedThree-<ID>-android-<arm64|x86_64>.apk");
+    }
     // A USA-only release (as 0.3.1): the other builds find nothing, USA finds its own
     const Names usaOnly = {"RedThree-windows-x64.zip", "RedThree-x86_64.AppImage", "RedThree-linux-x64.zip", "SHA256SUMS.txt"};
     for (size_t b = 0; b < 5; b++) {
@@ -574,7 +603,10 @@ int main() {
             if (mask & 1) files.push_back("RedThree-linux-x64.zip");  // (the Deck zip with the USA zip)
             if (mask % 7 == 0) files.insert(files.end(), experimental.begin(), experimental.end());
             if (mask % 5 == 0)
-                for (const Build& b : kBuilds) files.push_back(std::string("RedThree-") + b.id + "-android-arm64-v8a.apk");
+                for (const Build& b : kBuilds) {
+                    files.push_back(std::string("RedThree-") + b.id + "-android-arm64.apk");
+                    files.push_back(std::string("RedThree-") + b.id + "-android-x86_64.apk");
+                }
             // SHA256SUMS.txt with a line for every file (hash = the file's name, hashed simply)
             std::string sums;
             auto hashOf = [](const std::string& n) {

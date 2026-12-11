@@ -39,7 +39,8 @@ void peToken(u16 token, bool irq);
 void peFinish();
 
 // --- the GP on its own thread (R2_PERF_GPTHREAD; docs/PERF_GPTHREAD_STAGES.md) ----------------
-int gpThreadMode();            // R2_PERF_GPTHREAD: 0 off, 1 lockstep (stage 1), 2 protocol in lockstep (stage 2)
+int gpThreadMode();            // R2_PERF_GPTHREAD: 0 off, 1 lockstep (stage 1), 2 protocol in lockstep (stage 2), 3 overlap
+int gpThreadDefault();         // the mode without R2_PERF_GPTHREAD or the setting gp_thread: 3 on Windows, else 0 (Android: off until an arm64 phone test passes)
 bool gpOnGpThread();
 // Ownership (level 2 and up; no-ops below). The game thread stops the GP at a command boundary
 // before it touches CP registers or bridge state, and lets it go afterwards; work that appeared

@@ -16,3 +16,6 @@ saves/
 red_two.log
 # The exe icon is the user's own image (res/icon.ico, built in when present)
 res/icon.ico
+# Android signing keys and their passwords (tools/build_android.ps1 keeps them in %USERPROFILE%\.android)
+*.jks
+*.password.txt

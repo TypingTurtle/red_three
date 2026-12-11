@@ -10,6 +10,9 @@ namespace rt::gfx {
 // discNote: why there is none (shown on the launcher's disc page).
 // The shader caches' crash guard (gx_bridge.cpp): the session ended normally
 void markSessionClean();
+#ifdef __ANDROID__
+void markSessionRunning();  // (again: Android, back from the background)
+#endif
 bool init(int argc, char** argv, std::string& disc, const std::string& discNote);
 void vblank();                     // once per emulated retrace (keeps the window responsive)
 u64 frames();                      // frames presented

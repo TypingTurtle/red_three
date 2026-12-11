@@ -365,16 +365,54 @@ void stallWatchdog(HANDLE thread) {
     }
 }
 #else
+#ifdef __ANDROID__
+// Android: the game runs and no frame has come at all (the reports below start with the first
+// frame). Every 10 s the log says whether the game thread still reaches safepoints and where its
+// last one was. The first emulator run of the desktop's APK (December 10) showed a black window
+// for three minutes with nothing in the log: a game thread going round a loop and one that is
+// held somewhere looked the same. A slow first start (a slow phone, shaders) can take more than
+// 10 s to its first frame and is fine, so the freeze capture waits for a whole minute without one.
+void noFirstFrame() {
+    static u64 since = 0, reported = 0, safeAt = 0;
+    static u32 lines = 0;
+    const u64 safe = __atomic_load_n(&g_safepoints, __ATOMIC_RELAXED);
+    if (!safe) return;  // (the launcher, the disc picker, shaders: the game has not started)
+    const u64 now = tbHostNow();
+    if (!since) since = reported = now, safeAt = safe;
+    if (now - reported < 10 * kTbClock || lines >= 30) return;
+    const u32 pc = g_lastSafepointPc, msr = g_lastSafepointMsr;
+    logf("stall", "no frame yet, %.0f s after the game started: %llu safepoints in the last %.0f s, the last at guest pc %08X "
+                  "with interrupts %s (none: the game thread is held; many at one pc: it goes round a loop there; "
+                  "a slow first start can take this long)",
+         double(now - since) / double(kTbClock), (unsigned long long)(safe - safeAt), double(now - reported) / double(kTbClock), pc,
+         (msr & 0x8000) ? "on" : "off");
+    lines++;
+    static bool captured = false;
+    if (!captured && now - since >= 60 * kTbClock) {
+        captured = true;
+        writeFreezeCapture("no first frame for a minute", double(now - since) * 1000.0 / double(kTbClock));
+    }
+    reported = now;
+    safeAt = safe;
+}
+#endif
 void stallWatchdog() {
     constexpr u64 kStall = kTbClock / 4, kInterim = 10 * kTbClock;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#ifdef __ANDROID__
+        if (hostBackgroundPark()) continue;  // (in the background, no frames are due)
+        if (!s_lastPresent.load(std::memory_order_relaxed)) noFirstFrame();
+#endif
         const u64 last = s_lastPresent.load(std::memory_order_relaxed);
         if (!last || tbHostNow() - last < kStall) continue;
         u64 reported = last;
         bool captured = false;
         while (s_lastPresent.load(std::memory_order_relaxed) == last) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#ifdef __ANDROID__
+            hostBackgroundPark();
+#endif
             const u64 now = tbHostNow();
             static u32 autoCaptures = 0;
             if (!captured && now - last >= kInterim && autoCaptures < 2) {

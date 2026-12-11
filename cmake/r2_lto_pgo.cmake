@@ -83,8 +83,27 @@ endfunction()
 # or Android (other compilers; unchanged). An explicit R2_PGO_USE always wins. The pick is a
 # normal variable, not written to the cache: a build folder that is not (or no longer) a
 # release build gets no profile, and R2_PGO_USE stays empty.
+#
+# R2_PGO_REPORT=ON (with R2_PGO_USE): it is reported instead, one warning per compiled file that
+# has such functions (clang counts the function bodies it compiled in that file):
+#   profile data may be out of date: of N functions, M have mismatched data that will be ignored
+#     (the function is in the profile, but its code differs: changed since, or another
+#     architecture's #if branch)
+#   profile data may be incomplete: of N functions, K have no data   (not in the profile at all)
+#   no profile data available for file "x.cpp"   (none of the file's functions is in it)
+# A file without a warning matched entirely. Functions the training never ran are in the
+# profile with zero counts: they match (and are optimized as cold). tools/build_android.ps1
+# -PgoUse turns this on and adds the counts up after the build.
+#
+# Android (tools/build_android.ps1 -PgoGen / -PgoUse): the same, with the NDK's clang. The
+# instrumented libmain.so links the NDK's profile runtime (the clang driver adds it) and writes
+# its profile into the app's folder in shared storage (pgo.cpp); the NDK's llvm-profdata
+# (toolchains/llvm/prebuilt/windows-x86_64/bin) merges it (tools/pgo_android.ps1). R2_PGO_AUTO
+# never picks a profile there (pgo/ holds the Windows profiles, LLVM 19); build_android.ps1
+# -PgoUse auto passes R2_PGO_USE with pgo/android's.
 option(R2_PGO_GEN "PGO: the instrumented game (writes red_three-<pid>.profraw)" OFF)
 set(R2_PGO_USE "" CACHE FILEPATH "PGO: optimize the game with this profile (.profdata, llvm-profdata merge)")
+option(R2_PGO_REPORT "PGO: with R2_PGO_USE, warn per file how many functions the profile does not cover" OFF)
 option(R2_PGO_AUTO "PGO: Windows release builds use the checked-in profile of R2_GAME from pgo/" ON)
 set(R2_PGO_PROFILE_LLVM 19)  # major LLVM version of llvm-profdata that made pgo/*.profdata (pgo/README.md)
 
@@ -192,7 +211,14 @@ function(r2_pgo_use _path)
     if(NOT EXISTS "${_prof}" OR IS_DIRECTORY "${_prof}")
         message(FATAL_ERROR "R2_PGO_USE: no profile ${_prof} (llvm-profdata merge -o <it> *.profraw)")
     endif()
-    set(_use "$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-instr-use=${_prof};-Wno-profile-instr-unprofiled;-Wno-profile-instr-out-of-date>")
+    set(_r2_pgo_report_note "")
+    if(R2_PGO_REPORT)
+        set(_r2_pgo_report_note " (R2_PGO_REPORT: per-file warnings for functions it does not cover)")
+        set(_warn "-Wprofile-instr-unprofiled;-Wprofile-instr-out-of-date;-Wprofile-instr-missing")
+    else()
+        set(_warn "-Wno-profile-instr-unprofiled;-Wno-profile-instr-out-of-date")
+    endif()
+    set(_use "$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-instr-use=${_prof};${_warn}>")
     foreach(_t r2game red_two)
         target_compile_options(${_t} PRIVATE "${_use}")
         get_target_property(_srcs ${_t} SOURCES)
@@ -201,5 +227,5 @@ function(r2_pgo_use _path)
     # configure reruns when the profile changes (its hash in the log); the objects recompile
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_prof}")
     file(SHA256 "${_prof}" _hash)
-    message(STATUS "R2_PGO_USE: r2game and red_two optimized with ${_prof} (sha256 ${_hash})")
+    message(STATUS "R2_PGO_USE: r2game and red_two optimized with ${_prof} (sha256 ${_hash})${_r2_pgo_report_note}")
 endfunction()

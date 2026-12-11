@@ -167,9 +167,11 @@ bool openStream() {
 void reopen(const char* why, bool trouble = true) {
     logf("audio", "output %s: opening the default device again", why);
     if (trouble) s_perfReopened++;
-    if (s_stream) SDL_DestroyAudioStream(s_stream);
-    s_stream = nullptr;
-    openStream();
+    R2_ON_HOST_STACK(  // (Android: opening a device may call Java; push comes from a fiber: runtime.h)
+        if (s_stream) SDL_DestroyAudioStream(s_stream);
+        s_stream = nullptr;
+        openStream();
+    )
 }
 
 // the speakers setting or the device's channels changed what the output should be
