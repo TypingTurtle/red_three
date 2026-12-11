@@ -63,8 +63,25 @@ echo "== build (the first one takes 30 minutes or more)"
 # one build folder for both: switching -DR2_RELEASE rebuilds only the updater
 bdir="$src/build/deck"; rel=OFF
 [ $release -eq 1 ] && rel=ON
+# The Linux profile (pgo/red_three_linux.profdata, pgo/README.md): release builds only, and only with the
+# clang it was made with (pgo/red_three_linux.llvm, the major version): then with ThinLTO too, as the Windows
+# release. Otherwise, and in every other build, no LTO and no profile (said outright: one build folder serves both).
+pgo=(-DR2_PGO_GEN=OFF -DR2_LTO=OFF "-DR2_PGO_USE=")
+prof="$src/pgo/red_three_linux.profdata"
+if [ $release -eq 1 ] && [ -f "$prof" ]; then
+    want="$(tr -d '[:space:]' < "$src/pgo/red_three_linux.llvm" 2>/dev/null || true)"
+    have="$(clang -dumpversion | cut -d. -f1)"
+    ar="$(command -v "llvm-ar-$have" || command -v llvm-ar || true)"
+    ranlib="$(command -v "llvm-ranlib-$have" || command -v llvm-ranlib || true)"
+    if [ "$want" = "$have" ] && [ -n "$ar" ] && [ -n "$ranlib" ]; then
+        pgo=(-DR2_PGO_GEN=OFF -DR2_LTO=ON "-DR2_PGO_USE=$prof" "-DCMAKE_AR=$ar" "-DCMAKE_RANLIB=$ranlib")
+        echo "== PGO: the Linux profile (LLVM $want) and ThinLTO"
+    else
+        echo "== PGO: not used (profile made with LLVM ${want:-?}, this clang is $have; llvm-ar: ${ar:-none})"
+    fi
+fi
 "$src/tools/build_linux.sh" --disc "$disc" --build-dir "$bdir" \
-    -DR2_GAME=GLRE64 "-DR2_EXTRA_CODE=$rescode" "-DR2_RELEASE=$rel" -DR2_FLAT_CALLS=ON
+    -DR2_GAME=GLRE64 "-DR2_EXTRA_CODE=$rescode" "-DR2_RELEASE=$rel" -DR2_FLAT_CALLS=ON "${pgo[@]}"
 
 echo "== AppImage"
 runtime="$src/build/runtime-x86_64"
