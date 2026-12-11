@@ -56,3 +56,9 @@
 8000abe0 GpuRingDestroy           # (none): frees +0x34 (0x80004B68) and the object (0x800049B0), clears r13-0x7FE0; from the level's end 0x7F315D54
 # Map span tables (the 48:9 crash)
 7f20c4cc ViewMapRows              # (f1, f2: the view's field of view) -> r3: the map rows a view's outline can cross. From the level load 0x7F35CCE4 (0x7F35CD98: N rows of room a view, +0xCC, table at +0xD0 in the block at r13-0x6B10), 0x7F358338 and 0x7F361A0C
+# Sky dither (issues #19, #28)
+7f3b5898 DitherStage              # (material state r3, +0: its next TEV stage): from the material setup 0x7F3C9C00 (0x7F3CA9D4, material flag 0x8000 at +0x14: the sky dome). Strength = byte +0x5C of [r13-0x7B00] (from the level descriptor +0x8C, 0x7F313448); 0: returns at once. Else a 4x4 RGBA8 pattern through a texgen with post matrix 0x4C (0x7F3B55FC), stage CPREV + (TEXC - 0.5) * K3.R and APREV - TEXA * K3.R (BP C0+2n/C1+2n written directly), K3.R = strength (0x7F3B8E00, the KColor cache at 0x7F838258)
+# ^ checked against the generated code (USA 7f3b5674): 91 instructions between a 30- and a 26-instruction neighbor, as in
+#   USA; the words are the same except branch displacements and one address low half (387E810C -> 387E910C). The entry
+#   loads [r13-0x7B00] (the same offset), tests byte +0x5C and branches to the epilogue on 0 before any store or GX call
+#   (so the hook's early return is the game's strength-0 path). The original is f_7F3B5898_orig here.

@@ -106,8 +106,8 @@
       "defaults": { "anisotropy": "1" }
     },
     {
-      "id": "dither", "label": "Dither pattern", "group": "Display",
-      "help": "The game's own dither, made for 640x480. At higher resolutions it shows as a grid.",
+      "id": "dither", "label": "Sky dither pattern", "group": "Display",
+      "help": "The game's dither pattern on the sky, made for 640x480. At higher resolutions it shows as a grid of dots. Off: a smooth sky.",
       "choices": [
         { "label": "Off", "set": { "game_dither": "0" } },
         { "label": "On", "set": { "game_dither": "1" } }

@@ -44,6 +44,11 @@ hle     CullingVolume
 # GXSetTexCoordGen2 then jumped through a table entry past its 8 (src/runtime/hle_game_glre64.cpp)
 hle     GXSetTexCoordGen2
 
+# Issues #19 and #28: the sky's screen-space dither, made for 640x480, shows as a coarse dot or checker
+# pattern at higher resolutions; left out unless game_dither is on (R2_RS_DITHER_OLD=1: the game's
+# dither whatever the setting; hle_game_glre64.cpp)
+hle     DitherStage
+
 # Widescreen: the aim reticles stay where the game projected them with its widened camera, with
 # their 4:3 shape (hle_game_glre64.cpp, gfx/gx_bridge.cpp: projected2D)
 hle     HudElementDraw

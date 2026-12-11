@@ -285,6 +285,17 @@ How the runtime tells releases apart:
   player, who should keep it untracked (a folder matched to Red Three by hand would be updated to
   the USA build). Such a copy gets its updates from the in-game updater when started on its own
   (the launcher turns the in-game updater off) or from the release page.
+- Hooks added after the other releases were mapped: `DitherStage` (the sky's dither, the
+  `game_dither` setting), USA `0x7F3B5674`, Europe `0x7F3B5898`, Japan `0x7F3B5980`. Its other
+  addresses were read from each release's generated code (functions.txt and the recompiled
+  bodies): 91 instructions between a 30- and a 26-instruction neighbor in all three, the same
+  words except branch displacements and one address low half, the same r13 offset (-0x7B00). The
+  runtime builds a hook only where r2recomp defines `R2_HOOK_<name>`, so a release whose
+  `hooks.txt` lacks one still builds, keeps the game's own behavior and says so in the log (and,
+  for this one, has no menu or launcher row). To add a later hook to the other releases:
+  `region_map.py` (or the neighbors' offsets, then the code compared word by word as for
+  GfxFifoSetup), the lines in `config/GLRP64` and `config/GWXJ13` `symbols.txt` and `hooks.txt`,
+  and that release's code generated again.
 - Achievements are keyed by the disc's RetroAchievements hash: another release's achievements load
   only if RetroAchievements lists that disc's hash for the set, otherwise the menu says it does
   not know the disc.

@@ -134,8 +134,9 @@ struct Settings {
     // The Steam Deck defaults applied once (settings.cpp load): 1 = glow_occlusion off there (playtest, Dec 3:
     // the depth readback held a Deck at ~23 fps in issue #7, 35 without). The player can turn it back on.
     int deckDefaults = 0;
-    // The game's own dither: a screen-space texture blended over every frame, sized for 640x480;
-    // above that it shows as a coarse grid (the Hoth sky). Off like Dolphin's "Disable Dithering" code.
+    // The game's own dither: a screen-space texture added to the sky dome, sized for 640x480; above
+    // that it shows as a dot grid or coarse checker (issues #19, #28; hle_DitherStage). Off: the
+    // game's strength-0 path. Every release's hooks.txt has the DitherStage hook.
     bool gameDither = false;
     int fps = 60;  // 60, 90, 120 or 144: the emulated retrace rate
     bool showFps = false;

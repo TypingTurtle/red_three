@@ -174,6 +174,7 @@ bool aiCatchUpPending();  // hw.cpp: an audio (AI) block is due and MusyX may ta
 bool aiCatchUpStep();     // hw.cpp: start that block now if MusyX is ready for it
 float cinematicHoldProgress();                // hle_game.cpp: 0-1 while B is held to skip one (0: not held)
 bool moviePlaying();                          // hle_game_glre64.cpp: a movie is streaming
+bool skyDitherHooked();                       // hle_game_glre64.cpp: game_dither works in this release (DitherStage hooked)
 extern u16 g_injectButtons;                   // input.cpp: pressed on port 1 for the game (the cinematic skip)
 void hleFrame();                              // hle_game.cpp: once per guest frame (viFrameHook)
 void hleInit();                               // hle_game.cpp: once, after the function table is built

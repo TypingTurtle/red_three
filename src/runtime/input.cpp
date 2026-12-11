@@ -317,6 +317,15 @@ std::vector<aurora::input::SourceId> s_setUp;  // controllers set up this sessio
 // Done in the controller's bindings, so the Controls page shows them, and undone when the option
 // goes off unless the player changed them since. L / R without bindings of their own are read
 // from the triggers past the profile's threshold (Aurora's emulated triggers).
+// The player's own L TRIGGER = LB and R TRIGGER = RB (Controls page, the option off) look the
+// same in the clicks and were undone at every start: "the game does not save when I bind
+// buttons" (issue #27; the rows read "-" again and LB / RB no longer clicked). The page binds a
+// row's analog half to the button too (menu.cpp bindRow), which the option never does: with LB /
+// RB there the layout is the player's and stays. Each side is judged on its own, since a player
+// may have bound only one of the two (L TRIGGER = LB, then the option on and off again): the
+// player's side keeps its click, the other is read from its trigger again. Z goes back to RB only
+// when R's click left RB, so RB never does both; with R kept on RB, Z stays where the option put
+// it (the right stick click), so it can still be pressed.
 using aurora::binding::Binding;
 using PhysIn = aurora::binding::PhysicalInput;
 bool s_bumperClicks[4];  // per port: the clicks are on the bumpers (the triggers' whole travel is analog)
@@ -330,6 +339,12 @@ bool onlyButton(const std::vector<Binding>& list, SDL_GamepadButton b) {
     if (list.size() != 1) return false;
     const auto* gb = list[0].input.control.get_if<PhysIn::GamepadButton>();
     return gb && gb->button == b;
+}
+
+bool hasButton(const std::vector<Binding>& list, SDL_GamepadButton b) {
+    for (const Binding& x : list)
+        if (const auto* gb = x.input.control.get_if<PhysIn::GamepadButton>(); gb && gb->button == b) return true;
+    return false;
 }
 
 void placeClicks(aurora::pad::ProfileTarget target, bool bumpers, u32 port) {
@@ -350,11 +365,27 @@ void placeClicks(aurora::pad::ProfileTarget target, bool bumpers, u32 port) {
         }
         logf("input", "port %u: the triggers' clicks on LB / RB, Z on the right stick click", port + 1);
     } else if (onlyButton(l, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) && onlyButton(r, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {
-        aurora::pad::set_binding(target, c.l, {});  // read from the triggers again
-        aurora::pad::set_binding(target, c.r, {});
-        if (onlyButton(z, SDL_GAMEPAD_BUTTON_RIGHT_STICK))
-            aurora::pad::set_binding(target, c.z, {buttonBinding(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)});
-        logf("input", "port %u: the triggers' clicks back on the triggers, Z on RB", port + 1);
+        // the player's own binding, side by side (see above)
+        const bool keepL = hasButton(aurora::pad::bindings_for_control(target, c.triggerL), SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        const bool keepR = hasButton(aurora::pad::bindings_for_control(target, c.triggerR), SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+        if (keepL && keepR) {
+            // Logged so a support log shows why the clicks stayed on the bumpers with the option off.
+            logf("input", "port %u: L / R on LB / RB are the player's own (kept)", port + 1);
+            return;
+        }
+        if (!keepL) aurora::pad::set_binding(target, c.l, {});  // read from the trigger again
+        if (!keepR) aurora::pad::set_binding(target, c.r, {});
+        const bool zBack = !keepR && onlyButton(z, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+        if (zBack) aurora::pad::set_binding(target, c.z, {buttonBinding(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)});
+        if (keepL)
+            logf("input", "port %u: L on LB is the player's own (kept); R's click back on the trigger, Z %s", port + 1,
+                 zBack ? "on RB" : "left as it is");
+        else if (keepR)
+            logf("input", "port %u: R on RB is the player's own (kept); L's click back on the trigger, Z left as it is",
+                 port + 1);
+        else
+            logf("input", "port %u: the triggers' clicks back on the triggers, Z %s", port + 1,
+                 zBack ? "on RB" : "left as it is");
     }
 }
 

@@ -115,6 +115,11 @@ if(NOT R2_GAME STREQUAL "GLRE64")
     set(_r2_release_GLRD64 "German release")
     set(_r2_release_GWXJ13 "Japanese release")
     file(READ "${CMAKE_SOURCE_DIR}/recomplauncher.json" _r2_rl)
+    # This release's launcher file is made from these two at configure time: an edit to either
+    # (a new launcher row, DitherStage added to this release's hooks.txt) must reach an existing
+    # build folder's copy without a reconfigure by hand, since the release packaging takes that copy.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/recomplauncher.json"
+                 "${CMAKE_SOURCE_DIR}/config/${R2_GAME_CONFIG}/hooks.txt")
     string(REPLACE "USA release (GLRE64)" "${_r2_release_${R2_GAME}} (${R2_GAME})" _r2_rl "${_r2_rl}")
     string(REPLACE "\"ids\": [\"GLRE64\"]" "\"ids\": [\"${R2_GAME}\"]" _r2_rl "${_r2_rl}")
     string(REPLACE "  \"repo\": \"TypingTurtle/red_three\",\n" "" _r2_rl "${_r2_rl}")
@@ -144,6 +149,25 @@ if(NOT R2_GAME STREQUAL "GLRE64")
     },
     {
       \"id\": \"fast_disc\"" _r2_rl "${_r2_rl}")
+    endif()
+    # the sky's dither row only where game_dither does something: the release's hooks.txt has
+    # DitherStage (hle_game_glre64.cpp builds hle_DitherStage only then; every release's config has it today).
+    # The name must end there, so a later hook whose name starts the same is not taken for it.
+    file(STRINGS "${CMAKE_SOURCE_DIR}/config/${R2_GAME_CONFIG}/hooks.txt" _r2_dither_hook REGEX "^hle[ \t]+DitherStage([ \t#]|$)")
+    if(NOT _r2_dither_hook)
+        string(FIND "${_r2_rl}" "    {\n      \"id\": \"dither\"" _r2_rl_d0)
+        if(_r2_rl_d0 EQUAL -1)
+            message(FATAL_ERROR "recomplauncher.json: no \"dither\" row to remove from ${R2_GAME}'s copy (its text changed?)")
+        endif()
+        string(SUBSTRING "${_r2_rl}" ${_r2_rl_d0} -1 _r2_rl_tail)
+        string(FIND "${_r2_rl_tail}" "\n    },\n" _r2_rl_d1)  # (the row's own closing brace: rows are indented 4)
+        if(_r2_rl_d1 EQUAL -1)
+            message(FATAL_ERROR "recomplauncher.json: the \"dither\" row has no end in ${R2_GAME}'s copy (its text changed?)")
+        endif()
+        math(EXPR _r2_rl_d1 "${_r2_rl_d0} + ${_r2_rl_d1} + 8")
+        string(SUBSTRING "${_r2_rl}" 0 ${_r2_rl_d0} _r2_rl_head)
+        string(SUBSTRING "${_r2_rl}" ${_r2_rl_d1} -1 _r2_rl_tail)
+        set(_r2_rl "${_r2_rl_head}${_r2_rl_tail}")
     endif()
     file(WRITE "${CMAKE_BINARY_DIR}/recomplauncher.json" "${_r2_rl}")
 endif()

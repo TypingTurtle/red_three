@@ -1439,6 +1439,13 @@ void pageDisplay(settings::Settings& s) {
     if (toggleRow("Fill menu backgrounds", s.tileMenus,
                   "Widescreen: the menus' panel backgrounds repeat into the sides of the screen."))
         s_changed = true;
+    // (issues #19, #28; hle_DitherStage: only in releases whose hooks.txt has it)
+    if (skyDitherHooked() &&
+        toggleRow("Sky dither pattern", s.gameDither,
+                  "The game adds a dither pattern to the sky, made for the GameCube's 640x480. At higher "
+                  "resolutions and on wide screens it shows as a grid of dots or a checker. Off: a smooth sky. "
+                  "A change shows when the game next sets up the sky."))
+        s_changed = true;
     heading("PERFORMANCE");
     if (std::size(settings::kFpsChoices) > 1 &&
         fpsRow("Frame rate", s.fps, "Above 60 the game runs more frames per second at its normal speed."))

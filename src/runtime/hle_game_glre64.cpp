@@ -1229,6 +1229,45 @@ void hle_GXSetTexCoordGen2(Ctx& c) {
     orig_GXSetTexCoordGen2(c);
 }
 
+// The sky's dither (issue #19: the "checkerboard" at 48:9; issue #28: a dot pattern at 1080p). The
+// material setup 0x7F3C9C00 (at 0x7F3CA9D4, for materials with flag 0x8000 at +0x14: the sky dome)
+// calls DitherStage (0x7F3B5674), which adds a TEV stage CPREV + (TEXC - 0.5) * K3.R (alpha
+// APREV - TEXA * K3.R) over a 4x4 RGBA8 pattern (0x0005EC40) through a projected texgen from
+// position, post matrix 0x4C (XF 0x530: the projection times 143.9). K3.R is the level's dither
+// strength, byte +0x5C of the block at [r13-0x7B00] (copied from the level descriptor +0x8C by
+// 0x7F313448). The post matrix ties the pattern to the picture, not to pixels: it spans ~1151
+// texels across the screen at any width, so above 640x480 each texel covers several pixels and
+// the noise becomes a visible dot grid (a coarse diagonal checker at 5120 wide, period ~18 px).
+// With strength 0 the game itself leaves the stage out (DitherStage returns before setting
+// anything up); unless the game_dither setting is on (off by default) the hook takes that path, so
+// nothing is read or written here. R2_RS_DITHER_OLD=1: the game's dither whatever the setting.
+// Only a release whose hooks.txt has DitherStage builds this (R2_HOOK_DitherStage: every release's
+// config has it; Europe 0x7F3B5898, Japan 0x7F3B5980, the same code).
+#ifdef R2_HOOK_DitherStage
+static bool skyDitherOn() {
+    static const bool old = envFlag("R2_RS_DITHER_OLD");
+    return old || settings::get().gameDither;
+}
+static int s_skyDither = -1;  // what the log last said (hleInit's line at start)
+
+void hle_DitherStage(Ctx& c) {
+    const bool on = skyDitherOn();
+    if (int(on) != s_skyDither) {  // (changed in the launcher or the menu since that line)
+        logf("gfx", "sky dither: %s", on ? "the game's (game_dither=1)" : "off (game_dither=0)");
+        s_skyDither = on;
+    }
+    if (!on) return;  // = the game's own path for strength 0
+    orig_DitherStage(c);
+}
+#endif
+bool skyDitherHooked() {
+#ifdef R2_HOOK_DitherStage
+    return true;
+#else
+    return false;
+#endif
+}
+
 // The aim reticles (the AT-ST's on Ralltiir and Dubrillion, item 13). TargetingHud (0x7F5B4298)
 // places each of its pieces with the HUD's 2D transform (set by 0x7F59E200 at 0x8009EEAC: the
 // NDC point, then the pixel scales) at a point it projected with the scene's camera, which
@@ -2779,6 +2818,14 @@ void hleInit() {
     if (s_perfHle) logf("perf", "R2_PERF_HLE: native PSMTXConcat, PSMTXMultVec, Mtx43ToMtxScaled");
 #else
     if (s_perfHle) logf("perf", "R2_PERF_HLE: not in this build (no FMA/SSSE3 target)");
+#endif
+#ifdef R2_HOOK_DitherStage
+    s_skyDither = skyDitherOn();
+    logf("gfx", "sky dither: %s", envFlag("R2_RS_DITHER_OLD") ? "the game's (R2_RS_DITHER_OLD=1)"
+                                  : s_skyDither               ? "the game's (game_dither=1)"
+                                                              : "off (game_dither=0, the default)");
+#else
+    logf("gfx", "sky dither: the game's (DitherStage is not in this build's hooks.txt; game_dither has no effect)");
 #endif
     replaceFn(kAddr.streamReadDoneFn, hle_StreamReadDone);
     replaceFn(kAddr.progressLoadFn, hle_ProgressLoad);
