@@ -1,0 +1,86 @@
+From 3044fc20cf1e3aa7323105cea619fb24b6a94547 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 16:19:31 -0600
+Subject: [PATCH] VR: R2_PERF_STEREO=1 - the three stereo speedups together
+
+R2_PERF_STEREO=1 turns on R2_PERF_STEREO_BATCH, _UNIFORM and _MERGE together; each one's own
+switch (0 or 1) still overrides it, for bisecting. Off by default. They change only draws split
+for both eyes, so nothing outside VR or the stereo test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERVae6xrb3ATT45Sr5pns7
+---
+ lib/gfx/recording.cpp        | 19 +++++++++++--------
+ lib/gfx/stereo_batch.hpp     |  4 ++++
+ lib/gx/command_processor.cpp |  5 +----
+ 3 files changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 35e8855..1c8c2e2 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1738,19 +1738,22 @@ void pop_debug_group() {
+ }
+ 
+ namespace aurora::gfx {
++bool stereo_switch(const char* name) noexcept {
++  if (const char* e = std::getenv(name); e != nullptr && *e != '\0') {
++    return *e == '1';
++  }
++  // (off by default: same-moment pictures proved identical in some scenes only, docs/VR_DESIGN.md)
++  const char* all = std::getenv("R2_PERF_STEREO");
++  return all != nullptr && *all == '1';
++}
++
+ bool stereo_batch_enabled() noexcept {
+-  static const bool on = [] {
+-    const char* e = std::getenv("R2_PERF_STEREO_BATCH");
+-    return e != nullptr && *e == '1';
+-  }();
++  static const bool on = stereo_switch("R2_PERF_STEREO_BATCH");
+   return on;
+ }
+ 
+ bool stereo_merge_enabled() noexcept {
+-  static const bool on = [] {
+-    const char* e = std::getenv("R2_PERF_STEREO_MERGE");
+-    return stereo_batch_enabled() && e != nullptr && *e == '1';
+-  }();
++  static const bool on = stereo_batch_enabled() && stereo_switch("R2_PERF_STEREO_MERGE");
+   return on;
+ }
+ 
+diff --git a/lib/gfx/stereo_batch.hpp b/lib/gfx/stereo_batch.hpp
+index d71827c..d210041 100644
+--- a/lib/gfx/stereo_batch.hpp
++++ b/lib/gfx/stereo_batch.hpp
+@@ -11,6 +11,10 @@ struct DrawData;
+ } // namespace aurora::gx
+ 
+ namespace aurora::gfx {
++// R2_PERF_STEREO=1 turns on the batch, the right eye's uniform from the left's and the merging
++// together (off by default); each one's own switch (R2_PERF_STEREO_BATCH, _UNIFORM, _MERGE = 0 or
++// 1) overrides it, for bisecting
++bool stereo_switch(const char* name) noexcept;
+ bool stereo_batch_enabled() noexcept;
+ // Where push_command puts what follows: -1 the pass (ends a run), 0 a run's left eye (the pass),
+ // 1 a run's right eye (held until the run ends)
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index c0f0884..08a6948 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1137,10 +1137,7 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
+ 
+ // R2_PERF_STEREO_UNIFORM=1 (Red Three VR): the right eye's uniform block made from the left eye's
+ static bool stereo_uniform_reuse() noexcept {
+-  static const bool on = [] {
+-    const char* e = std::getenv("R2_PERF_STEREO_UNIFORM");
+-    return e != nullptr && *e == '1';
+-  }();
++  static const bool on = gfx::stereo_switch("R2_PERF_STEREO_UNIFORM");
+   return on;
+ }
+ // R2_PERF_STEREO_MERGE: the previous draw went into both eyes (a run of the batch) and left the
+-- 
+2.43.0
+

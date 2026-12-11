@@ -137,12 +137,15 @@ static u64 s_movieReadTb = 0;  // the last disc read from a movie file (discIsMo
 double secondsSinceMovieRead() { return s_movieReadTb ? double(tbNow() - s_movieReadTb) / double(kTbClock) : 1e9; }
 void setDvdBoost(double boost) { s_dvdBoost = boost < 1.0 ? 1.0 : boost; }
 
-void viSetRate(int fps) {
-    s_viHz = fps == 60 ? 60000.0 / 1001.0 : double(fps);
+void viSetRate(double fps) {
+    s_viHz = fps == 60.0 ? 60000.0 / 1001.0 : fps;
     kViPeriod = u64(double(kTbClock) / s_viHz + 0.5);
     logf("vi", "retrace rate %.2f Hz", s_viHz);
 }
 double viRate() { return s_viHz; }
+// R2_GAME_HZ=hmd (vr/openxr.cpp, the retrace's lock to the headset): ns asked for, in timebase ticks
+static std::atomic<int64_t> s_viTrimTb{0};
+void viTrim(int64_t ns) { s_viTrimTb.fetch_add(ns * int64_t(kTbClock / 1000) / 1'000'000, std::memory_order_relaxed); }
 u32 viRetraceCount() { return s_viFrames; }
 // For a freeze capture (profiler.cpp): interrupts and the retrace, read from another thread
 std::string hwState() {
@@ -238,7 +241,10 @@ void onVi() {
     const u64 late = due && now > due ? now - due : 0;
     if (late < kViPeriod / 4) lateEma = lateEma * 0.9 + double(late) * 0.1;
     const u64 early = std::min(u64(lateEma), kViPeriod / 8);
-    s_viDueTb = s_viFrameStartTb + kViPeriod - early;
+    // R2_GAME_HZ=hmd: the lock to the headset's frames moves this retrace a little (viTrim; 0 otherwise)
+    const int64_t maxTrim = int64_t(kViPeriod / 32);
+    const int64_t trim = std::clamp(s_viTrimTb.exchange(0, std::memory_order_relaxed), -maxTrim, maxTrim);
+    s_viDueTb = u64(int64_t(s_viFrameStartTb + kViPeriod - early) + trim);
     if (benchUncap()) {  // (test only) the retrace waits for the game: events.cpp idleSkip
         g_benchViWanted = s_viDueTb;
         // held until the game idles for it (events.cpp idleSkip) or spins on VCOUNT (viRead);
@@ -653,10 +659,10 @@ u8 iplReadByte() {
     const u32 a = (s_ipl.cmd & 0x7FFFFFFF) >> 6;
     u8 v = 0;
     if ((s_ipl.cmd & 0x7FFFFF00) == 0x20000000) {  // RTC
-        // the console's real-time clock: local time since 2000-01-01, the same clock the guest
-        // time base was set from (cpu.cpp timeBaseInit; it was UTC before, and still is in an
-        // automated run without R2_CLOCK)
-        const u32 secs = rtcSeconds();
+        // the console's real-time clock, since 2000-01-01: the same clock the guest time base was set
+        // from (cpu.cpp timeBaseInit: local time; UTC in an automated run without R2_CLOCK).
+        // Deterministic (netplay): the same on both machines (2010-01-01, then the guest clock).
+        const u32 secs = deterministic() ? u32(315532800 + tbNow() / kTbClock) : rtcSeconds();
         v = u8(secs >> (24 - 8 * (s_ipl.pos & 3)));
     } else if ((s_ipl.cmd & 0x7FFFFF00) == 0x20000100) {  // SRAM
         v = s_sram[s_ipl.pos & 63];
@@ -1714,6 +1720,7 @@ static u16 miRead(u32 off) { return mi[(off & 0xFF) / 2]; }
 static void miWrite(u32 off, u16 v) { mi[(off & 0xFF) / 2] = v; }
 
 u32 ioRead(u32 a, int size) {
+    detAdvance(20);  // (deterministic clock: a register read takes 0.5 us - polling loops see time pass)
     if (a < 0xCC000000u) {
         // EFB reads: GXPeekZ (bits 22-23 = 1) read back from Aurora (gx_bridge.cpp efbPeekZ)
         const u32 v = ((a >> 22) & 3) == 1 ? rt::gfx::efbPeekZ((a >> 2) & 0x3FF, (a >> 12) & 0x3FF) : 0;

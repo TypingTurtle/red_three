@@ -1,0 +1,218 @@
+VR two-player (Red Three, docs/VR_TWO_PLAYER_DESIGN.md stage 5): the window's presents measured and paced, so the
+window never holds the headset. The window presents on the render thread after the frame's headset picture is handed
+over (frameEncode / frameSubmitted); a present that waits for the monitor's refresh (FIFO, FIFO relaxed) would hold the
+render thread and with it the headset's next picture and the game's next frame. aurora::vr::set_window_pacing turns on,
+for the primary (window) target only: a budget of 2 presents refilled at the window display's refresh rate when the
+present mode can wait (or always, a test value), a present skipped when the budget is empty (the window keeps its last
+picture: it drops a frame, the headset does not), the budget emptied and one present more skipped after a present that took over 2 ms (it waited: the queue was full,
+as when the display's real refresh is a little under the rate SDL reports, e.g. 59.94 Hz reported as 60);
+no present at all while set_window_hidden(true) (minimized, hidden); counts and times read by
+take_window_present_stats (the runtime's 30 s line). A test value presents with vsync (the present mode that can wait).
+Until set_window_pacing(on) nothing changes: one branch on an atomic flag per present.
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index 52210df..2d47908 100755
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -61,6 +61,39 @@ void want_menu_picture() noexcept;
+ wgpu::Texture menu_picture() noexcept;
+ void menu_picture_extent(uint32_t& width, uint32_t& height) noexcept;
+ 
++// Red Three, VR two-player (stage 5, docs/VR_TWO_PLAYER_DESIGN.md): the window's presents measured
++// and paced. The window presents on the render thread after the headset's picture of the frame is
++// handed over; a present that waits for the monitor's refresh (a FIFO present mode) would hold the
++// render thread, and with it the headset's next picture and the game's next frame. Paced, a present
++// that could wait is skipped instead (the window keeps its last picture: it drops a frame, the
++// headset does not). Nothing of it runs until set_window_pacing turns it on (any thread).
++struct WindowPacing {
++  bool on = false;
++  // the window's display refresh, Hz (0: unknown): with a present mode that can wait (FIFO, FIFO
++  // relaxed), at most this many presents a second (a budget of 2 presents, refilled at this rate)
++  float refreshHz = 0.f;
++  // tests: the budget in every present mode (the window held to refreshHz, as on a slower monitor)
++  bool budgetAlways = false;
++  // tests: the window presents with vsync (FIFO relaxed or FIFO), the present mode that can wait
++  bool vsync = false;
++};
++void set_window_pacing(const WindowPacing& pacing) noexcept;
++// With pacing on: the window is minimized or hidden (any thread). No present at all while it is:
++// the last picture stays, nothing waits on a surface nobody sees.
++void set_window_hidden(bool hidden) noexcept;
++// With pacing on: the window's presents since the last call (render thread counts; any thread reads).
++struct WindowPresentStats {
++  uint64_t presented = 0;      // presents made
++  uint64_t skippedHidden = 0;  // frames not presented: the window minimized or hidden
++  uint64_t skippedBudget = 0;  // frames not presented: the budget (a present could have waited)
++  uint64_t unavailable = 0;    // frames the surface did not take (not presentable, outdated, lost, zero size)
++  uint64_t slow = 0;           // presents whose acquire + present took over 2 ms (the budget then waits a refill)
++  double callMsSum = 0.0, callMsMax = 0.0;  // acquire + encode + submit + present, per present
++  double intervalMsMax = 0.0;  // the longest time between two presents
++  uint32_t presentMode = 0;    // wgpu::PresentMode of the last present (0: none)
++};
++WindowPresentStats take_window_present_stats() noexcept;
++
+ namespace detail {
+ void set_screen_picture(wgpu::Texture picture, float aspect) noexcept;
+ void set_window_picture(wgpu::Texture picture) noexcept;
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+index 672fb8f..cf45780 100755
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -7,11 +7,13 @@
+ #include "../internal.hpp"
+ #include "../window.hpp"
+ 
++#include <aurora/vr_hooks.hpp>
+ #include <aurora/webgpu.hpp>
+ #include <tracy/Tracy.hpp>
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <cmath>
+ #include <functional>
+ #include <mutex>
+@@ -282,6 +284,84 @@ bool set_xfb_target(PresentTargetId id) noexcept {
+ 
+ PresentTargetId xfb_target() noexcept { return g_xfbTarget.load(std::memory_order_acquire); }
+ 
++namespace r3window {
++// Red Three, VR two-player (stage 5): the window's presents measured and paced (vr_hooks.hpp
++// set_window_pacing). The flags are set from any thread; the budget and its clock are the render
++// worker's (submit); the counts are read by take_window_present_stats under g_statsMutex.
++using Clock = std::chrono::steady_clock;
++std::atomic_bool g_on = false;
++std::atomic_bool g_hidden = false;
++std::atomic_bool g_budgetAlways = false;
++std::atomic<float> g_hz = 0.f;
++std::mutex g_statsMutex;
++vr::WindowPresentStats g_stats;  // (under g_statsMutex)
++constexpr double kCap = 2.0;     // presents the budget holds at most (no credit lost when the game is a little faster)
++double g_credit = kCap;          // (render worker)
++Clock::time_point g_creditAt{}, g_lastPresent{};  // (render worker)
++
++bool waits(wgpu::PresentMode mode) noexcept {
++  return mode == wgpu::PresentMode::Fifo || mode == wgpu::PresentMode::FifoRelaxed;
++}
++
++// (render worker) whether this frame's window present goes ahead
++bool admit(wgpu::PresentMode mode) noexcept {
++  if (g_hidden.load(std::memory_order_acquire)) {
++    std::lock_guard lock{g_statsMutex};
++    g_stats.skippedHidden++;
++    return false;
++  }
++  const float hz = g_hz.load(std::memory_order_acquire);
++  if (!(hz > 1.f) || !(waits(mode) || g_budgetAlways.load(std::memory_order_acquire))) {
++    return true;
++  }
++  const auto now = Clock::now();
++  if (g_creditAt.time_since_epoch().count() != 0) {
++    g_credit = std::min(kCap, g_credit + std::chrono::duration<double>(now - g_creditAt).count() * double(hz));
++  }
++  g_creditAt = now;
++  if (g_credit < 1.0) {
++    std::lock_guard lock{g_statsMutex};
++    g_stats.skippedBudget++;
++    return false;
++  }
++  g_credit -= 1.0;
++  return true;
++}
++
++// (render worker) the outcome of an admitted present, counted when submit returns
++struct Note {
++  bool on = false;
++  bool presented = false;
++  wgpu::PresentMode mode = wgpu::PresentMode::Undefined;
++  Clock::time_point t0{};
++  ~Note() {
++    if (!on) {
++      return;
++    }
++    const auto now = Clock::now();
++    std::lock_guard lock{g_statsMutex};
++    if (!presented) {
++      g_stats.unavailable++;
++      return;
++    }
++    const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
++    g_stats.presented++;
++    g_stats.callMsSum += ms;
++    g_stats.callMsMax = std::max(g_stats.callMsMax, ms);
++    if (ms > 2.0) {
++      g_stats.slow++;
++      g_credit = std::min(g_credit, 0.0) - 1.0;  // (it waited: the queue was full; one present more is skipped to drain it)
++    }
++    if (g_lastPresent.time_since_epoch().count() != 0) {
++      g_stats.intervalMsMax =
++          std::max(g_stats.intervalMsMax, std::chrono::duration<double, std::milli>(now - g_lastPresent).count());
++    }
++    g_lastPresent = now;
++    g_stats.presentMode = static_cast<uint32_t>(mode);
++  }
++};
++} // namespace r3window
++
+ namespace present {
+ 
+ bool is_sdl_xfb() noexcept {
+@@ -321,6 +401,15 @@ void submit(const Request& request) {
+   if (!snapshot.state || !request.source.view) {
+     return;
+   }
++  // Red Three, VR two-player (stage 5): the window's present paced and measured (r3window above)
++  r3window::Note r3note;
++  if (request.primary && r3window::g_on.load(std::memory_order_acquire)) [[unlikely]] {
++    if (!r3window::admit(snapshot.presentMode)) {
++      return;
++    }
++    r3note.on = true;
++    r3note.mode = snapshot.presentMode;
++  }
+ 
+   window::SurfaceLock activityLock{snapshot.sdlManaged};
+   auto& target = *snapshot.state;
+@@ -355,6 +444,9 @@ void submit(const Request& request) {
+   }
+ 
+   wgpu::SurfaceTexture surfaceTexture;
++  if (r3note.on) {
++    r3note.t0 = r3window::Clock::now();
++  }
+   {
+     ZoneScopedN("Acquire texture");
+     target.surface.GetCurrentTexture(&surfaceTexture);
+@@ -455,6 +547,7 @@ void submit(const Request& request) {
+   }
+   if (status) {
+     target.status = PresentTargetStatus::Ready;
++    r3note.presented = true;
+     if (request.primary) {
+       after_present();
+     }
+@@ -624,3 +717,24 @@ bool ensure_sdl_target() {
+ 
+ } // namespace present
+ } // namespace aurora::gfx
++
++namespace aurora::vr {
++void set_window_pacing(const WindowPacing& pacing) noexcept {
++  using namespace gfx::r3window;
++  g_hz.store(pacing.refreshHz, std::memory_order_release);
++  g_budgetAlways.store(pacing.budgetAlways, std::memory_order_release);
++  if (pacing.on && pacing.vsync) {
++    gfx::present::set_vsync(true);  // (tests: the present mode that can wait)
++  }
++  g_on.store(pacing.on, std::memory_order_release);
++}
++
++void set_window_hidden(bool hidden) noexcept { gfx::r3window::g_hidden.store(hidden, std::memory_order_release); }
++
++WindowPresentStats take_window_present_stats() noexcept {
++  std::lock_guard lock{gfx::r3window::g_statsMutex};
++  const WindowPresentStats out = gfx::r3window::g_stats;
++  gfx::r3window::g_stats = WindowPresentStats{};
++  return out;
++}
++} // namespace aurora::vr

@@ -1,0 +1,328 @@
+VR + two monitors (Red Three, notes vr2m: VR two-player with a second display, Sam's decision of Dec 9): player 1 in the
+headset, player 2 on the second window (patches 0156-0158: the band to the mirror target), and the main window - for
+people watching - shows a COPY of one of player 1's eyes. On top of 0150-0158, which stay as they are.
+1. aurora::coop::set_eye_to_main(eye): with player 2's band away (set_band_away), a frame whose XFB holds both eyes side
+by side (stereo on, the game copied a picture this frame, not a VR screen frame) copies that eye's half of the XFB into
+a texture of its own (one texture copy after the frame's work: nothing is drawn again) and presents it to the main
+window at the eye's own shape (its frustum's tangents), fitted with black bars: nothing cut, nothing stretched. The
+headset still gets the XFB. A VR screen frame keeps patch 0153's flat picture on the main window (and so on the second
+window, which mirrors the main window's picture when it does not show the band). Each change of what the main window
+shows is logged (the first 60).
+2. coop::main_picture(): the main window's picture of the frame as presented, inside frameEncode (frame dumps).
+3. vr::Hooks::frameTap / frameTapSubmitted (tests): a second pair of hooks called right after frameEncode /
+frameSubmitted, so frame dumps can read pictures back while a headset's runtime (or its stand-in) owns the first pair.
+Off (set_eye_to_main never called, no frameTap): nothing changes - one atomic load a frame, one pointer test.
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index eba9560..a76a27b 100755
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -30,6 +30,13 @@ struct Hooks {
+                       uint32_t width, uint32_t height) = nullptr;
+   // Right after that frame's commands were submitted to the queue.
+   void (*frameSubmitted)(const wgpu::Device& device) = nullptr;
++  // Red Three, VR + two monitors (patch 0159), tests only: a second pair, called right after
++  // frameEncode (the same arguments, the same encoder) and right after frameSubmitted, so a frame
++  // dump can read pictures back while a headset's runtime (or its stand-in) owns the first pair.
++  // Unset: nothing.
++  void (*frameTap)(const wgpu::Device& device, const wgpu::CommandEncoder& encoder, const wgpu::Texture& picture,
++                   uint32_t width, uint32_t height) = nullptr;
++  void (*frameTapSubmitted)(const wgpu::Device& device) = nullptr;
+ };
+ 
+ Hooks& hooks() noexcept;
+@@ -149,7 +156,22 @@ vr::WindowPresentStats take_target_present_stats(uint64_t id) noexcept;
+ // Inside vr::Hooks::frameEncode: the picture this frame presents to the mirror target, exactly as
+ // presented (fitted to the target, without the bars); null on other frames.
+ wgpu::Texture mirror_picture() noexcept;
++// VR + two monitors (patch 0159; VR two-player with a second display): player 1 is in the headset,
++// player 2's band goes to the mirror target (set_band_away), and the main window - for people
++// watching - shows a COPY of one of player 1's eyes: on a frame whose picture is the two eyes side by
++// side (stereo, not a VR screen frame), that eye's half of the picture is copied aside (a texture
++// copy: nothing is drawn again) and presented at the eye's own shape (its frustum's tangents), fitted
++// to the main window with black bars - nothing cut, nothing stretched. The mirror target gets the
++// same copy on such a frame when it does not show the band (one-player VR in the same session). A VR
++// screen frame (a menu, a movie, a cutscene, the pause screen) keeps patch 0153's flat picture on both
++// windows. eye: 0 the left eye, 1 the right one, -1 off (the default: nothing of it runs). Any thread;
++// taken at the next frame's present.
++void set_eye_to_main(int eye) noexcept;
++// Inside vr::Hooks::frameEncode / frameTap, with set_eye_to_main on: the main window's picture of this
++// frame exactly as presented (fitted to the window, without the bars); null on other frames and off.
++wgpu::Texture main_picture() noexcept;
+ namespace detail {
+ void set_mirror_picture(wgpu::Texture picture) noexcept;
++void set_main_picture(wgpu::Texture picture) noexcept;  // (patch 0159)
+ }
+ } // namespace aurora::coop
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index 3de315a..53bdd02 100755
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -327,20 +327,23 @@ void end_frame() noexcept {
+ #endif
+   gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
+   // VR (vr_hooks.hpp): the picture as the window gets it, for the headset
+-  wgpu::Texture vrPicture, vrWindow, coopMirror;
+-  if (vr::hooks().frameEncode) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
++  wgpu::Texture vrPicture, vrWindow, coopMirror, coopMain;
++  // (patch 0159: or only the tests' second pair, frameTap)
++  if (vr::hooks().frameEncode || vr::hooks().frameTap) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
+     coopMirror = gfx::detail::mirror_presented();  // (patch 0156: co-op on two monitors, the mirror's picture)
++    coopMain = gfx::detail::main_presented();      // (patch 0159: VR + two monitors, the main window's picture)
+     vrPicture = gfx::detail::xfb_present_source().texture;
+     vrWindow = gfx::detail::band_presented();  // (VR two-player: what the window shows)
+     if (!vrWindow) {
+       vrWindow = gfx::vr_screen::window_flat().texture;  // (patch 0153: a screen frame's flat picture)
+     }
+   }
+-  gfx::end_frame([vrPicture, vrWindow, coopMirror, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
++  gfx::end_frame([vrPicture, vrWindow, coopMirror, coopMain, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
+                                                                     std::vector<gfx::AfterSubmitCallback> callbacks) {
+     const auto& vrHooks = vr::hooks();
+     vr::detail::set_window_picture(vrWindow);
+     coop::detail::set_mirror_picture(coopMirror);
++    coop::detail::set_main_picture(coopMain);  // (patch 0159)
+     vr::detail::set_screen_picture(vrScreen ? gfx::vr_screen::mono() : wgpu::Texture{}, gfx::vr_screen::mono_aspect());
+     {
+       // (render thread) the texture is let go after 120 frames without a request (the menu closed)
+@@ -361,6 +364,9 @@ void end_frame() noexcept {
+       vrHooks.frameEncode(g_device, encoder, vrPicture, vrPicture ? vrPicture.GetWidth() : 0,
+                           vrPicture ? vrPicture.GetHeight() : 0);
+     }
++    if (vrHooks.frameTap) [[unlikely]] {  // (patch 0159, tests: the frame dumps' read back beside a headset's hooks)
++      vrHooks.frameTap(g_device, encoder, vrPicture, vrPicture ? vrPicture.GetWidth() : 0, vrPicture ? vrPicture.GetHeight() : 0);
++    }
+     constexpr wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
+     const auto commands = encoder.Finish(&cmdBufDescriptor);
+     {
+@@ -370,6 +376,9 @@ void end_frame() noexcept {
+     if (vrHooks.frameSubmitted) {
+       vrHooks.frameSubmitted(g_device);
+     }
++    if (vrHooks.frameTapSubmitted) [[unlikely]] {  // (patch 0159)
++      vrHooks.frameTapSubmitted(g_device);
++    }
+     for (auto& callback : callbacks) {
+       if (callback) {
+         callback();
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+index 2f40405..1e60cb5 100755
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -155,6 +155,7 @@ std::atomic g_xfbTarget = InvalidPresentTarget;
+ std::atomic g_mirrorTarget = InvalidPresentTarget;  // (Red Three, patch 0156: coop::set_mirror_target)
+ std::atomic_bool g_bandAway = false;                 // (Red Three, patch 0157: coop::set_band_away)
+ std::atomic_bool g_mirrorMenu = false;               // (Red Three, patch 0158: coop::set_mirror_menu)
++std::atomic_int g_eyeToMain = -1;                    // (Red Three, patch 0159: coop::set_eye_to_main)
+ 
+ std::shared_ptr<present::TargetState> find_target(PresentTargetId id) {
+   std::lock_guard lock{g_targetsMutex};
+@@ -388,6 +389,7 @@ namespace present {
+ PresentTargetId mirror_target() noexcept { return g_mirrorTarget.load(std::memory_order_acquire); }
+ bool band_away() noexcept { return g_bandAway.load(std::memory_order_acquire); }
+ bool mirror_menu() noexcept { return g_mirrorMenu.load(std::memory_order_acquire); }
++int eye_to_main() noexcept { return g_eyeToMain.load(std::memory_order_acquire); }
+ 
+ bool is_sdl_xfb() noexcept {
+   const auto target = find_target(xfb_target());
+@@ -772,6 +774,7 @@ namespace aurora::coop {
+ namespace {
+ constexpr Module CoopLog{"aurora::coop"};
+ wgpu::Texture g_mirrorPicture;  // (render worker: inside frameEncode)
++wgpu::Texture g_mainPicture;    // (render worker: inside frameEncode; patch 0159)
+ } // namespace
+ 
+ uint64_t create_window_target(SDL_Window* window, uint32_t width, uint32_t height, float scale, bool vsync,
+@@ -823,6 +826,15 @@ void set_mirror_menu(bool on) noexcept {
+   }
+ }
+ 
++void set_eye_to_main(int eye) noexcept {
++  const int v = eye == 0 || eye == 1 ? eye : -1;
++  if (gfx::g_eyeToMain.exchange(v, std::memory_order_acq_rel) != v) {
++    CoopLog.info("the main window: {}", v < 0 ? "the picture as before (patch 0159 off)"
++                                              : v == 0 ? "a copy of the left eye in play (patch 0159: fitted at the eye's shape, bars)"
++                                                       : "a copy of the right eye in play (patch 0159: fitted at the eye's shape, bars)");
++  }
++}
++
+ void set_target_pacing(uint64_t id, const vr::WindowPacing& pacing) noexcept {
+   const auto target = gfx::find_target(id);
+   if (!target) {
+@@ -854,4 +866,6 @@ vr::WindowPresentStats take_target_present_stats(uint64_t id) noexcept {
+ 
+ wgpu::Texture mirror_picture() noexcept { return g_mirrorPicture; }
+ void detail::set_mirror_picture(wgpu::Texture picture) noexcept { g_mirrorPicture = std::move(picture); }
++wgpu::Texture main_picture() noexcept { return g_mainPicture; }
++void detail::set_main_picture(wgpu::Texture picture) noexcept { g_mainPicture = std::move(picture); }
+ } // namespace aurora::coop
+diff --git a/lib/gfx/present_target.hpp b/lib/gfx/present_target.hpp
+index 1b796d5..25a5e34 100755
+--- a/lib/gfx/present_target.hpp
++++ b/lib/gfx/present_target.hpp
+@@ -50,6 +50,8 @@ PresentTargetId mirror_target() noexcept;
+ bool band_away() noexcept;
+ // Red Three, two monitors (patch 0158): the mirror target gets the frame's ImGui draw data too (coop::set_mirror_menu)
+ bool mirror_menu() noexcept;
++// Red Three, VR + two monitors (patch 0159): the eye the main window shows a copy of (-1: off; coop::set_eye_to_main)
++int eye_to_main() noexcept;
+ bool is_sdl_xfb() noexcept;
+ // Rebinds the primary SDL target's surface after it was released or lost.
+ bool ensure_sdl_target();
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index e21cad1..971c639 100755
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -638,6 +638,34 @@ webgpu::TextureWithSampler g_band;
+ bool g_bandDrawn = false, g_bandCopied = false;
+ // Red Three, co-op on two monitors (patch 0156): the picture this frame presents to the mirror target
+ wgpu::Texture g_mirrorPresented;
++// Red Three, VR + two monitors (patch 0159, coop::set_eye_to_main): one eye's half of the XFB, copied
++// aside for the main window, and the picture presented to the main window this frame (frame dumps)
++webgpu::TextureWithSampler g_eye;
++wgpu::Texture g_mainPresented;
++
++const webgpu::TextureWithSampler& acquire_eye(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
++  if (!g_eye.texture || g_eye.size.width != width || g_eye.size.height != height || g_eye.format != format) {
++    const wgpu::Extent3D size{width, height, 1};
++    const wgpu::TextureDescriptor desc{
++        .label = "Main window: a copy of one eye",
++        .usage = wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc,
++        .dimension = wgpu::TextureDimension::e2D,
++        .size = size,
++        .format = format,
++        .mipLevelCount = 1,
++        .sampleCount = 1,
++    };
++    auto texture = webgpu::g_device.CreateTexture(&desc);
++    auto view = texture.CreateView();
++    g_eye = webgpu::TextureWithSampler{
++        .texture = std::move(texture),
++        .view = std::move(view),
++        .size = size,
++        .format = format,
++    };
++  }
++  return g_eye;
++}
+ 
+ const webgpu::TextureWithSampler& acquire_band(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+   if (!g_band.texture || g_band.size.width != width || g_band.size.height != height || g_band.format != format) {
+@@ -782,7 +810,8 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
+   g_xfbCopied = false;
+   g_bandDrawn = false;
+   g_bandCopied = false;
+-  g_mirrorPresented = {};
++  g_mirrorPresented = {};
++  g_mainPresented = {};
+ 
+   current_render_passes().emplace_back();
+   auto& pass = current_render_passes()[0];
+@@ -801,6 +830,8 @@ bool xfb_copied_this_frame() noexcept { return g_xfbCopied; }
+ 
+ wgpu::Texture mirror_presented() noexcept { return g_mirrorPresented; }
+ 
++wgpu::Texture main_presented() noexcept { return g_mainPresented; }
++
+ wgpu::Texture band_presented() noexcept { return g_bandCopied && g_band.view ? g_band.texture : wgpu::Texture{}; }
+ 
+ bool note_band_drawn() noexcept {
+@@ -845,6 +876,7 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   // and the band goes to the mirror target below)
+   const bool bandAway = present::band_away();
+   const bool band = g_bandCopied && g_band.view && !bandAway;
++  bool screenFrame = false;  // (patch 0159)
+   if (band) {
+     source = g_band;
+     scaleX = 1.f;
+@@ -854,6 +886,57 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+     // as the game composed it, kept before the XFB was redrawn as the eyes see the screen; the same
+     // size and sampling as the XFB, so the VI widening and the present aspect stay as they are)
+     source = std::move(flat);
++    screenFrame = true;
++  }
++  // Red Three, VR + two monitors (patch 0159, coop::set_eye_to_main): with player 2's band away (on the
++  // second window), a frame whose XFB holds both eyes side by side - stereo on, the game copied a
++  // picture this frame, not a VR screen frame - gives the main window a copy of one eye: that half of
++  // the XFB copied aside (a texture copy after the frame's own work; nothing is drawn again) and shown
++  // at the eye's own shape, fitted with black bars (nothing cut, nothing stretched). The headset keeps
++  // the XFB (frameEncode). A screen frame keeps the flat picture above; a frame without eyes, the XFB.
++  const int eyeToMain = present::eye_to_main();
++  bool eyeCopy = false;
++  if (eyeToMain >= 0 && bandAway && !band && !screenFrame && g_xfbCopied && g_xfb.view && gxs.stereo &&
++      g_xfb.size.width >= 2 && g_xfb.size.height >= 1) [[unlikely]] {
++    const uint32_t eyeW = g_xfb.size.width / 2, eyeH = g_xfb.size.height;
++    const auto& eye = acquire_eye(eyeW, eyeH, g_xfb.format);
++    const auto copyIndex = static_cast<uint32_t>(frame.textureCopies.size());
++    frame.textureCopies.emplace_back(TextureCopy{
++        .src = wgpu::TexelCopyTextureInfo{.texture = g_xfb.texture, .origin = {eyeToMain == 1 ? eyeW : 0u, 0u, 0u}},
++        .dst = wgpu::TexelCopyTextureInfo{.texture = eye.texture},
++        .size = wgpu::Extent3D{eyeW, eyeH, 1},
++    });
++    const auto opIndex = static_cast<uint32_t>(frame.ops.size());
++    frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::TextureCopy, copyIndex));
++    enqueue_op(frame, opIndex);
++    // the eye's shape as the headset shows it: its frustum's tangents (left, right, up, down; the eye's
++    // pixels need not be square), else its pixels' own
++    const auto& t = gxs.stereoTan[eyeToMain];
++    const float tw = t[1] - t[0], th = t[2] - t[3];
++    const float shape = tw > 0.f && th > 0.f ? tw / th : static_cast<float>(eyeW) / static_cast<float>(eyeH);
++    source = eye;
++    scaleX = shape * static_cast<float>(eyeH) / static_cast<float>(eyeW);
++    scaleY = 1.f;
++    eyeCopy = true;
++  }
++  if (eyeToMain >= 0) [[unlikely]] {
++    static int s_lastShows = -1, s_logs = 0;
++    const int shows = eyeCopy ? 0 : screenFrame ? 1 : 2;
++    if (shows != s_lastShows && s_logs < 60) {
++      ++s_logs;
++      if (eyeCopy) {
++        Log.info("VR + two monitors: the main window shows a copy of the {} eye ({}x{}, shape {:.4f}), fitted with bars",
++                 eyeToMain == 1 ? "right" : "left", source.size.width, source.size.height,
++                 static_cast<float>(source.size.width) * scaleX / static_cast<float>(source.size.height));
++      } else if (screenFrame) {
++        Log.info("VR + two monitors: the main window shows the game's flat picture (a VR screen frame: the headset's screen "
++                 "shows the same)");
++      } else {
++        Log.info("VR + two monitors: the main window shows the picture as it is ({}: no eye copy this frame)",
++                 band ? "player 2's band" : !gxs.stereo ? "stereo off" : !bandAway ? "the band is not away" : "no picture copied");
++      }
++    }
++    s_lastShows = shows;
+   }
+   // Red Three, co-op on two monitors (patch 0156, coop::set_mirror_target): the mirror gets the same
+   // picture, fitted to its own window (the 48:9 squeeze below is the main window's own)
+@@ -877,7 +960,7 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   // than the given aspect (a movie at 16:9 in the middle third of a 48:9 triple-screen window).
+   const auto& window = efb.xfb.size;
+   bool presentAt = false;
+-  if (!band && gxs.presentAspect > 0.f && window.native_fb_height != 0 && source.size.height != 0 &&
++  if (!band && !eyeCopy && gxs.presentAspect > 0.f && window.native_fb_height != 0 && source.size.height != 0 &&
+       static_cast<float>(window.native_fb_width) > gxs.presentAspectMin * static_cast<float>(window.native_fb_height)) {
+     presentAt = true;
+     const float aspect = static_cast<float>(source.size.width) * scaleX / (static_cast<float>(source.size.height) * scaleY);
+@@ -894,6 +977,9 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+     request.viewport.left = std::floor(std::clamp(left, 0.f, std::max(0.f, width - request.viewport.width)));
+   }
+   request.primary = true;
++  if (eyeToMain >= 0) [[unlikely]] {
++    g_mainPresented = request.source.texture;  // (patch 0159: for the frame dumps, coop::main_picture)
++  }
+   // (patch 0158: the F1 menu on the second window too, coop::set_mirror_menu)
+   imgui::DrawData mirrorMenu;
+   if (mirrorId != InvalidPresentTarget && present::mirror_menu()) [[unlikely]] {
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+index 2527d5f..3e2f834 100755
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -29,6 +29,9 @@ bool note_band_drawn() noexcept;
+ wgpu::Texture band_presented() noexcept;
+ // Red Three, co-op on two monitors (patch 0156): the picture presented to the mirror target this frame
+ wgpu::Texture mirror_presented() noexcept;
++// Red Three, VR + two monitors (patch 0159): the picture presented to the main window this frame,
++// with coop::set_eye_to_main on (null otherwise)
++wgpu::Texture main_presented() noexcept;
+ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay);
+ RecordedFrame end_recording();
+ void shutdown_recording();

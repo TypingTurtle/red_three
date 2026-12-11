@@ -23,8 +23,10 @@
 #include <thread>
 #include <vector>
 
+#include "ds5_triggers.h"
 #include "gyro.h"
 #include "hotas.h"
+#include "netplay.h"
 #include "hw/gx_fifo.h"
 #include "hotkeys.h"
 #include "runtime.h"
@@ -489,14 +491,12 @@ void setUpControllers() {  // JoystickAccess held
 }
 
 // A controller's analog trigger spread over its travel up to the click. The game takes a trigger
-// through the SDK's PADClamp (values up to 30 read 0, about 180 full: roughly (v - 30) / 150;
-// logged in flight: 102 -> 0.48, 170 -> 0.94, 180 -> 1.0) as an analog throttle and brake
-// (0x7FC31D30: half a trigger = half throttle, the click adds the boost / full brake). Aurora
-// reports the travel as 0-255, so the throttle was full at 67% and the last quarter before the
-// click did nothing; a GameCube trigger builds up until it clicks. Now 4% of the travel reads 0
-// and the click's threshold gives 170 (about 94% of the game's scale; the click itself is
-// Aurora's 180, the full press) - or the whole travel does, when the clicks are on the bumpers
-// (wholeTravel). 170 stays the cap on purpose: an analog full press alone starts the boost surge.
+// through the SDK's PADClamp (values up to 30 read 0, 170 and more full: (v - 30) / 140, measured
+// in flight) as an analog throttle and brake (0x7FC31D30: half a trigger = half throttle, the
+// click adds the boost / full brake). Aurora reports the travel as 0-255, so the throttle was
+// full at 67% and the last quarter before the click did nothing; a GameCube trigger builds up
+// until it clicks. Now 4% of the travel reads 0 and the click's threshold full (170) - or the
+// whole travel when the clicks are on the bumpers (wholeTravel).
 void curveTrigger(u8& v, bool clicked, bool wholeTravel = false) {
     if (clicked) return;  // Aurora's full press with the click (180)
     constexpr float kRest = 0.04f, kClick = 31151.f / 32767.f;  // Aurora's trigger threshold
@@ -833,22 +833,18 @@ int portTriggers(TriggerView& v, int port) {
     return 1;
 }
 
-// Fire watch (the fourth playtest session: "my guns are shooting a bunch, even when I'm not controlling
+// Fire watch (the tester's fourth session: "my guns are shooting a bunch, even when I'm not controlling
 // them" - from a flight on, to the end of the run, whatever he touched; the log could not tell who
 // held the button). When the game's port 1 has A or B held for 5 s on end, the log says who holds
 // it: Aurora's own controller and keyboard bindings, the flight stick's mapped buttons, the keys
 // down, the cinematic skip's taps, a test script; then every 60 s while it lasts, and when it ends.
+// Opt-in: R2_FIRE_WATCH=1.
 constexpr u16 kFireButtons = 0x0300;  // A, B
 u16 s_fireRawPad = 0;          // port 1 as Aurora's PADRead gave it (controller and keyboard), this poll
 bool s_fireWatchWant = false;  // a long hold is on: name the flight stick's part at the next poll
 std::string s_fireHotas;
 
 void fireWatch(u32 scripted, bool menu) {
-    static const bool on = [] {  // R2_FIRE_WATCH=1: the fire watch (off by default, as in 0.3.2)
-        const char* e = getenv("R2_FIRE_WATCH");
-        return e && *e == '1';
-    }();
-    if (!on) return;
     static u64 heldSince[2] = {}, lastLog[2] = {};
     const u64 now = tbNow();
     const PadState& p = padState(0);
@@ -881,7 +877,7 @@ void fireWatch(u32 scripted, bool menu) {
     if (!want) s_fireHotas.clear();
 }
 
-// D-pad watch (the fifth playtest session: "after entering a wingman command on the D-pad, I couldn't
+// D-pad watch (the tester's fifth session: "after entering a wingman command on the D-pad, I couldn't
 // shoot for about a second"; the log could not say why). The hotkeys are not it there: the D-pad is
 // a modifier only while port 1's binding set has no controller (his first log of December 1: no
 // gamepad until 1476 s), and heldPad reads SDL gamepads only, which the flight stick is not; with
@@ -889,7 +885,7 @@ void fireWatch(u32 scripted, bool menu) {
 // play, the next 2 s are watched poll by poll: where A was held (the flight stick, Aurora's
 // controller), whether a hotkey muted the game, and whether A reached the game. One line each, the
 // first 40 times: if A was held but did not reach the game the runtime dropped it; if it reached
-// the game all along, the game itself held its fire.
+// the game all along, the game itself held its fire. Opt-in: R2_DPAD_WATCH=1.
 constexpr u16 kDpad = 0x000F;
 struct DpadWatch {
     u64 until = 0;
@@ -900,11 +896,6 @@ struct DpadWatch {
 } s_dpad;
 
 void dpadWatch(u16 rawPad, u16 stick, bool muted, bool menu) {
-    static const bool off = [] {  // R2_DPAD_WATCH=1: the D-pad watch (off by default, as in 0.3.2)
-        const char* e = getenv("R2_DPAD_WATCH");
-        return !(e && *e == '1');
-    }();
-    if (off) return;
     static u16 was = 0;
     static int logs = 0;
     const u64 now = tbNow();
@@ -945,6 +936,128 @@ void dpadWatch(u16 rawPad, u16 stick, bool muted, bool menu) {
     }
 }
 
+// R2_COOP_SPEED_LOG=1 (log only; playtest, December 9: "player 2 controls sometimes bleed into player 1").
+// Each poll, ports 1 and 2 at every stage (runtime.h CoopInputPeriod): the port's controller read from
+// SDL itself, the keyboard on the port that has its bindings, Aurora's port, the flight stick's part,
+// gyro / touch / taps / scripts, and what the SI poll gives the game. hle_game_glre64.cpp takes a
+// period each second and judges it. Also every change of which controller feeds port 1 or 2 (a
+// take-over, a connect, a disconnect), and any time both ports resolve to the same controller.
+// With the switch unset none of this runs.
+namespace {
+bool coopInputOn() {
+    static const bool on = envFlag("R2_COOP_SPEED_LOG");
+    return on;
+}
+CoopInputPeriod s_coopIn;
+int s_coopKeysPort = -1;  // the port the keyboard's bindings are on this poll (-1: none)
+
+void coopPadValues(const PADStatus& e, int v[6]) {
+    v[0] = e.stickX, v[1] = e.stickY, v[2] = e.substickX, v[3] = e.substickY, v[4] = e.triggerLeft, v[5] = e.triggerRight;
+}
+bool coopPadSame(const PADStatus& a, const PADStatus& b) {
+    return a.err == b.err && a.button == b.button && a.stickX == b.stickX && a.stickY == b.stickY && a.substickX == b.substickX &&
+           a.substickY == b.substickY && a.triggerLeft == b.triggerLeft && a.triggerRight == b.triggerRight;
+}
+// the stage's reading of a port, where its pad is present
+void coopAddPad(CoopStage& s, const PADStatus& e) {
+    if (e.err != PAD_ERR_NONE) return;
+    int v[6];
+    coopPadValues(e, v);
+    s.add(v, e.button);
+}
+// the stage that changed the port (the flight stick, gyro, a script...): its result, where it changed it
+void coopAddChange(CoopStage& s, const PADStatus& before, const PADStatus& after) {
+    if (!coopPadSame(before, after)) coopAddPad(s, after);
+}
+
+// Which controller feeds ports 1 and 2, and the two controllers' own state (JoystickAccess held),
+// with Aurora's port reading (st, right after PADRead). Logs each change of a port's controller.
+void coopDevices(const PADStatus* st) {
+    static aurora::input::SourceId s_src[2] = {};
+    static SDL_JoystickID s_id[2] = {};
+    static int s_keys = -2;
+    static bool s_same = false;
+    static u32 s_sameSince = 0, s_changes = 0;
+    static std::string s_stickName = "?";
+    const auto p1 = settings::get().player1;
+    const auto p2 = settings::player2Effective();
+    const bool p2Keys = p2 == settings::Player2::Keyboard, p1Keys = !p2Keys && p1 != settings::Player1::Controller;
+    s_coopKeysPort = p2Keys ? 1 : p1Keys ? 0 : -1;
+    aurora::input::SourceId src[2];
+    SDL_JoystickID id[2];
+    for (int i = 0; i < 2; i++) {
+        src[i] = aurora::pad::port_controller(u32(i));
+        id[i] = src[i] ? aurora::input::gamepad_for_source(src[i]) : 0;
+    }
+    static std::string s_desc[2];  // (the last description of each port's device: a controller that went away has no name left)
+    const auto describe = [](aurora::input::SourceId s, SDL_JoystickID j, bool keys) {
+        SDL_Gamepad* g = j ? SDL_GetGamepadFromID(j) : nullptr;
+        const char* name = g ? SDL_GetGamepadName(g) : nullptr;
+        std::string d = !s ? std::string("no controller")
+                           : "'" + std::string(name ? name : j ? "?" : "not an SDL gamepad") + "' (SDL instance id " + std::to_string(j) +
+                                 ", source " + std::to_string(s) + ")";
+        return keys ? d + " + the keyboard" : d;
+    };
+    for (int i = 0; i < 2; i++) {
+        const bool keys = s_coopKeysPort == i, keysWas = s_keys == i;
+        if (s_keys != -2 && src[i] == s_src[i] && id[i] == s_id[i] && keys == keysWas) continue;
+        const std::string now = describe(src[i], id[i], keys);
+        if (s_changes++ < 200)
+            logf("coopin", "port %d's device: %s (was %s)", i + 1, now.c_str(), s_keys == -2 ? "nothing yet: the first poll" : s_desc[i].c_str());
+        else if (s_changes == 201)
+            logf("coopin", "port devices: more than 200 changes; no more lines for them");
+        s_src[i] = src[i], s_id[i] = id[i], s_desc[i] = now;
+    }
+    s_keys = s_coopKeysPort;
+    // (two sources that are one SDL gamepad count too)
+    const bool same = (src[0] && src[0] == src[1]) || (id[0] && id[0] == id[1]);
+    if (same) s_coopIn.samePolls++;
+    if (same != s_same && s_changes++ < 200) {
+        if (same) logf("coopin", "ports 1 and 2 resolve to the SAME controller: %s", s_desc[0].c_str());
+        else logf("coopin", "ports 1 and 2 no longer share a controller (they did for %u polls)", unsigned(s_vblank - s_sameSince));
+    }
+    if (same && !s_same) s_sameSince = u32(s_vblank);
+    s_same = same;
+    if (const std::string n = hotas::deviceName(); n != s_stickName) {
+        logf("coopin", "flight stick: %s", n.empty() ? "none" : ("'" + n + "' (its axes and buttons go into its port where off center / held)").c_str());
+        s_stickName = n;
+    }
+    // the flight stick's own port, so its part on the other port counts as a bleed, not as that player's
+    s_coopIn.stickPort = s_stickName.empty() ? -1 : std::clamp(settings::get().hotasPort, 1, 4) - 1;
+    // each port's own controller, straight from SDL
+    for (int i = 0; i < 2; i++) {
+        SDL_Gamepad* g = id[i] ? SDL_GetGamepadFromID(id[i]) : nullptr;
+        s_coopIn.devFromAurora[i] = !g;
+        if (!g) {
+            coopAddPad(s_coopIn.dev[i], st[i]);
+            continue;
+        }
+        const SDL_GamepadAxis axes[6] = {SDL_GAMEPAD_AXIS_LEFTX,  SDL_GAMEPAD_AXIS_LEFTY,        SDL_GAMEPAD_AXIS_RIGHTX,
+                                         SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER};
+        int v[6];
+        for (int a = 0; a < 6; a++) v[a] = int(SDL_GetGamepadAxis(g, axes[a])) / (a < 4 ? 258 : 128);
+        u32 b = 0;
+        for (int k = 0; k < SDL_GAMEPAD_BUTTON_COUNT && k < 32; k++) b |= SDL_GetGamepadButton(g, SDL_GamepadButton(k)) ? 1u << k : 0u;
+        s_coopIn.dev[i].add(v, b);
+    }
+    // the keyboard, on the port that has its bindings: how many keys are down and which (a hash)
+    if (s_coopKeysPort >= 0) {
+        int n = 0;
+        const bool* k = SDL_GetKeyboardState(&n);
+        int v[6] = {};
+        u32 h = 2166136261u;
+        for (int i = 0; k && i < n; i++)
+            if (k[i]) v[0]++, h = (h ^ u32(i)) * 16777619u;
+        s_coopIn.keys[s_coopKeysPort].add(v, v[0] ? h : 0u);
+    }
+}
+}  // namespace
+
+void coopInputTake(CoopInputPeriod& out) {
+    out = s_coopIn;
+    s_coopIn = {};
+}
+
 void poll() {
     if (!s_ready) return;
     s_vblank++;
@@ -953,6 +1066,8 @@ void poll() {
     // on port 1's main stick (its own scale: not through the thumb's deadzone and sensitivity)
     // (ports whose main stick a flight stick set: its own deadzone, not the controller's)
     static u32 hotasSticks = 0;
+    const bool coopIn = coopInputOn();  // (R2_COOP_SPEED_LOG: each stage of ports 1 and 2, log only)
+    PADStatus coopBefore[2] = {};
     auto shape = [&st] {
         for (int i = 0; i < PAD_CHANMAX; i++)
             if (auto& e = st[i]; e.err == PAD_ERR_NONE) {
@@ -973,7 +1088,14 @@ void poll() {
         setUpControllers();
         PADRead(st);
         s_fireRawPad = st[0].err == PAD_ERR_NONE ? st[0].button : 0;  // (the fire watch: Aurora's own, before the stick)
+        if (coopIn) [[unlikely]] {
+            s_coopIn.devPolls++;
+            for (int i = 0; i < 2; i++) coopBefore[i] = st[i], coopAddPad(s_coopIn.aurora[i], st[i]);
+            coopDevices(st);
+        }
         hotasSticks = hotas::apply(st, true);  // (experimental) a flight stick's axes and buttons
+        if (coopIn) [[unlikely]]
+            for (int i = 0; i < 2; i++) coopAddChange(s_coopIn.stick[i], coopBefore[i], st[i]);
         if (s_fireWatchWant) s_fireHotas = hotas::heldFor(kFireButtons);
         if (s_curveTriggers[0] && st[0].err == PAD_ERR_NONE) {  // (the test's log: after the curve)
             PADStatus p1 = st[0];
@@ -987,12 +1109,15 @@ void poll() {
         shape();
         bumperTest(st[0]);
         stickTest(st[0]);
+        coopBefore[0] = st[0];
         if (gyro::enabled()) gyro::apply(st[0], true);
     } else {
         memcpy(st, s_lastPads, sizeof st);
         shape();
+        coopBefore[0] = st[0];
         if (gyro::enabled()) gyro::apply(st[0], false);
     }
+    if (coopIn) [[unlikely]] coopAddChange(s_coopIn.extra[0], coopBefore[0], st[0]);  // (gyro aiming: player 1's own)
     // a hotkey's modifier (Back) is down, or a hotkey just fired: its buttons are not the game's
     const bool hotkeyMute = hotkeys::muteGame();
     if (hotkeyMute)
@@ -1000,6 +1125,10 @@ void poll() {
             e.button = 0;
             e.triggerLeft = e.triggerRight = 0;
         }
+    if (coopIn) [[unlikely]] {
+        s_coopIn.mutedPolls += hotkeyMute;
+        coopBefore[0] = st[0], coopBefore[1] = st[1];
+    }
     gfx::touchApply(&st[0]);  // on-screen touch controls (Android), with or without a controller
     if (g_injectButtons) {  // (the cinematic skip's taps, hle_game_glre64.cpp)
         st[0].err = PAD_ERR_NONE;
@@ -1035,15 +1164,22 @@ void poll() {
     // R2_INPUT2: a second controller for automated runs (co-op), connected from the start
     if (getenv("R2_INPUT2")) {
         u32 b2 = 0;
+        u8 trigL2 = 0, trigR2 = 0;  // (LT<n> / RT<n>: player 2's analog boost / brake, R2_COOP_SPEED_LOG's test)
         for (auto& p : s_script2)
-            if (t >= p.start && t < p.start + p.frames) b2 |= p.button;
+            if (t >= p.start && t < p.start + p.frames) {
+                b2 |= p.button;
+                if (p.button == kTrigL) trigL2 = std::max(trigL2, p.value);
+                if (p.button == kTrigR) trigR2 = std::max(trigR2, p.value);
+            }
         st[1].err = PAD_ERR_NONE;
         st[1].button = u16(b2);
         st[1].stickX = (b2 & kStickLeft) ? -127 : (b2 & kStickRight) ? 127 : 0;
         st[1].stickY = (b2 & kStickDown) ? -127 : (b2 & kStickUp) ? 127 : 0;
         st[1].substickX = st[1].substickY = 0;
-        st[1].triggerLeft = st[1].triggerRight = 0;
+        st[1].triggerLeft = trigL2, st[1].triggerRight = trigR2;
     }
+    if (coopIn) [[unlikely]]  // (touch controls, the skip's taps, R2_INPUT / R2_INPUT2: the port's own input)
+        for (int i = 0; i < 2; i++) coopAddChange(s_coopIn.extra[i], coopBefore[i], st[i]);
     static const bool padLog = envFlag("R2_PAD_LOG");
     if (padLog && s_vblank % 30 == 0) {
         for (int i = 0; i < 2; i++) {
@@ -1062,6 +1198,7 @@ void poll() {
         if (menu) heldFromMenu[i] = true;
         else if (heldFromMenu[i] && (st[i].err != PAD_ERR_NONE || (st[i].button & 0x1F7F) == 0)) heldFromMenu[i] = false;
         const bool idle = menu || heldFromMenu[i];
+        if (coopIn && i < 2 && idle) [[unlikely]] s_coopIn.idlePolls[i]++;
         if (st[i].err == PAD_ERR_NO_CONTROLLER || idle) {
             // Port 1 always has a controller: the game asks for one otherwise.
             p.connected = i == 0 || (idle && st[i].err != PAD_ERR_NO_CONTROLLER);
@@ -1079,8 +1216,23 @@ void poll() {
         p.triggerL = st[i].triggerLeft;
         p.triggerR = st[i].triggerRight;
     }
-    fireWatch(scripted, menu);
-    dpadWatch(s_fireRawPad, hotas::gameButtons(), hotkeyMute, menu);
+    // the fire and D-pad watches (log only, for a tester's report): R2_FIRE_WATCH=1, R2_DPAD_WATCH=1
+    static const bool fireWatchOn = envFlag("R2_FIRE_WATCH"), dpadWatchOn = envFlag("R2_DPAD_WATCH");
+    if (fireWatchOn) [[unlikely]] fireWatch(scripted, menu);
+    if (dpadWatchOn) [[unlikely]] dpadWatch(s_fireRawPad, hotas::gameButtons(), hotkeyMute, menu);
+    // a DualSense's adaptive triggers (ds5_triggers.cpp): after the game's pads are filled (fire held),
+    // before netplay replaces port 1 with the session's
+    if (s_pads)
+        if (JoystickAccess joy; joy) ds5::update();
+    netplay::exchange();  // (experimental) online: both players' controllers, the same on both machines
+    if (coopIn) [[unlikely]] {  // what the SI poll answers the game until the next poll
+        s_coopIn.polls++, s_coopIn.menuPolls += menu;
+        for (int i = 0; i < 2; i++)
+            if (const PadState& p = padState(i); p.connected) {
+                const int v[6] = {p.stickX - 128, p.stickY - 128, p.substickX - 128, p.substickY - 128, p.triggerL, p.triggerR};
+                s_coopIn.si[i].add(v, p.buttons & ~0x0080u);
+            }
+    }
 }
 
 }  // namespace rt::input

@@ -51,6 +51,14 @@
 8000abe0 GpuRingDestroy           # (none): frees +0x34 (0x80004B68) and the object (0x800049B0), clears r13-0x7FE0; from the level's end 0x7F315D54
 # Map span tables (the 48:9 crash)
 7f20c4cc ViewMapRows              # (f1, f2: the view's field of view) -> r3: the map rows a view's outline can cross. From the level load 0x7F35CCE4 (0x7F35CD98: N rows of room a view, +0xCC, table at +0xD0 in the block at r13-0x6B10), 0x7F358338 and 0x7F361A0C
+# Video rate (issue #17: above 60 fps; the VR line's R2_GAME_HZ). Matched to the USA functions (instructions the same, immediates aside).
+7f2071ac SetVideoRate            # (isPal r3): R = 59.94 or 50 at r13-0x7F78, P = [0x7F6879C4] / R at r13-0x7F74
+# Readers of the game clock's frame count ([r13-0x7B00] +0) as time (issue #17)
+7f3c6294 FramePattern            # an index from frame & 0x50 into +0xB37 (a 16/64-frame flicker)
+7f39ee1c FrameEvery64            # its work when frame >> 6 changes
+7f3b0cc8 FrameStagger            # an object update every d frames
+7f3e0fec FrameEvery              # a flag when frame % (n + 1) == 0
+7f3d7d20 FrameSlot               # (frame & 15) == slot, (frame + slot) % d == 0
 # Sky dither (issues #19, #28)
 7f3b5980 DitherStage              # (material state r3, +0: its next TEV stage): from the material setup 0x7F3C9C00 (0x7F3CA9D4, material flag 0x8000 at +0x14: the sky dome). Strength = byte +0x5C of [r13-0x7B00] (from the level descriptor +0x8C, 0x7F313448); 0: returns at once. Else a 4x4 RGBA8 pattern through a texgen with post matrix 0x4C (0x7F3B55FC), stage CPREV + (TEXC - 0.5) * K3.R and APREV - TEXA * K3.R (BP C0+2n/C1+2n written directly), K3.R = strength (0x7F3B8E00, the KColor cache at 0x7F838258)
 # ^ checked against the generated code (USA 7f3b5674): 91 instructions between a 30- and a 26-instruction neighbor, as in

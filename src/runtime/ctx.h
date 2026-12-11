@@ -564,6 +564,17 @@ void dispatchSlow(Ctx& c, u32 addr);  // cpu.cpp: the region walk, then the inte
 }
 #endif
 void safepoint(Ctx& c, u32 pc);   // deliver pending interrupts (loop back-edges, mtmsr)
+// Deterministic guest clock (netplay, events.cpp): loop back-edges also move the guest's time
+// on (a little every 64): a spin loop on memory that only an interrupt changes still ends.
+// While it is on, g_irqPending keeps kIrqDetSticky set (safepoint clears to it, not to 0), so
+// poll's one test reaches safepoint, which calls detLoop when that bit is all there is. A raise
+// (g_irqPending = 1) replaces the bit; the next safepoint puts it back. With the clock off the
+// bit is never set and poll is the release's. Readers that ask "was an interrupt raised" test
+// irqRaised().
+constexpr u32 kIrqDetSticky = 0x80000000u;
+extern bool g_detLoops;
+void detLoop();
+inline bool irqRaised() { return (g_irqPending & ~kIrqDetSticky) != 0; }
 inline void poll(Ctx& c, u32 pc) {
     if (g_irqPending) [[unlikely]] safepoint(c, pc);
 }

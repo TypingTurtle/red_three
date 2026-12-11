@@ -53,7 +53,9 @@
 #include "mods.h"
 #include "achievements.h"
 #include "cpu_speed.h"
+#include "ds5_triggers.h"
 #include "runtime.h"
+#include "netplay.h"
 #include "game.h"
 #include "update.h"
 #include "settings.h"
@@ -197,6 +199,7 @@ bool callVoid(const char* name) {
 #endif
 
 void quitToDesktop() {
+    ds5::shutdown();        // a DualSense's trigger effects off (they outlast the program otherwise)
     state::finishWrites();  // a save state still being written
     cardFlushNow();         // (written once a retrace: the last one's writes may be pending)
     quit(0);
@@ -205,6 +208,12 @@ void quitToDesktop() {
 // After a save import: the game read its save at boot, so a new instance (same program, same
 // arguments, same working folder) takes over and this one quits.
 void restartGame(bool toLauncher) {
+    ds5::shutdown();  // (the new instance sets the triggers again if it should)
+    // This function returns only when the new instance could not start, and the game goes on: the
+    // triggers then work again. (A successful restart ends in quit / execv, which run no destructors.)
+    struct Ds5Back {
+        ~Ds5Back() { ds5::reopen(); }
+    } ds5Back;
     // the new instance: straight into the game (a reset, a save import) or to the launcher
     gfx::markSessionClean();  // (the new instance must not take this one for a crash)
 #ifdef _WIN32
@@ -1215,7 +1224,7 @@ int main(int argc, char** argv) {
     rt::update::init();  // a newer release on GitHub? (setting check_updates; a worker thread)
     // SteamOS: full CPU speed while the game runs (setting full_cpu_speed) * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited)
     rt::cpuspeed::init();
-    viSetRate(settings::get().fps);
+    viSetRate(settings::playRate());
     profilerStart();
     diagStart();  // stall reports and perf lines in the log (profiler.cpp)
     s_t0Tb = tbNow();
@@ -1257,6 +1266,8 @@ int main(int argc, char** argv) {
         input::init(false);  // scripted input still works without a renderer
     }
     if (!discOpen(disc)) fatal("cannot open the disc image %s", disc.c_str());
+    netplay::start(argc, argv);  // (experimental) online multiplayer: connects before the game boots
+    if (envFlag("R2_DETERMINISTIC")) setDeterministic(true);  // (tests: the netplay clock alone)
     loadFst();
     Ctx* boot = nullptr;
     threadsInit(boot);

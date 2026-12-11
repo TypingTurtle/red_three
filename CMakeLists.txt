@@ -103,12 +103,8 @@ set(R2_GAME_DEFS "R2_GAME_ID=\"${R2_GAME}\"" "R2_GAME_${R2_GAME}=1")
 # RecompLauncher's profile for another release: recomplauncher.json (the repository's, shipped with
 # the USA build) with this disc's ID and name and, for the European discs, the language row (not
 # Japan's: its text language is the disc's);
-# written to the build folder for packaging that release. Without "repo": RecompLauncher has no
-# field for which file of a release a folder takes (its recomplauncher.json schema, at commit
-# 41bdc987), and it ranks the USA zip first, so a folder of this release that it tracked as the
-# project would be "updated" to the USA build, which refuses this disc. Without "repo" the
-# launcher is never sure the folder is the project: the player decides, or keeps it untracked
-# (no launcher updates). This build's own updater takes only its own file (update_asset.h).
+# written to the build folder for packaging that release. (Its "repo" still names the releases
+# published, which are USA builds.)
 if(NOT R2_GAME STREQUAL "GLRE64")
     set(_r2_release_GLRP64 "European release")
     set(_r2_release_GLRF64 "French release")
@@ -122,13 +118,6 @@ if(NOT R2_GAME STREQUAL "GLRE64")
                  "${CMAKE_SOURCE_DIR}/config/${R2_GAME_CONFIG}/hooks.txt")
     string(REPLACE "USA release (GLRE64)" "${_r2_release_${R2_GAME}} (${R2_GAME})" _r2_rl "${_r2_rl}")
     string(REPLACE "\"ids\": [\"GLRE64\"]" "\"ids\": [\"${R2_GAME}\"]" _r2_rl "${_r2_rl}")
-    string(REPLACE "  \"repo\": \"TypingTurtle/red_three\",\n" "" _r2_rl "${_r2_rl}")
-    string(FIND "${_r2_rl}" "\"repo\"" _r2_rl_repo)
-    if(NOT _r2_rl_repo EQUAL -1)
-        message(FATAL_ERROR "recomplauncher.json: the \"repo\" line was not removed from ${R2_GAME}'s copy (its text changed?)")
-    endif()
-    # this release's AppImage name (tools/make_appimage.sh, src/runtime/update_asset.h)
-    string(REPLACE "\"RedThree-x86_64.AppImage\"" "\"RedThree-${R2_GAME}-linux.AppImage\"" _r2_rl "${_r2_rl}")
     if(R2_GAME_CONFIG STREQUAL "GLRP64")
         if(R2_GAME STREQUAL "GLRD64")
             set(_r2_voices "English and German")
@@ -355,7 +344,10 @@ set(R2_RUNTIME_SOURCES
     src/runtime/gfx/button_icons.cpp
     src/runtime/input.cpp
     src/runtime/gyro.cpp
+    src/runtime/ds5_triggers.cpp
     src/runtime/hotas.cpp
+    src/runtime/vr/openxr.cpp
+    src/runtime/netplay.cpp
     src/runtime/settings.cpp
     src/runtime/hle_game_glre64.cpp  # (every release of Rebel Strike: game_addr.h / game_fns.h by R2_GAME)
     src/runtime/mods.cpp
@@ -364,6 +356,7 @@ set(R2_RUNTIME_SOURCES
     src/runtime/dolphin_import.cpp
     src/runtime/gfx/menu.cpp
     src/runtime/gfx/touch.cpp
+    src/runtime/gfx/coop2m_window.cpp
     src/runtime/savestate.cpp
     src/runtime/hotkeys.cpp
     src/runtime/achievements.cpp
@@ -378,14 +371,31 @@ else()
     set_target_properties(red_two PROPERTIES OUTPUT_NAME red_three)  # Red Three
 endif()
 target_include_directories(red_two PRIVATE src/runtime "${GEN_DIR}" extern/aurora/lib)
+# OpenXR's headers (Khronos, Apache-2.0: extern/openxr); the loader is loaded at run time (vr/openxr.cpp)
+target_include_directories(red_two PRIVATE extern/openxr/include)
 # The version (VERSION: bumped for each release) and whether this is a release build (the
 # downloads: -DR2_RELEASE=ON): only those replace themselves with a newer release (update.cpp).
 file(STRINGS "${CMAKE_SOURCE_DIR}/VERSION" R2_VERSION LIMIT_COUNT 1)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/VERSION")
 option(R2_RELEASE "a release build: installs newer releases itself" OFF)
+# The Experimental VR download (-DR2_EXPERIMENTAL=ON, packed with tools/make_release_win.ps1 -Experimental):
+# its version reads <VERSION>-experimental (the log's first line, the menu), and it never checks for,
+# offers or installs an update: the main release is another program, and installing it over this
+# folder would take VR away. Not with R2_RELEASE (that one installs updates).
+option(R2_EXPERIMENTAL "the Experimental VR download: version <VERSION>-experimental, no update checks" OFF)
+if(R2_EXPERIMENTAL AND R2_RELEASE)
+    message(FATAL_ERROR "R2_EXPERIMENTAL=ON and R2_RELEASE=ON: an Experimental build must not install updates (-DR2_RELEASE=OFF)")
+endif()
+if(R2_EXPERIMENTAL)
+    set(R2_VERSION "${R2_VERSION}-experimental")
+    message(STATUS "R2_EXPERIMENTAL: version ${R2_VERSION}, no update checks")
+endif()
 set(_r2_update_defs "R2_VERSION=\"${R2_VERSION}\"")
 if(R2_RELEASE)
     list(APPEND _r2_update_defs R2_RELEASE_BUILD=1)
+endif()
+if(R2_EXPERIMENTAL)
+    list(APPEND _r2_update_defs R2_EXPERIMENTAL_BUILD=1)
 endif()
 set_source_files_properties(src/runtime/update.cpp PROPERTIES COMPILE_DEFINITIONS "${_r2_update_defs}")
 # Program icon: your own res/icon.ico (not in the repository) when it exists, else Red Three's

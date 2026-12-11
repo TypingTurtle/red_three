@@ -32,7 +32,8 @@ parts = [
     "Red Two\n" + (root / "LICENSE").read_text(encoding="utf-8").strip(),
     "Red Two includes the following software. Their licenses follow.",
 ]
-entries = [("Aurora", root / "extern" / "aurora"), ("rcheevos", root / "extern" / "rcheevos")]
+entries = [("Aurora", root / "extern" / "aurora"), ("rcheevos", root / "extern" / "rcheevos"),
+           ("OpenXR headers", root / "extern" / "openxr")]
 deps = build / "_deps"
 if deps.is_dir():
     for d in sorted(deps.glob("*-src")):

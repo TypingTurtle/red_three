@@ -1,0 +1,39 @@
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 0a59249..64a95b0 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1448,7 +1448,15 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+   // 512 of the EFB's 640, which the VI then widens), not half of the render target.
+   const auto viewport = g_gxState.renderViewport;
+   const auto scissor = g_gxState.renderScissor;
+-  const float half = viewport.width * 0.5f;
++  // Each eye a whole number of pixels wide (Red Three, Sam's fifth session: "a straight vertical line
++  // between the two eyes"): the headset gets columns [0, w) and [w, 2w) of the picture, w = its
++  // width / 2 rounded down (openxr.cpp onFrameEncode). On an odd-width picture (his 2185) half the
++  // width is 1092.5: the left eye's scissor (ceil) reached column 1092, the right eye's first column
++  // in the headset, and the right eye's viewport began half a pixel into it - so that column could
++  // carry the left eye's draws. Now the eyes are [0, w) and [w, 2w) here too, each scissor clamped
++  // into its eye; an even width is split as before.
++  const float half = std::floor(viewport.width * 0.5f);
++  const float scissorScale = viewport.width > 0.f ? half / viewport.width : 0.5f;
+   // R2_PERF_STEREO_BATCH: the right eye's commands wait until the run of stereo draws ends
+   const bool batch = gfx::stereo_batch_enabled();
+   if (batch) {
+@@ -1469,8 +1477,15 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+     v.width = half;
+     auto c = scissor;
+     const float sx = static_cast<float>(scissor.x) - viewport.left;  // the scissor in the viewport's frame
+-    c.x = static_cast<int32_t>(std::floor(viewport.left + sx * 0.5f + half * static_cast<float>(eye)));
+-    c.width = static_cast<int32_t>(std::ceil(static_cast<float>(scissor.width) * 0.5f));
++    const float eyeLeft = viewport.left + half * static_cast<float>(eye);
++    const int32_t eyeX0 = static_cast<int32_t>(std::floor(eyeLeft));
++    const int32_t eyeX1 = eyeX0 + static_cast<int32_t>(half);
++    int32_t x0 = static_cast<int32_t>(std::floor(eyeLeft + sx * scissorScale));
++    int32_t x1 = x0 + static_cast<int32_t>(std::ceil(static_cast<float>(scissor.width) * scissorScale));
++    x0 = std::clamp(x0, eyeX0, eyeX1);
++    x1 = std::clamp(x1, x0, eyeX1);
++    c.x = x0;
++    c.width = x1 - x0;
+     set_render_viewport(v);
+     set_render_scissor(c);
+     g_gxState.dirty |= DirtyUniform;

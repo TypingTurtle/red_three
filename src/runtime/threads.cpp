@@ -439,6 +439,12 @@ bool currentContextReady() {
 }
 
 void safepoint(Ctx& c, u32 pc) {
+    // deterministic clock (ctx.h kIrqDetSticky): only the sticky bit - a plain back-edge, as
+    // the poll that called detLoop before; anything raised since goes the full way below
+    if (g_detLoops && g_irqPending == kIrqDetSticky) [[unlikely]] {
+        detLoop();
+        return;
+    }
     g_safepoints++;
     // the GP thread's interrupts (R2_PERF_GPTHREAD=2 and up), before a save state is taken
     if (gpMailPending()) [[unlikely]] gpServiceMail();
@@ -455,7 +461,9 @@ void safepoint(Ctx& c, u32 pc) {
     // mail or the GP thread's raise comes after the clear and stays. Timer events need no such
     // check: runDueEvents reads the clock after the clear, and the timer raises an overdue event
     // again every 0.2 ms.
-    __atomic_exchange_n(&g_irqPending, 0u, __ATOMIC_SEQ_CST);
+    // With the deterministic clock on (ctx.h kIrqDetSticky) the flag is cleared to its sticky
+    // bit, not to 0, as before; the exchange and the mail check below are the same either way.
+    __atomic_exchange_n(&g_irqPending, g_detLoops ? kIrqDetSticky : 0u, __ATOMIC_SEQ_CST);
     if (gpMailPending()) [[unlikely]] g_irqPending = 1;
     runDueEvents();
     if (!(c.msr & kMsrEE)) return;

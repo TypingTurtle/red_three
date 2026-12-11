@@ -1,0 +1,82 @@
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 51ae268..a27dbc7 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1785,7 +1785,7 @@ void handle_aurora(ByteReader& reader) noexcept {
+     }
+   } else if (subCmd == GX_AURORA_SET_VR_LAYERS) {
+     const u8 mode = reader.read<u8>();
+-    std::array<float, 10> v{};
++    std::array<float, 12> v{};
+     for (auto& f : v) {
+       f = reader.read<f32>();
+     }
+@@ -1799,6 +1799,8 @@ void handle_aurora(ByteReader& reader) noexcept {
+       s.vrScreenCenter = {v[5], v[6], v[7]};
+       s.vrScreenHalfWidth = std::max(v[8], 0.f);
+       s.vrPictureAspect = v[9] > 0.1f && v[9] < 10.f ? v[9] : 0.f;
++      s.vrPanelYaw = std::clamp(v[10], -7.f, 7.f);
++      s.vrPanelPitch = std::clamp(v[11], -1.6f, 1.6f);
+       if (mode != VrModePlay) {
+         s.vrLayer = VrLayerEye;
+       }
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 69ba4c0..ad149ae 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -438,6 +438,7 @@ struct GXState {
+   std::array<float, 3> vrScreenCenter{};
+   float vrScreenHalfWidth = 0.f;
+   float vrPictureAspect = 0.f; // (0: the render target's)
++  float vrPanelYaw = 0.f, vrPanelPitch = 0.f; // the HUD panel's turn (it follows the head; radians)
+   bool vrHud3D = false;
+   u8 vrLayer = 0;
+   // on the VR screen: this draw fills the picture from a copy of a frame drawn for two eyes (the
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index 23baa82..ab41eb6 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -493,8 +493,9 @@ void validate_shader_config(const ShaderConfig& config, const ShaderInfo& info,
+ 
+ // VR layers (GX_AURORA_SET_VR_LAYERS): a draw on the HUD panel or the sight plane, as the eye sees
+ // it. The draw's clip space (x, y over w: -1..1 across the game's picture) is laid onto the layer
+-// - a rectangle facing the seat, at its centre c with half extents hx, hy - in the seated head's
+-// view space: p = (hx x + cx w, hy y + cy w, cz w, w); then through the eye's pose and frustum. The
++// - a rectangle at its center c with half extents hx, hy along its axes ux, uy (the HUD panel turned
++// to face the head, the sight plane square to the seat) - in the seated head's view space:
++// p = hx x ux + hy y uy + c w; then through the eye's pose and frustum. The
+ // draw's own depth is kept, scaled by the layer's distance from the eye: at a pixel every draw on
+ // the layer gets the same factor, so their order stays.
+ static Mat4x4<float> vr_layer_projection(const Mat4x4<float>& proj, int eye) noexcept {
+@@ -502,10 +503,20 @@ static Mat4x4<float> vr_layer_projection(const Mat4x4<float>& proj, int eye) noe
+   const float tx = s.vrGameTanX > 0.f ? s.vrGameTanX : 0.7f; // (before the scene's first draw)
+   const float ty = s.vrGameTanY > 0.f ? s.vrGameTanY : 0.4f;
+   float cx = 0.f, cy = 0.f, cz = 0.f, hx = 0.f, hy = 0.f;
++  // the layer's own axes in the seat's space: the panel turned to face the head (its yaw to the
++  // right, then its pitch up); the sight plane square to the seat
++  std::array<float, 3> ux{1.f, 0.f, 0.f}, uy{0.f, 1.f, 0.f};
+   if (s.vrLayer == VrLayerPanel) {
+     cx = s.vrPanelCenter[0], cy = s.vrPanelCenter[1], cz = s.vrPanelCenter[2];
+     hx = s.vrPanelHalfWidth;
+-    hy = hx * ty / tx; // the picture's shape
++    // the picture's shape as shown (the HUD is laid out over it), not the game's camera's: the
++    // camera is widened for the headset's culling (up to 4x), which squeezed the HUD to a strip a
++    // quarter of the panel wide and as flat (Sam's "too small")
++    hy = s.vrPictureAspect > 0.f ? hx / s.vrPictureAspect : hx * ty / tx;
++    const float cyw = std::cos(s.vrPanelYaw), syw = std::sin(s.vrPanelYaw);
++    const float cp = std::cos(s.vrPanelPitch), sp = std::sin(s.vrPanelPitch);
++    ux = {cyw, 0.f, syw};
++    uy = {-sp * syw, cp, sp * cyw};
+   } else {
+     const float d = s.vrSightDistance;
+     cz = -d;
+@@ -515,7 +526,8 @@ static Mat4x4<float> vr_layer_projection(const Mat4x4<float>& proj, int eye) noe
+   // eye-space rows over the draw's clip coordinates
+   std::array<Vec4<float>, 3> e;
+   for (int i = 0; i < 3; ++i) {
+-    const float a = h[i * 4 + 0] * hx, b = h[i * 4 + 1] * hy;
++    const float a = (h[i * 4 + 0] * ux[0] + h[i * 4 + 1] * ux[1] + h[i * 4 + 2] * ux[2]) * hx;
++    const float b = (h[i * 4 + 0] * uy[0] + h[i * 4 + 1] * uy[1] + h[i * 4 + 2] * uy[2]) * hy;
+     const float c = h[i * 4 + 0] * cx + h[i * 4 + 1] * cy + h[i * 4 + 2] * cz + h[i * 4 + 3];
+     e[i] = proj.m0 * Vec4{a, a, a, a} + proj.m1 * Vec4{b, b, b, b} + proj.m3 * Vec4{c, c, c, c};
+   }

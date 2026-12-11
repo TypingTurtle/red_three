@@ -1,0 +1,73 @@
+VR two-player (Red Three, docs/VR_TWO_PLAYER_DESIGN.md, the pause fade fix of vr2p-7): the pause screen's lower half
+showed the last routed frame's copy whole - both eyes side by side - in the headset's screen and in the window. The
+pause screen is drawn anti-aliased in two half-picture passes; the second draws the background quad from the copy
+shifted up by half a picture (y 0..2), which the left-eye rule (vr_left_eye_copy: a draw filling the picture from a
+copy of a stereo frame shows its left eye) turned away as not filling the picture. A draw as wide as the picture and a
+whole picture tall, wherever the pass puts it, now counts too (vr_fills_picture_any_pass). With a band configured
+(R2_VR_2P=1) only; R2_VR_LEFT_EYE_PASS=1 also without one (one-player VR, a test), 0 never. Logged the first 4 times.
+
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 2ec4472..ff2f9f4 100755
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1529,6 +1529,50 @@ static void vr_copy_effect_log(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32
+   }
+ }
+ 
++// (Red Three, VR two-player, patch 0155) The pause screen is drawn anti-aliased in two passes of
++// half a picture each: the second pass draws the same picture-sized quad from the copy shifted up
++// by half a picture (its projection's y offset 1.00444, the viewport two rows lower), so it spans
++// y 0..2 and the test above, which wants -1..1, turned it away. That half then showed the whole copy:
++// both eyes side by side under the menu, in the headset's screen and the window (co-op pause, its
++// fades and the resume; the crest covered it mid-pause). This one asks for the picture's full width
++// and a full picture's height wherever the pass puts it; the left-eye mapping is sideways only, so
++// a pass shifted up or down still shows the left eye in its place. On with a band configured
++// (R2_VR_2P=1); R2_VR_LEFT_EYE_PASS=1 also for one-player VR (a test), 0 never.
++static bool vr_fills_picture_any_pass(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
++  static const int env = [] {
++    const char* e = std::getenv("R2_VR_LEFT_EYE_PASS");
++    return e == nullptr ? -1 : (*e == '1' ? 1 : 0);
++  }();
++  if (env == 0 || (env < 0 && owner_band_aspect() <= 0.f)) {
++    return false;
++  }
++  const auto& s = g_gxState;
++  const auto& proj = s.proj;
++  const PosLayout layout = pos_layout(fmt);
++  float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
++  for (u32 i = 0; i < vtxCount; ++i) {
++    Vec4<float> mv;
++    if (!vertex_mv_pos(layout, verts + i * vtxSize, mv)) {
++      return false;
++    }
++    const float x = proj.m0[0] * mv[0] + proj.m0[1] * mv[1] + proj.m0[2] * mv[2] + proj.m0[3];
++    const float y = proj.m1[0] * mv[0] + proj.m1[1] * mv[1] + proj.m1[2] * mv[2] + proj.m1[3];
++    const float nx = x * s.projXScale + s.projXAdd, ny = y * s.projYScale + s.projYAdd;
++    minX = std::min(minX, nx), maxX = std::max(maxX, nx);
++    minY = std::min(minY, ny), maxY = std::max(maxY, ny);
++  }
++  // (the full width; a full height, with a part of it on the picture)
++  const bool ok = minX <= -0.95f && maxX >= 0.95f && maxY - minY >= 1.9f && maxY > -1.f && minY < 1.f;
++  static int logged = 0;
++  if (ok && logged < 4 && (minY > -0.95f || maxY < 0.95f)) {
++    ++logged;
++    Log.info("VR screen: a picture-wide draw from a copy of the stereo frame in a shifted pass (y {:.2f}..{:.2f}): its "
++             "left eye, as the unshifted pass{}",
++             minY, maxY, logged == 4 ? " (last report)" : "");
++  }
++  return ok;
++}
++
+ // On the VR screen (mono): an orthographic draw filling the picture from a copy of a frame drawn
+ // for two eyes (vrLeftEyeCopy)
+ static bool vr_left_eye_copy(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
+@@ -1546,7 +1590,8 @@ static bool vr_left_eye_copy(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vt
+       stereoCopy = true;
+     }
+   }
+-  return stereoCopy && vr_fills_picture(fmt, verts, vtxCount, vtxSize);
++  return stereoCopy && (vr_fills_picture(fmt, verts, vtxCount, vtxSize) ||
++                        vr_fills_picture_any_pass(fmt, verts, vtxCount, vtxSize));
+ }
+ 
+ static u8 vr_layer(GXPrimitive prim, GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {

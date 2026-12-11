@@ -1,0 +1,104 @@
+VR two-player and VR + two monitors (Red Three, coop2m-5, the Ison fix): the co-op Ison Corridor Ambush's second half
+starts each frame with a render-to-texture pass as wide as the picture but 512 lines tall - six effect meshes drawn in
+perspective into a 512x512 viewport and copied to a 512x512 texture, once for each player's camera. Stereo took the
+viewport for the scene's (400 wide or more): each eye drew half of it and the copy was marked as holding both eyes, so the
+3D draws that read it later (player 1's in the eyes, player 2's in their band, drawn once) read both halves squeezed. A
+perspective draw into a viewport 496 lines or taller (no picture is: 450, fades and the pause screen up to 480, the EFB
+528) is now drawn once, and a copy that tall is a plain texture (vr_tall_pass). With a band configured only (R2_VR_2P=1,
+VR + two monitors); R2_VR_TALL_PASS_MONO=1 also for one-player VR (a test), 0 never. Off while the XFB the VI shows is
+496 lines or taller (a European disc at 50 Hz: the picture itself may be that tall). Logged once for a draw, once for
+a copy (stereo_draw runs twice per draw: a shared count of 2 was spent on the first draw).
+
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 5fe4023..c3a94ef 100755
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -275,7 +275,9 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   current.tapScale = wide > 1.f && fromCopy ? 1.f / wide : 1.f;
+   // Red Three VR: a copy of the scene drawn for two eyes holds both, side by side
+   // (VR two-player: not a copy of player 2's band, which is drawn once)
+-  current.stereo = g_gxState.stereo && g_gxState.vrMode != VrModeScreen && src.width >= 400 && !owner_band();
++  // (patch 0160: nor a copy of a pass taller than any picture, which is drawn once: vr_tall_pass)
++  current.stereo = g_gxState.stereo && g_gxState.vrMode != VrModeScreen && src.width >= 400 && !owner_band() &&
++                   !vr_tall_pass(static_cast<float>(src.height), true, "a texture copy of");
+ 
+   const auto clearColor = clear && g_gxState.colorUpdate;
+   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index c676133..b42bb9f 100755
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1632,6 +1632,10 @@ static bool stereo_draw() noexcept {
+   if (s.viewOwner == 2 && owner_band()) {
+     return false;
+   }
++  // (Red Three, VR two-player, patch 0160: a perspective pass taller than any picture is drawn once)
++  if (vr_tall_pass(s.logicalViewport.height, s.projType != GX_ORTHOGRAPHIC, "a perspective draw into a viewport")) {
++    return false;
++  }
+   // VR screen (GX_AURORA_SET_VR_LAYERS 2): the game's own picture, put on a screen in each eye at
+   // the end of the frame (gfx/vr_screen.cpp)
+   if (s.vrMode == VrModeScreen) {
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index 204defd..31ce045 100755
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -688,6 +688,44 @@ float owner_band_aspect() noexcept {
+   return band.height != 0 ? static_cast<float>(band.width) / static_cast<float>(band.height) : 0.f;
+ }
+ 
++// (Red Three, VR two-player, patch 0160) A render-to-texture pass as wide as the picture but taller
++// than any picture the game draws: the co-op Ison Corridor's second half starts each frame with six
++// effect meshes drawn in perspective into a 512x512 viewport and copied to a 512x512 texture, once
++// for each player's camera (the bridge's gx_frame_98154, draws #0-#5 and #18-#23). Stereo took the
++// viewport (400 wide or more) for the scene's: each eye drew half of it and the copy was marked as
++// holding both eyes, so the 3D draws that sample it later - player 1's in the eyes, player 2's in
++// their band, drawn once - read both eyes' halves squeezed. No picture is that tall (450 lines;
++// fades and the pause screen up to 480; the EFB 528): such a pass is drawn once, as the game draws
++// it, and its copy is a plain texture. On with a band configured (R2_VR_2P=1, VR + two monitors);
++// R2_VR_TALL_PASS_MONO=1 also for one-player VR (a test), 0 never. Off while the XFB shown is 496+
++// lines (PAL 50 Hz). Logged once for a draw, once for a copy.
++bool vr_tall_pass(float logicalHeight, bool perspective, const char* what) noexcept {
++  static const int env = [] {
++    const char* e = std::getenv("R2_VR_TALL_PASS_MONO");
++    return e == nullptr ? -1 : (*e == '1' ? 1 : 0);
++  }();
++  if (env == 0 || !perspective || logicalHeight < 496.f || (env < 0 && owner_band_aspect() <= 0.f)) {
++    return false;
++  }
++  // (review: a European disc switched to 50 Hz shows a taller picture (the game's PAL 640x528 mode,
++  // its XFB more than 450 lines): there a draw this tall may be the picture itself, so the rule is
++  // off while the XFB the VI shows is 496 lines or taller. 0: no display copy placed yet.)
++  if (g_gxState.xfbHeight >= 496) {
++    return false;
++  }
++  // (review: logged once for a draw and once for a copy - stereo_draw runs twice for each draw, so
++  // one shared count of 2 was used up by the first draw and the copy's line never came)
++  static int logged[2] = {};
++  const int kind = std::strstr(what, "copy") != nullptr ? 1 : 0;
++  if (logged[kind] < 1) {
++    ++logged[kind];
++    Log.info("VR: {} {:.0f} lines tall, taller than any picture: an off-screen pass, drawn once (not for each eye), its copy "
++             "a plain texture (patch 0160)",
++             what, logicalHeight);
++  }
++  return true;
++}
++
+ // A render-to-texture area of owner 2's (rtt_rect: the pass's viewport, or a copy's source) keeps
+ // map_logical_viewport's rule in the band too: its corner keeps its place (on each axis's own
+ // scale), everything from the corner on is at one scale, the smaller of the band's two. So its
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 6cfa334..a23a006 100755
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -690,6 +690,9 @@ gfx::ClipRect owner_rect(const gfx::ClipRect& renderRect, const gfx::ClipRect* a
+ bool owner_point(float logicalX, float logicalY, float& targetX, float& targetY) noexcept;
+ // ...the band's shape (width / height; 0: no band)
+ float owner_band_aspect() noexcept;
++// (Red Three, patch 0160) a perspective pass taller than any picture (logical lines): not split for
++// the eyes, its copy not a stereo copy (what: for the log)
++bool vr_tall_pass(float logicalHeight, bool perspective, const char* what) noexcept;
+ void copy_tex(const void* dest, GXBool clear) noexcept;
+ void copy_disp(GXBool clear) noexcept;
+ void clear_efb(const gfx::ClipRect& logicalRect, bool wholeTarget, bool clearColor, bool clearAlpha, bool clearDepth,

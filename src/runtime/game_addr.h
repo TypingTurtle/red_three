@@ -49,6 +49,9 @@
     X(sdaFifoSize,       0x7AD8u, 0x7AD8u, 0x7AD8u, "GfxFifoSetup: the new FIFO's size") \
     X(sdaFifoReady,      0x7AD0u, 0x7AD0u, 0x7AD0u, "GfxFifoSetup: set to 1 once the new FIFO is in use") \
     X(sdaTimeOfDay,      0x7C90u, 0x7C90u, 0x7C90u, "Tatooine Training's time of day (s32: 0 morning, 1 day, 2 evening, 3 night), set from the clock by 0x7F326940") \
+    X(sdaLevelObject,    0x7F94u, 0x7F94u, 0x7F94u, "the level object cast to the hangar class (0 in other levels; set by the main loop at 0x7F20039C and left stale after the level is deleted): +0x108 players, +0x750 each player's locked bay") \
+    X(sdaLevelNumber,    0x7CA4u, 0x7CA4u, 0x7CA4u, "the level number the factory 0x7F31ACE8 is building or has built (stw at 0x7F31AE88); the level initializer copies it to sceneRowValue later") \
+    X(sdaHangarMission,  0x7C78u, 0x7C78u, 0x7C78u, "the mission whose craft lists BuildHangar last built (stw r28,-31880(r13) at 0x7F334534)") \
     X(sdaRefreshHz,      0x7F78u, 0x7F78u, 0x7F78u, "the game's refresh rate hz (f32: 59.94, or 50.0 on a PAL disc switched to 50 Hz), SetRefreshRate 0x7F2071AC") \
     /* The GPU ring and the matrix streams' stores (hle_game_glre64.cpp). */ \
     X(ringDestroyRetGxCallback,0x8000AB78u, 0x8000AC0Cu, 0x8000AC0Cu, "GpuRingDestroy (0x8000AB4C): the return address after its GX callback off") \
@@ -66,7 +69,7 @@
     X(csSceneVtable,     0x7F756630u, 0x7F756678u, 0x7F756690u, "the word at a real-time cutscene's +0x1014 (class CSObjServices)") \
     X(progressBlock,     0x7F824EA8u, 0x7F825EA8u, 0x7F825EA8u, "the save's progress block (scene seen bits, cheat bits at +0x2AE8)") \
     X(fadeState,         0x7F814EACu, 0x7F815EACu, 0x7F815EACu, "the screen transition's state (+0x3C..0x44 levels, +0x48 no-fade)") \
-    X(sceneRowValue,     0x7F66C9F0u, 0x7F66C9F0u, 0x7F66C9F0u, "the word the seen-bit row lookup starts from") \
+    X(sceneRowValue,     0x7F66C9F0u, 0x7F66C9F0u, 0x7F66C9F0u, "the word the seen-bit row lookup starts from; also the level number now (the first of 8 recent ones; R2_VR_CAM_LOG)") \
     X(sceneRowTable,     0x7F7391ECu, 0x7F739204u, 0x7F73921Cu, "the seen-bit row table (ended by 74)") \
     X(targetingHud,      0x7F5B4298u, 0x7F5B43B0u, 0x7F5B44C8u, "TargetingHud's start: HudElementDraw called from [targetingHud, targetingHudEnd) draws a reticle piece") \
     X(targetingHudEnd,   0x7F5B59B0u, 0x7F5B5AC8u, 0x7F5B5BE0u, "the end of TargetingHud (the next function's start)") \
@@ -99,12 +102,33 @@
     X(turretAim3Fn,      0x7F45B2A8u, 0x7F45B3C0u, 0x7F45B4B4u, "a turret's aim") \
     X(turretAim4Fn,      0x7F45D638u, 0x7F45D750u, 0x7F45D844u, "a turret's aim") \
     X(turretAim5Fn,      0x7F46FDF8u, 0x7F46FF10u, 0x7F470004u, "a turret's aim") \
-    /* The flight stick's flight model and stick axes (hle_game_glre64.cpp, hotas.cpp). */ \
+    /* The VR / flight stick line (hle_game_glre64.cpp; experimental). Europe and Japan read from    \
+       their main.dols: the functions match the USA ones instruction for instruction (branch and     \
+       data immediates aside), the return address keeps its offset, the data moved with its block. */ \
+    X(sdaGameClock,      0x7B00u, 0x7B00u, 0x7B00u, "the mission frame's clock pointer (+0 frame count, +4 game time; R2_GAME_HZ, R2_HZ_LOG)") \
+    X(sdaRefreshPeriod,  0x7F74u, 0x7F74u, 0x7F74u, "the game's frame period P (f32) SetRefreshRate writes beside hz (R2_GAME_HZ)") \
+    X(sdaPlayers,        0x790Cu, 0x790Cu, 0x790Cu, "the players' records (9960 bytes each, 9964 in Japan; +4 craft, +0xC body), R2_VR_CAM_LOG") \
+    X(videoPeriodConst,  0x7F6879C4u, 0x7F6879C4u, 0x7F6879C4u, "SetRefreshRate's constant: P = [this] / hz (R2_GAME_HZ)") \
+    X(terrainRowsAngle,  0x7F687CA8u, 0x7F687CA8u, 0x7F687CA8u, "ViewMapRows' half angle (f32 1.0908 rad), widened for VR culling") \
+    X(sdaTerrain,        0x6B0Cu, 0x6B0Cu, 0x6B0Cu, "the tile map terrain TerrainSetup (0x7F35CCE4) keeps (+0xA4 u8 x +0x14 u16 views)") \
+    X(sdaTerrainViews,   0x6B10u, 0x6B10u, 0x6B10u, "the terrain's views (596-byte records; +0xC8 rows used - 1, +0xCC room)") \
+    X(viewports,         0x7F837F1Cu, 0x7F838F1Cu, 0x7F838F1Cu, "the frame's viewport records (16 bytes: +4 camera, +8 viewport); VR cameras") \
+    X(viewportCount,     0x7F837F7Du, 0x7F838F7Du, 0x7F838F7Du, "the viewport count (u8)") \
     X(padRecords,        0x7F812BC8u, 0x7F813BC8u, 0x7F813BC8u, "the pads' stick records (36 bytes a port: f32 x, y), flight stick axes") \
     X(worldUp,           0x7F814E30u, 0x7F815E30u, 0x7F815E30u, "the world's up vector (the fighters' yaw axis)") \
     X(playerObjects,     0x7F845158u, 0x7F846158u, 0x7F846158u, "the player objects by player index (R2_SPEED_LOG)") \
     X(fighterPitchFloor, 0x7F7711C8u, 0x7F771258u, 0x7F771270u, "the fighters' limiter's smallest step (f32 0.01; read at its +0x44)") \
     X(fighterLimitsRet,  0x7F441020u, 0x7F441138u, 0x7F441220u, "a return address in the fighters' limiter (its getter call), for calls made the game's way") \
+    X(targetingMarks,    0x7F5B4AB4u, 0x7F5B4BCCu, 0x7F5B4CE4u, "TargetingHud's loops over targets: from here") \
+    X(targetingMarksEnd, 0x7F5B51C8u, 0x7F5B52E0u, 0x7F5B53F8u, "... to here") \
+    /* The wingman D-pad (the command cross), one per HUD player (hle_game_glre64.cpp cmdCrossMark). */ \
+    /* Europe / Japan: not read from their dols - the USA values moved by the shift every entry */ \
+    /* around them has (TargetingHud's three and sceneCameraRet: +0x118 / +0x230); each use also */ \
+    /* checks the object it reads against the game's own list, so a wrong value marks nothing. */ \
+    X(cmdCrossIcons,     0x7F5B670Cu, 0x7F5B6824u, 0x7F5B693Cu, "the D-pad's icons (r3 its object, kept in r29): HudElementDraw called from here") \
+    X(cmdCrossDraw,      0x7F5B6A1Cu, 0x7F5B6B34u, 0x7F5B6C4Cu, "the D-pad's draw (r3 its object, kept in r31): its arms, highlight and halo; the icons' function ends here") \
+    X(cmdCrossDrawEnd,   0x7F5B705Cu, 0x7F5B7174u, 0x7F5B728Cu, "the end of the D-pad's draw (the next function: its update)") \
+    X(sdaCmdCross,       0x66D0u, 0x66D0u, 0x66D0u, "the D-pad objects, one word per HUD player (made by 0x7F5B9650; object +0 its player index)") \
     X(fighterRatesFn,    0x7F43F5ECu, 0x7F43F704u, 0x7F43F7ECu, "the fighters' rate step (vtable slot 0x810; hle_FighterRates)") \
     X(fighterLimitsFn,   0x7F440FE4u, 0x7F4410FCu, 0x7F4411E4u, "the fighters' step limiter (slot 0x618; hle_FighterLimits)") \
     X(fighterRotateFn,   0x7F441AB4u, 0x7F441BCCu, 0x7F441CB4u, "the fighters' rotation step (slot 0x630; hle_FighterRotate)") \

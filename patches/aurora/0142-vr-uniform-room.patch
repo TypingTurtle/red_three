@@ -1,0 +1,72 @@
+From 7e1a329fe053e0fcb4a851b6411fef2b9d49979a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 13:57:42 -0600
+Subject: [PATCH 1/2] VR: room for more uniforms a frame (vr_hooks
+ largeFramesScale, up to 4x)
+
+---
+ include/aurora/vr_hooks.hpp |  4 ++++
+ lib/gfx/frame.cpp           | 10 +++++++++-
+ lib/gfx/resources.hpp       |  3 ++-
+ 3 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index af25a11..5954540 100644
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -16,6 +16,10 @@ struct Hooks {
+   bool pinAdapter = false;
+   // Stereo draws most draws twice: room for twice the uniforms a frame (fixed at initialization)
+   bool largeFrames = false;
++  // With largeFrames: the uniform buffer is this many times UniformBufferSize (0: twice). At most 4:
++  // a staging buffer (the uniforms with the other per-frame buffers) stays under WebGPU's default
++  // 256 MiB buffer size limit.
++  uint32_t largeFramesScale = 0;
+   std::array<uint8_t, 8> adapterLuid{};
+   // Device features asked for when the adapter has them (shared texture memory and fences).
+   std::vector<wgpu::FeatureName> wantFeatures;
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+index a651808..f6d3a4b 100644
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -17,6 +17,7 @@
+ #include "../webgpu/gpu.hpp"
+ #include "../webgpu/gpu_prof.hpp"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -764,7 +765,14 @@ float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
+ 
+ namespace aurora::gfx {
+ uint64_t uniform_buffer_size() noexcept {
+-  static const uint64_t size = UniformBufferSize * (vr::hooks().largeFrames ? 2 : 1);
++  static const uint64_t size = [] {
++    const auto& h = vr::hooks();
++    if (!h.largeFrames) {
++      return UniformBufferSize;
++    }
++    const uint64_t k = h.largeFramesScale == 0 ? 2 : std::clamp<uint64_t>(h.largeFramesScale, 1, 4);
++    return UniformBufferSize * k;
++  }();
+   return size;
+ }
+ } // namespace aurora::gfx
+diff --git a/lib/gfx/resources.hpp b/lib/gfx/resources.hpp
+index 564cc21..2506fd4 100644
+--- a/lib/gfx/resources.hpp
++++ b/lib/gfx/resources.hpp
+@@ -15,7 +15,8 @@ inline constexpr uint64_t TextureUploadSize = 25165824; // 24 MiB
+ // Red Three VR: stereo draws most draws twice, each with its uniforms: with vr_hooks.hpp's
+ // largeFrames (set before aurora_initialize) the uniform buffer is twice UniformBufferSize (a
+ // busy frame - Guns of Dubrillion's asteroids, ~8,000 draws - dropped its last ~800 draws, the
+-// HUD among them). Fixed at initialization.
++// HUD among them). Fixed at initialization. largeFramesScale asks for more: Sam's fifth session
++// dropped up to 22,000 draws a frame (a cutscene in a busy asteroid field) at twice the size.
+ uint64_t uniform_buffer_size() noexcept;
+ 
+ namespace detail {
+-- 
+2.43.0
+

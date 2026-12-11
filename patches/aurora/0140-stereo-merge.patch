@@ -1,0 +1,167 @@
+From 742c385a959585145b087db240fc83f737dd0ddf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 15:20:35 -0600
+Subject: [PATCH] VR: R2_PERF_STEREO_MERGE - stereo draws merge again (with
+ R2_PERF_STEREO_BATCH)
+
+Stereo forced DirtyUniform after every split draw, so the next draw never took draw_prim's
+"unchanged" path and never merged: every GX draw cost two full draws on the FIFO worker and
+the render worker. With both switches, a split draw leaves the state as a draw without stereo
+would; the next draw sees DirtyUniform as before unless it is a perspective draw split for both
+eyes again with nothing changed (its widescreen scales follow the state alone, so skipping their
+recomputation changes nothing). Such a draw merges into the run's last pair: the left eye's draw
+as without stereo, the right eye's given the same vertex and index ranges and counts (it differs
+only in its uniform). Orthographic, one-eye, screen-filling and unsplit draws: as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERVae6xrb3ATT45Sr5pns7
+---
+ lib/gfx/recording.cpp        | 22 +++++++++++++++++++++-
+ lib/gfx/stereo_batch.hpp     | 10 ++++++++++
+ lib/gx/command_processor.cpp | 34 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 65 insertions(+), 1 deletion(-)
+
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index d4e05af..35e8855 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1022,7 +1022,8 @@ void end_color_pass() {
+ 
+ template <>
+ gx::DrawData* get_last_draw_command() {
+-  if (g_stereo.active || g_recorder.currentRenderPass >= current_render_passes().size()) {
++  if ((g_stereo.active && stereo_last_right_draw() == nullptr) ||
++      g_recorder.currentRenderPass >= current_render_passes().size()) {
+     return nullptr;
+   }
+   auto& last = current_render_passes()[g_recorder.currentRenderPass].commands.back();
+@@ -1745,6 +1746,25 @@ bool stereo_batch_enabled() noexcept {
+   return on;
+ }
+ 
++bool stereo_merge_enabled() noexcept {
++  static const bool on = [] {
++    const char* e = std::getenv("R2_PERF_STEREO_MERGE");
++    return stereo_batch_enabled() && e != nullptr && *e == '1';
++  }();
++  return on;
++}
++
++gx::DrawData* stereo_last_right_draw() noexcept {
++  if (!g_stereo.active || g_stereo.right.empty()) {
++    return nullptr;
++  }
++  auto& last = g_stereo.right.back();
++  if (last.type != CommandType::Draw || last.data.draw.encoder != encode_draw<gx::render, gx::DrawData>) {
++    return nullptr;
++  }
++  return &inline_payload<gx::DrawData>(last.data.draw.payload.data());
++}
++
+ void stereo_route(int eye) noexcept {
+   if (eye >= 0 && !g_stereo.active) {
+     g_stereo.active = true;
+diff --git a/lib/gfx/stereo_batch.hpp b/lib/gfx/stereo_batch.hpp
+index 8b55696..d71827c 100644
+--- a/lib/gfx/stereo_batch.hpp
++++ b/lib/gfx/stereo_batch.hpp
+@@ -6,6 +6,10 @@
+ // viewport or scissor change, and before a pass ends.
+ #include "types.hpp"
+ 
++namespace aurora::gx {
++struct DrawData;
++} // namespace aurora::gx
++
+ namespace aurora::gfx {
+ bool stereo_batch_enabled() noexcept;
+ // Where push_command puts what follows: -1 the pass (ends a run), 0 a run's left eye (the pass),
+@@ -13,6 +17,12 @@ bool stereo_batch_enabled() noexcept;
+ void stereo_route(int eye) noexcept;
+ // The viewport and scissor the game set (the full picture), restored once the run ends
+ void stereo_true_state(const Viewport& viewport, const ClipRect& scissor) noexcept;
++// R2_PERF_STEREO_MERGE=1 (with the batch): a stereo draw with nothing changed since the previous
++// one joins it in both eyes, as draws merge without stereo
++bool stereo_merge_enabled() noexcept;
++// During a run whose last left-eye and right-eye commands are both gx draws: the right eye's
++// (get_last_draw_command gives the left eye's); otherwise nullptr
++gx::DrawData* stereo_last_right_draw() noexcept;
+ // Ends the run now (its right eye's commands join the pass)
+ void stereo_flush() noexcept;
+ } // namespace aurora::gfx
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index d572488..c0f0884 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1143,6 +1143,10 @@ static bool stereo_uniform_reuse() noexcept {
+   }();
+   return on;
+ }
++// R2_PERF_STEREO_MERGE: the previous draw went into both eyes (a run of the batch) and left the
++// state as a draw without stereo would (no forced DirtyUniform); draw_prim decides whether the next
++// draw may treat it as unchanged and merge into it, or must see DirtyUniform as before
++static bool sAfterStereo = false;
+ static uint64_t sStereoSerial = 0;       // the stereo draw being split (push_gx_draw); 0: none
+ static uint64_t sStereoEyeZeroBuilt = 0; // the stereo draw whose left eye build_uniform made last
+ 
+@@ -1475,6 +1479,15 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+     gfx::stereo_route(-1);
+   }
+   sStereoSerial = 0;
++  if (batch && !eyeOnly && gfx::stereo_merge_enabled()) {
++    // the game's viewport and scissor again without a uniform change: the recorder restores them
++    // when the run ends (stereo_true_state); draw_prim sets DirtyUniform for the next draw unless
++    // it continues the run unchanged
++    g_gxState.renderViewport = viewport;
++    g_gxState.renderScissor = scissor;
++    sAfterStereo = true;
++    return;
++  }
+   set_render_viewport(viewport);
+   set_render_scissor(scissor);
+   g_gxState.dirty |= DirtyUniform;
+@@ -1524,6 +1537,17 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+   // keeps its widescreen scales: no per-draw work, and an element moves as one.
+   // (Screen-position sprites each have their own center, draws filling the screen their own
+   // extent: always.)
++  if (sAfterStereo) {
++    // R2_PERF_STEREO_MERGE: as the unbatched path, which forces DirtyUniform after each stereo
++    // draw, unless this draw continues the run with nothing changed: a perspective draw (its
++    // widescreen scales follow the state alone), split for both eyes again
++    sAfterStereo = false;
++    const bool keep = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && g_gxState.projType != GX_ORTHOGRAPHIC &&
++                      g_gxState.vrEyeOnly == 0 && !g_gxState.fillScreen && stereo_draw();
++    if (!keep) {
++      g_gxState.dirty |= DirtyUniform;
++    }
++  }
+   const bool unchanged = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && !g_gxState.fillScreen &&
+                          !is_screen_sprite(static_cast<GXPrimitive>(prim), vtxCount);
+   if (!unchanged) {
+@@ -1577,6 +1601,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
++  // (a stereo run: the left eye's last draw, and the right eye's, which follows each change)
++  DrawData* lastRight = lastDraw != nullptr ? gfx::stereo_last_right_draw() : nullptr;
+   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1;
+ 
+   // The frame's buffers are fixed-size: a draw that would overflow one is dropped (and counted)
+@@ -1638,6 +1664,14 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+     }
+     lastDraw->vtxCount += vtxCount;
+     lastDraw->indexCount += numIndices;
++    if (lastRight != nullptr) {
++      // the same vertices and indices for the right eye (its draw differs only in its uniform)
++      lastRight->vertRange = lastDraw->vertRange;
++      lastRight->idxRange = lastDraw->idxRange;
++      lastRight->vtxCount = lastDraw->vtxCount;
++      lastRight->indexCount = lastDraw->indexCount;
++      sAfterStereo = true;
++    }
+     gfx::detail::increment_merged_draw_count();
+     if (r3perf::g_on) {
+       r3perf::add(r3perf::MergedDraws, 1);
+-- 
+2.43.0
+

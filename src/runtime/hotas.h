@@ -100,6 +100,7 @@ bool view(View& out);  // only with input::JoystickAccess held
 // input thread does too); takeNewDevices gives those connected since the last call - first, after
 // 3 s, all that were there at the start (initial) - and false when there are none.
 bool takeFrameDumpPress();  // the stick's frame dump button went down since the last call (game thread)
+bool takeRecenterPress();   // the stick's VR recenter button went down since the last call (game thread)
 void pollDevices();
 bool takeNewDevices(std::vector<Device>& fresh, bool& initial);
 bool flightStickConnected();  // a joystick that is not a gamepad is connected (after pollDevices; input::JoystickAccess held)

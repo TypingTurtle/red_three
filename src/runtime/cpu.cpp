@@ -144,6 +144,7 @@ void dispatch(Ctx& c, u32 addr) {
 
 static u32 s_ring[64];
 static volatile u32 s_ringPos;
+constexpr u64 kTbReadStep = 8;  // deterministic clock: each time base read (0.2 us)
 static std::vector<u32> s_logFns;  // R2_LOGFN=addr,addr,...
 static std::vector<u32> s_logFnLr;  // the caller filter of each (0: any)
 static u32 s_watchLo = 0, s_watchHi = 0;
@@ -439,12 +440,12 @@ u32 mfspr(Ctx& c, u32 spr) {
     switch (spr) {
     case 18: return c.dsisr;
     case 19: return c.dar;
-    case 22: return decRead();
+    case 22: detAdvance(kTbReadStep); return decRead();
     case 26: return c.srr0;
     case 27: return c.srr1;
     case 272: case 273: case 274: case 275: return c.sprg[spr - 272];
-    case 268: return u32(tbNow() + s_tbOffset);
-    case 269: return u32((tbNow() + s_tbOffset) >> 32);
+    case 268: detAdvance(kTbReadStep); return u32(tbNow() + s_tbOffset);
+    case 269: detAdvance(kTbReadStep); return u32((tbNow() + s_tbOffset) >> 32);
     case 287: return 0x00083214;  // PVR: Gekko
     case 920: return s_spr[920] & ~0x0F000000u;  // HID2: DMA queue length 0
     case 921: return s_spr[921] & ~1u;           // WPAR: buffer empty
@@ -479,6 +480,7 @@ void mtspr(Ctx& c, u32 spr, u32 v) {
 }
 
 u32 mftb(Ctx&, u32 which) {
+    detAdvance(kTbReadStep);  // (deterministic clock: reading the time takes a little of it)
     const u64 t = tbNow() + s_tbOffset;
     return which == 269 ? u32(t >> 32) : u32(t);
 }
@@ -498,11 +500,11 @@ u32 mftb(Ctx&, u32 which) {
 // process start) and the EXI real-time clock reads the PC's UTC time (rtcSeconds), so their
 // results do not depend on when they run. R2_CLOCK=HH:MM starts the clock at that time on
 // 2000-01-01 (tests: each time of day); R2_CLOCK=local the PC's clock.
-// For whoever merges this into the experimental line: netplay must count as an automated
-// (deterministic) run here (netplay::active() / deterministic()), or the host must send its
-// start seconds and tatooine_time in SetupInfo (bump kProtocol). Otherwise the two players get
-// different times of day, card file times and the record 0x7F3EBBD4 keeps, and the memory hash
-// reports a desync.
+// Netplay (the experimental line) counts as an automated run here: with the deterministic clock
+// (set by netplay::start before this runs) the offset stays 0 whatever R2_CLOCK says, the EXI
+// clock has its own deterministic value (hw.cpp) and tatooine_time is not applied
+// (hle_game_glre64.cpp timeOfDayFrame). Otherwise the two players would get different times of
+// day, card file times and the record 0x7F3EBBD4 keeps, and the memory hash would report a desync.
 namespace {
 // days from 1970-01-01 to a date of the (proleptic) Gregorian calendar
 s64 daysFromCivil(s64 y, unsigned m, unsigned d) {
@@ -521,6 +523,15 @@ void timeBaseInit() {
     const char* env = getenv("R2_CLOCK");
     const bool automated = envFlag("R2_BACKGROUND") || envFlag("R2_HEADLESS") || getenv("R2_INPUT") ||
                            envFlag("R2_DETERMINISTIC");
+    // Netplay (the deterministic clock, set by netplay::start before this runs): the guest clock
+    // must be the same on both machines, so it is left as before (offset 0), R2_CLOCK or not.
+    // Otherwise the two players get different times of day and card file times and the memory
+    // hash reports a desync. (The EXI real-time clock has its own deterministic value: hw.cpp.)
+    if (deterministic()) {
+        s_clockAsBefore = true;
+        logf("clock", "the game's clock starts at 2000-01-01 00:00:00 plus the time since start (deterministic clock: netplay)");
+        return;
+    }
     s64 secs = 0;  // local time since 2000-01-01 00:00
     const char* how = "fixed for an automated run: 2000-01-01 00:00 at start, as before; R2_CLOCK sets it";
     int hh = 0, mm = 0;
@@ -576,7 +587,7 @@ u32 rtcSeconds() { return s_clockAsBefore ? u32(time(nullptr) - kUnix2000) : gue
 extern volatile u32 g_irqLine;
 void mtmsr(Ctx& c, u32 v, u32 pc) {
     c.msr = v;
-    if ((v & 0x8000) && (g_irqPending || g_irqLine)) safepoint(c, pc);
+    if ((v & 0x8000) && (irqRaised() || g_irqLine)) safepoint(c, pc);
 }
 
 void dcbz(Ctx&, u32 a) {

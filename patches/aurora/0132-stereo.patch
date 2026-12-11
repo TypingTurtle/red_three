@@ -1,0 +1,170 @@
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 3ed3db2..3106d51 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -188,6 +188,15 @@ extern "C" {
+  */
+ #define GX_AURORA_SET_HEAD_POSE 0x0044
+ 
++/**
++ * Stereo (Red Three VR): every draw into the scene's viewport is drawn twice, once into each half
++ * of the target (left eye, right eye: side by side), the 3D ones each seen through its eye's pose
++ * and frustum (as GX_AURORA_SET_HEAD_POSE). Followed by:
++ *   u32:          1 on, 0 off
++ *   2 x 16 f32:   the left eye's then the right eye's 3x4 pose rows and frustum tangents
++ */
++#define GX_AURORA_SET_STEREO 0x0045
++
+ /**
+  * Asynchronous readback of EFB points.
+  *
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index c363ec9..189b8f2 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1104,8 +1104,8 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
+   return vtxSize;
+ }
+ 
+-static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
+-                         u32 numIndices) noexcept {
++static void push_gx_draw_one(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
++                             u32 numIndices) noexcept {
+   auto& state = g_gxState;
+   auto& cache = sDrawCache;
+ 
+@@ -1234,6 +1234,62 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+   });
+ }
+ 
++// Stereo (GX_AURORA_SET_STEREO): a draw into the scene's viewport (not a small render-to-texture
++// one) goes in twice, squeezed into the left and then the right half of the target, with the eye's
++// pose in its projection (shader_info.cpp, draw_projection).
++static bool stereo_draw() noexcept {
++  const auto& s = g_gxState;
++  if (!s.stereo || s.logicalViewport.width < 400.f || s.logicalViewport.height < 200.f) {
++    return false;
++  }
++  // A 2D draw that samples an EFB copy draws back what the game copied of the scene, which already
++  // holds both eyes side by side: drawn once over the whole picture it lands on itself (each half
++  // on its eye). Split, each eye would get both halves squeezed.
++  if (s.projType == GX_ORTHOGRAPHIC) {
++    for (u32 i = 0; i < s.numTevStages && i < s.tevStages.size(); ++i) {
++      const auto map = s.tevStages[i].texMapId;
++      if (map == GX_TEXMAP_NULL || static_cast<u32>(map) >= s.loadedTextures.size()) {
++        continue;
++      }
++      if (s.copyTextures.contains(s.loadedTextures[map].data)) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
++                         u32 numIndices) noexcept {
++  if (!stereo_draw()) {
++    push_gx_draw_one(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
++    return;
++  }
++  // Each eye gets half of the game's own picture (the scene viewport: on a 4:3 picture that is
++  // 512 of the EFB's 640, which the VI then widens), not half of the render target.
++  const auto viewport = g_gxState.renderViewport;
++  const auto scissor = g_gxState.renderScissor;
++  const float half = viewport.width * 0.5f;
++  for (int eye = 0; eye < 2; ++eye) {
++    g_gxState.currentEye = eye;
++    auto v = viewport;
++    v.left = viewport.left + half * static_cast<float>(eye);
++    v.width = half;
++    auto c = scissor;
++    const float sx = static_cast<float>(scissor.x) - viewport.left;  // the scissor in the viewport's frame
++    c.x = static_cast<int32_t>(std::floor(viewport.left + sx * 0.5f + half * static_cast<float>(eye)));
++    c.width = static_cast<int32_t>(std::ceil(static_cast<float>(scissor.width) * 0.5f));
++    set_render_viewport(v);
++    set_render_scissor(c);
++    g_gxState.dirty |= DirtyUniform;
++    push_gx_draw_one(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
++  }
++  g_gxState.currentEye = -1;
++  set_render_viewport(viewport);
++  set_render_scissor(scissor);
++  g_gxState.dirty |= DirtyUniform;
++}
++
+ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange) noexcept {
+   ZoneScoped;
+   u32 numIndices = 0;
+@@ -1578,6 +1634,29 @@ void handle_aurora(ByteReader& reader) noexcept {
+       g_gxState.headPoseSet = pose != identity || tan != std::array<float, 4>{};
+       g_gxState.dirty |= DirtyUniform;
+     }
++  } else if (subCmd == GX_AURORA_SET_STEREO) {
++    const bool on = reader.read<u32>() != 0;
++    std::array<std::array<float, 12>, 2> pose{};
++    std::array<std::array<float, 4>, 2> tan{};
++    for (int e = 0; e < 2; ++e) {
++      for (auto& v : pose[e]) {
++        v = reader.read<f32>();
++      }
++      for (auto& v : tan[e]) {
++        v = reader.read<f32>();
++      }
++    }
++    bool finite = true;
++    for (int e = 0; e < 2; ++e) {
++      finite = finite && std::all_of(pose[e].begin(), pose[e].end(), [](float v) { return std::isfinite(v); }) &&
++               std::all_of(tan[e].begin(), tan[e].end(), [](float v) { return std::isfinite(v); });
++    }
++    if (finite) {
++      g_gxState.stereo = on;
++      g_gxState.stereoPose = pose;
++      g_gxState.stereoTan = tan;
++      g_gxState.dirty |= DirtyUniform;
++    }
+   } else if (subCmd == GX_AURORA_SET_XFB_SCALE_X) {
+     const f32 scale = reader.read<f32>();
+     g_gxState.xfbScaleX = std::isfinite(scale) && scale > 0.f ? scale : 1.f;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index d9d71eb..b8e2af0 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -408,6 +408,11 @@ struct GXState {
+   std::array<float, 12> headPose{1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+   std::array<float, 4> eyeTan{};
+   bool headPoseSet = false;
++  // GX_AURORA_SET_STEREO: both eyes' poses and frustums; the eye being drawn (-1: none)
++  bool stereo = false;
++  std::array<std::array<float, 12>, 2> stereoPose{};
++  std::array<std::array<float, 4>, 2> stereoTan{};
++  int currentEye = -1;
+   float fillShiftX = 0.f, fillShiftY = 0.f;
+   // AuroraSetWidenedAspects: perspective aspects the game already widened for the target
+   std::array<float, 8> widenedAspects{};
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index aa0405a..63b7305 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -522,15 +522,17 @@ static Mat4x4<float> draw_projection() noexcept {
+   // Head pose (VR groundwork): the same draws seen from an eye that turned and moved with the
+   // head, through the eye's own frustum when one is given (in place of the game's field of view
+   // and of the widescreen scale; the game's depth range stays).
+-  if (g_gxState.headPoseSet && g_gxState.projType != GX_ORTHOGRAPHIC && std::abs(g_gxState.proj.m0[2]) < 0.05f &&
+-      std::abs(g_gxState.proj.m1[2]) < 0.05f && !copy_source_viewport(g_gxState.logicalViewport)) {
+-    const auto& t = g_gxState.eyeTan; // left, right, up, down
++  const int eye = g_gxState.currentEye;
++  if ((g_gxState.headPoseSet || eye >= 0) && g_gxState.projType != GX_ORTHOGRAPHIC &&
++      std::abs(g_gxState.proj.m0[2]) < 0.05f && std::abs(g_gxState.proj.m1[2]) < 0.05f &&
++      !copy_source_viewport(g_gxState.logicalViewport)) {
++    const auto& t = eye >= 0 ? g_gxState.stereoTan[eye] : g_gxState.eyeTan; // left, right, up, down
+     if (t[1] > t[0] && t[2] > t[3]) {
+       // ndc.x = (2 x / -z - (r + l)) / (r - l), with clip.w = -z
+       proj.m0 = Vec4<float>{2.f / (t[1] - t[0]), 0.f, (t[1] + t[0]) / (t[1] - t[0]), 0.f};
+       proj.m1 = Vec4<float>{0.f, 2.f / (t[2] - t[3]), (t[2] + t[3]) / (t[2] - t[3]), 0.f};
+     }
+-    const auto& h = g_gxState.headPose;
++    const auto& h = eye >= 0 ? g_gxState.stereoPose[eye] : g_gxState.headPose;
+     const Vec4<float> r0{h[0], h[1], h[2], h[3]};
+     const Vec4<float> r1{h[4], h[5], h[6], h[7]};
+     const Vec4<float> r2{h[8], h[9], h[10], h[11]};

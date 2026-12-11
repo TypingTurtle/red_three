@@ -1,0 +1,627 @@
+VR two-player (Red Three, docs/VR_TWO_PLAYER_DESIGN.md stage 2): player 2's band. AuroraSetViewBand(w, h)
+puts a band of w x h pixels under the picture in the render target (taken at the next frame; within the
+device's limit; 0 x 0 none, the default). The picture keeps its size and every scale: the band is not
+counted in get_render_target_size (so not in the logical maps, copy scales, AuroraGetRenderSize or the
+peeks' scale). GX_AURORA_SET_VIEW_OWNER names the owner of what follows: 0/1 the picture as always (the
+eyes' with stereo), 2 player 2, whose logical frame (given with it) is mapped as the picture maps it and
+then moved by one affine map onto the whole band - viewports, scissors, texture copies and clears alike,
+so they agree. Owner 2's draws are not split for the eyes, take no VR layer, and get the widescreen
+factor of the band's shape (the window shows the band as it is). A texture copy from the band is not a
+stereo copy. AURORA_READBACK_PEEK_Z_OWNER2 reads a depth point of owner 2's frame from the band. Nothing
+changes without a band.
+Review fixes: owner 2's depth peeks are mapped into the band whatever the owner is when they are processed
+(they go out after the frame has gone back to owner 0), without the picture's scene scales on top;
+owner 2's render-to-texture areas keep the one-scale rule in the band (corner on each axis's scale, the
+rest at the band's smaller scale), for their passes and their copies alike; owner 2's viewport is held
+inside the target; AuroraGetViewBand gives the band as the device's limit held it.
+
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 1d19cd0..8cf1b09 100755
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -287,6 +287,21 @@ extern "C" {
+  */
+ #define GX_AURORA_SET_VR_HEAD_LOCKED 0x004C
+ 
++/**
++ * Red Three, VR two-player (docs/VR_TWO_PLAYER_DESIGN.md): the owner of the draws, copies, clears
++ * and viewports that follow. 0 or 1: the picture, as always (with stereo on, it is the eyes').
++ * 2: the second player's place, a band of the render target below the picture
++ * (AuroraSetViewBand). Their logical frame (given here, in EFB coordinates) is mapped to the
++ * render target as for the picture, then moved and scaled so it fills the band exactly: viewports,
++ * scissors, texture copies and clears all go through the same map, so they agree with each other.
++ * Owner 2's draws are never split for the eyes, never placed on VR layers, and take the
++ * widescreen rules at the band's shape. Without a band (or before the first frame that has one),
++ * owner 2 is drawn as owner 0. Followed by:
++ *   u8  owner (0, 1 or 2)
++ *   f32 left, top, width, height: owner 2's frame (logical EFB coordinates)
++ */
++#define GX_AURORA_SET_VIEW_OWNER 0x005A
++
+ /**
+  * Asynchronous readback of EFB points.
+  *
+@@ -413,6 +428,16 @@ void AuroraSetUberShaders(int mode);
+  */
+ void AuroraSetWidenedAspects(const float* aspects, u32 count);
+ 
++/**
++ * Red Three, VR two-player: a band of width x height pixels below the picture in the render target,
++ * where the draws of owner 2 go (GX_AURORA_SET_VIEW_OWNER). The picture keeps its size and every
++ * scale (the band is not counted in AuroraGetRenderSize, copy scales or peeks). Taken at the next
++ * frame; 0 x 0 (the default): none. Any thread.
++ */
++void AuroraSetViewBand(u32 width, u32 height);
++/** The band the frame being recorded was sized with (held to the device's limit; 0 x 0: none). Any thread. */
++void AuroraGetViewBand(u32* width, u32* height);
++
+ /**
+  * Retrieves the current content framebuffer size.
+  */
+@@ -541,6 +566,9 @@ typedef u64 AuroraReadbackStream;
+ typedef enum _AuroraReadbackPeekKind {
+   AURORA_READBACK_PEEK_Z,    // Depth (GXPeekZ)
+   AURORA_READBACK_PEEK_ARGB, // Color (GXPeekARGB w/ alpha from GXPokeAlphaRead)
++  // Red Three, VR two-player: depth at a point of owner 2's frame (GX_AURORA_SET_VIEW_OWNER), read
++  // where that frame is drawn in the band
++  AURORA_READBACK_PEEK_Z_OWNER2,
+ } AuroraReadbackPeekKind;
+ 
+ typedef struct {
+diff --git a/lib/dolphin/gx/GXAurora.cpp b/lib/dolphin/gx/GXAurora.cpp
+index 24e3052..6db4701 100755
+--- a/lib/dolphin/gx/GXAurora.cpp
++++ b/lib/dolphin/gx/GXAurora.cpp
+@@ -7,6 +7,7 @@
+ #include "gx.hpp"
+ #include "../../window.hpp"
+ 
++#include "../../gfx/efb.hpp"
+ #include "../../gfx/readback/readback.hpp"
+ #include "../../gfx/stereo_batch.hpp"
+ #include "../../gx/fifo.hpp"
+@@ -74,6 +75,18 @@ void AuroraSetProjectedSprites(bool on) {
+   g_gxState.projectedSprites = on;
+ }
+ 
++// (Red Three, VR two-player: taken when the next frame begins; nothing to drain)
++void AuroraSetViewBand(u32 width, u32 height) { aurora::gfx::efb::set_view_band(width, height); }
++void AuroraGetViewBand(u32* width, u32* height) {
++  const auto band = aurora::gfx::efb::frame_band();
++  if (width != nullptr) {
++    *width = band.width;
++  }
++  if (height != nullptr) {
++    *height = band.height;
++  }
++}
++
+ void AuroraSetWidenedAspects(const float* aspects, u32 count) {
+   aurora::gx::fifo::drain();
+   count = std::min<u32>(count, static_cast<u32>(g_gxState.widenedAspects.size()));
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 89dc495..63285bd 100755
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -167,8 +167,10 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+       }
+     }
+   }
+-  const auto rect = wide > 1.f ? map_wide_copy_rect(g_gxState.texCopySrc, wide)
+-                               : map_logical_scissor(g_gxState.texCopySrc, uniform ? 1 : 0);
++  // (Red Three, VR two-player: a copy of player 2's is taken from their band, as drawn: owner_rect)
++  const auto rect = owner_rect(wide > 1.f ? map_wide_copy_rect(g_gxState.texCopySrc, wide)
++                                          : map_logical_scissor(g_gxState.texCopySrc, uniform ? 1 : 0),
++                               wide > 1.f || uniform ? &g_gxState.texCopySrc : nullptr);
+   u32 firstRow = 0;
+   auto* outer = enclosing_copy(dest, g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, g_gxState.texCopyFmt,
+                                firstRow);
+@@ -272,7 +274,8 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   }
+   current.tapScale = wide > 1.f && fromCopy ? 1.f / wide : 1.f;
+   // Red Three VR: a copy of the scene drawn for two eyes holds both, side by side
+-  current.stereo = g_gxState.stereo && g_gxState.vrMode != VrModeScreen && src.width >= 400;
++  // (VR two-player: not a copy of player 2's band, which is drawn once)
++  current.stereo = g_gxState.stereo && g_gxState.vrMode != VrModeScreen && src.width >= 400 && !owner_band();
+ 
+   const auto clearColor = clear && g_gxState.colorUpdate;
+   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+@@ -317,7 +320,7 @@ void clear_efb(const gfx::ClipRect& logicalRect, bool wholeTarget, bool clearCol
+     const auto [width, height] = gfx::get_render_target_size();
+     rect = {0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
+   } else {
+-    rect = map_logical_scissor(logicalRect);
++    rect = owner_rect(map_logical_scissor(logicalRect));  // (VR two-player: player 2's in their band)
+   }
+   const Vec4 clearColorValue{
+       static_cast<float>(color.r) / 255.f,
+diff --git a/lib/gfx/efb.cpp b/lib/gfx/efb.cpp
+index 793ba05..f039c14 100755
+--- a/lib/gfx/efb.cpp
++++ b/lib/gfx/efb.cpp
+@@ -23,6 +23,10 @@ float g_displayAspect = 0.f;
+ // The device's largest 2D texture side (0: not known yet, no limit). A wider frame (a window much
+ // wider than tall at a high render scale) would fail to allocate, so the frame is scaled down to it.
+ std::atomic<uint32_t> g_maxDimension{0};
++// Red Three, VR two-player: the band asked for (under g_configMutex) and the one the frame being
++// recorded was sized with (prepare_frame; read while its commands are processed)
++uint32_t g_bandWidth = 0, g_bandHeight = 0;
++std::atomic<uint64_t> g_framePicture{0}, g_frameBand{0};
+ 
+ uint32_t extent(double value) {
+   return static_cast<uint32_t>(std::clamp(std::round(value), 1.0, static_cast<double>(UINT32_MAX)));
+@@ -188,6 +192,21 @@ bool set_aspect_fit(bool fit) {
+   return true;
+ }
+ 
++void set_view_band(uint32_t width, uint32_t height) {
++  std::lock_guard lock{g_configMutex};
++  if (width < 64 || height < 64) {
++    width = height = 0;
++  }
++  g_bandWidth = width;
++  g_bandHeight = height;
++}
++
++Band frame_band() noexcept {
++  const uint64_t p = g_framePicture.load(std::memory_order_relaxed), b = g_frameBand.load(std::memory_order_relaxed);
++  return {static_cast<uint32_t>(p >> 32), static_cast<uint32_t>(p), static_cast<uint32_t>(b >> 32),
++          static_cast<uint32_t>(b)};
++}
++
+ AuroraWindowSize resolve_size(AuroraWindowSize size) {
+   const auto [baseWidth, baseHeight] = vi::configured_fb_size();
+   std::lock_guard lock{g_configMutex};
+@@ -237,6 +256,7 @@ State prepare_frame(bool commit) {
+   const auto target = present::snapshot(xfb_target(), true);
+   const auto [baseWidth, baseHeight] = vi::configured_fb_size();
+   AuroraWindowSize size;
++  uint32_t bandWidth = 0, bandHeight = 0;
+   {
+     std::lock_guard lock{g_configMutex};
+     size = target.state ? target.size : g_displaySize;
+@@ -249,9 +269,33 @@ State prepare_frame(bool commit) {
+       }
+     }
+     size = calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit, g_displayAspect);
++    bandWidth = g_bandWidth;
++    bandHeight = g_bandHeight;
+   }
+ 
+-  webgpu::resize_efb(size.fb_width, size.fb_height);
++  // Red Three, VR two-player: the band goes under the picture, within the device's limit (a band
++  // that does not fit is shrunk, keeping its shape; under 64 pixels: none)
++  if (bandHeight != 0) {
++    const uint32_t limit = g_maxDimension.load(std::memory_order_relaxed);
++    if (limit != 0 && (bandWidth > limit || size.fb_height + bandHeight > limit)) {
++      const double room = size.fb_height < limit ? static_cast<double>(limit - size.fb_height) : 0.0;
++      const double k = std::min(static_cast<double>(limit) / bandWidth, room / bandHeight);
++      bandWidth = static_cast<uint32_t>(bandWidth * k);
++      bandHeight = static_cast<uint32_t>(bandHeight * k);
++      static uint64_t logged = 0;
++      if (const uint64_t key = uint64_t{bandWidth} << 32 | bandHeight; key != logged) {
++        logged = key;
++        Log.warn("player 2's band held to {}x{} (the device's limit {} under a {}x{} picture)", bandWidth, bandHeight,
++                 limit, size.fb_width, size.fb_height);
++      }
++      if (bandWidth < 64 || bandHeight < 64) {
++        bandWidth = bandHeight = 0;
++      }
++    }
++  }
++  g_framePicture.store(uint64_t{size.fb_width} << 32 | size.fb_height, std::memory_order_relaxed);
++  g_frameBand.store(uint64_t{bandWidth} << 32 | bandHeight, std::memory_order_relaxed);
++  webgpu::resize_efb(std::max(size.fb_width, bandWidth), size.fb_height + bandHeight);
+   auto state = capture_state();
+   state.size = size;
+   state.xfb = target;
+diff --git a/lib/gfx/efb.hpp b/lib/gfx/efb.hpp
+index 554d89a..37be248 100755
+--- a/lib/gfx/efb.hpp
++++ b/lib/gfx/efb.hpp
+@@ -36,5 +36,13 @@ bool set_scale(float scale);
+ bool set_aspect_fit(bool fit);
+ // Widescreen: 0 = the game's own (logical) aspect, > 0 a fixed display aspect, < 0 the window's.
+ bool set_display_aspect(float aspect);
++// Red Three, VR two-player: player 2's band below the picture (AuroraSetViewBand); 0 x 0 none.
++void set_view_band(uint32_t width, uint32_t height);
++// The target being recorded: the picture's size (what the game's coordinates map to) and the band
++// under it (0 x 0: none). The render target is max(picture, band) wide and picture + band tall.
++struct Band {
++  uint32_t pictureWidth = 0, pictureHeight = 0, width = 0, height = 0;
++};
++Band frame_band() noexcept;
+ 
+ } // namespace aurora::gfx::efb
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 6f7b413..ce92525 100755
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1069,6 +1069,13 @@ Vec2<uint32_t> get_render_target_size() noexcept {
+   if (g_recorder.currentRenderPass < current_render_passes().size()) {
+     const auto& size =
+         current_render_passes()[g_recorder.currentRenderPass].colorAttachments[SceneColorAttachmentIndex].size;
++    // Red Three, VR two-player: the frame's target with player 2's band under the picture - the
++    // picture alone (every logical scale is the picture's; efb.hpp frame_band)
++    if (const auto band = efb::frame_band(); band.height != 0 &&
++                                             size.width == std::max(band.pictureWidth, band.width) &&
++                                             size.height == band.pictureHeight + band.height) {
++      return {band.pictureWidth, band.pictureHeight};
++    }
+     return {size.width, size.height};
+   }
+   const auto windowSize = window::get_window_size();
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 1aa73b6..3d6a0b3 100755
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -387,6 +387,12 @@ float widescreen_factor() noexcept {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
+     return 1.f;
+   }
++  // Red Three, VR two-player: player 2's band is shown as it is in the window, so their frame is a
++  // picture of the band's shape (the picture's own factor is the eyes')
++  if (g_gxState.viewOwner == 2 && owner_band()) {
++    const float k = owner_band_aspect() / (4.f / 3.f);
++    return k > 0.f && std::abs(k - 1.f) >= 0.002f ? k : 1.f;
++  }
+   // (every draw asks: recomputed only when the target size changes)
+   static Vec2<uint32_t> lastTarget{0, 0};
+   static float lastK = 1.f;
+@@ -1577,6 +1583,10 @@ static bool stereo_draw() noexcept {
+   if (!s.stereo || s.logicalViewport.width < 400.f || s.logicalViewport.height < 200.f) {
+     return false;
+   }
++  // (Red Three, VR two-player: player 2's draws go once, into their band)
++  if (s.viewOwner == 2 && owner_band()) {
++    return false;
++  }
+   // VR screen (GX_AURORA_SET_VR_LAYERS 2): the game's own picture, put on a screen in each eye at
+   // the end of the frame (gfx/vr_screen.cpp)
+   if (s.vrMode == VrModeScreen) {
+@@ -1631,7 +1641,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+   // GX_AURORA_SET_VR_EYE_ONLY: into that eye's half alone (in play, a draw into the scene's viewport)
+   const auto& gs = g_gxState;
+   const bool eyeOnly = gs.vrEyeOnly != 0 && gs.stereo && gs.vrMode == VrModePlay && gs.logicalViewport.width >= 400.f &&
+-                       gs.logicalViewport.height >= 200.f;
++                       gs.logicalViewport.height >= 200.f && !(gs.viewOwner == 2 && owner_band());
+   vr_draw_log(eyeOnly || stereo_draw());
+   if (!eyeOnly && !stereo_draw()) {
+     push_gx_draw_one(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+@@ -1779,7 +1789,14 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+     }
+   }
+ 
+-  if (g_gxState.vrMode == VrModePlay) {
++  // (Red Three, VR two-player: player 2's draws are a flat picture in their band, on no layer)
++  if (g_gxState.vrMode == VrModePlay && g_gxState.viewOwner == 2 && owner_band()) {
++    if (g_gxState.vrLayer != VrLayerEye || aurora::gx::g_vrSightTop) {
++      g_gxState.vrLayer = VrLayerEye;
++      aurora::gx::g_vrSightTop = false;
++      g_gxState.dirty |= DirtyUniform;
++    }
++  } else if (g_gxState.vrMode == VrModePlay) {
+     const u8 layer = vr_layer(static_cast<GXPrimitive>(prim), fmt, verts, vtxCount, vtxSize);
+     if (layer != g_gxState.vrLayer) {
+       g_gxState.vrLayer = layer;
+@@ -2147,6 +2164,30 @@ void handle_aurora(ByteReader& reader) noexcept {
+       g_gxState.vrHeadLocked = on;
+       g_gxState.dirty |= DirtyUniform;
+     }
++  } else if (subCmd == GX_AURORA_SET_VIEW_OWNER) {
++    // Red Three, VR two-player: what follows goes to player 1 / the picture (0, 1) or player 2's
++    // band (2); the viewport and scissor are mapped again for the new owner (gx.cpp owner_map)
++    const u8 owner = reader.read<u8>();
++    gfx::Viewport frame{};
++    frame.left = reader.read<f32>();
++    frame.top = reader.read<f32>();
++    frame.width = reader.read<f32>();
++    frame.height = reader.read<f32>();
++    const u8 o = owner <= 2 ? owner : 0;
++    const bool frameValid = std::isfinite(frame.left) && std::isfinite(frame.top) && std::isfinite(frame.width) &&
++                            std::isfinite(frame.height) && frame.width > 0.f && frame.height > 0.f;
++    if (o == 2 && frameValid) {
++      g_gxState.ownerFrame.left = frame.left;
++      g_gxState.ownerFrame.top = frame.top;
++      g_gxState.ownerFrame.width = frame.width;
++      g_gxState.ownerFrame.height = frame.height;
++    }
++    if (o != g_gxState.viewOwner) {
++      g_gxState.viewOwner = o;
++      g_gxState.dirty |= DirtyUniform;
++      set_logical_viewport(g_gxState.logicalViewport);
++      set_logical_scissor(g_gxState.logicalScissor);
++    }
+   } else if (subCmd == GX_AURORA_SET_VR_EYE_ONLY) {
+     const u8 eye = reader.read<u8>();
+     if (eye != g_gxState.vrEyeOnly && eye <= 2) {
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index 807817d..a287ebd 100755
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -8,6 +8,7 @@
+ #include "../internal.hpp"
+ #include "../window.hpp"
+ #include "../gfx/resources.hpp"
++#include "../gfx/efb.hpp"
+ #include "../gfx/recording.hpp"
+ #include "../gfx/resource_cache.hpp"
+ #include "../gfx/texture.hpp"
+@@ -633,6 +634,142 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int unifo
+   };
+ }
+ 
++// Red Three, VR two-player (GX_AURORA_SET_VIEW_OWNER): owner 2's frame is drawn into a band under
++// the picture (efb.hpp frame_band). Everything of owner 2 is first mapped as the picture maps it
++// (map_logical_viewport, map_logical_scissor: their render-to-texture rules included), then moved
++// by one affine map that takes owner 2's frame, as mapped onto the picture, onto the whole band: a
++// viewport, its scissor, a copy of what it drew and a clear all land in the same place of the band.
++namespace {
++struct OwnerMap {
++  float sx, sy;         // the picture's scales (pixels per logical unit)
++  float px, py, pw, ph; // owner 2's frame as mapped onto the picture (pixels)
++  float bx, by, bw, bh; // the band (pixels of the target)
++  int32_t fullWidth, fullHeight;
++};
++// (anyOwner: whatever the current owner - a depth peek of owner 2's is processed later, when the
++// owner is no longer 2)
++bool owner_map(OwnerMap& m, bool anyOwner = false) noexcept {
++  const auto& s = g_gxState;
++  if ((!anyOwner && s.viewOwner != 2) || s.ownerFrame.width <= 0.f || s.ownerFrame.height <= 0.f ||
++      s.viewportPolicy == AURORA_VIEWPORT_NATIVE || gfx::is_offscreen()) {
++    return false;
++  }
++  const auto band = gfx::efb::frame_band();
++  if (band.height == 0 || band.width == 0) {
++    return false;
++  }
++  float scaleX = 1.f, scaleY = 1.f;
++  if (!target_scales(scaleX, scaleY)) {
++    return false;
++  }
++  m.sx = scaleX;
++  m.sy = scaleY;
++  m.px = s.ownerFrame.left * scaleX;
++  m.py = s.ownerFrame.top * scaleY;
++  m.pw = s.ownerFrame.width * scaleX;
++  m.ph = s.ownerFrame.height * scaleY;
++  m.bx = 0.f;
++  m.by = static_cast<float>(band.pictureHeight);
++  m.bw = static_cast<float>(band.width);
++  m.bh = static_cast<float>(band.height);
++  m.fullWidth = static_cast<int32_t>(std::max(band.pictureWidth, band.width));
++  m.fullHeight = static_cast<int32_t>(band.pictureHeight + band.height);
++  return m.pw > 0.f && m.ph > 0.f;
++}
++} // namespace
++
++bool owner_band() noexcept {
++  OwnerMap m;
++  return owner_map(m);
++}
++
++float owner_band_aspect() noexcept {
++  const auto band = gfx::efb::frame_band();
++  return band.height != 0 ? static_cast<float>(band.width) / static_cast<float>(band.height) : 0.f;
++}
++
++// A render-to-texture area of owner 2's (rtt_rect: the pass's viewport, or a copy's source) keeps
++// map_logical_viewport's rule in the band too: its corner keeps its place (on each axis's own
++// scale), everything from the corner on is at one scale, the smaller of the band's two. So its
++// passes and its copies read the same pixels at one scale (no resampled edge sliver: tile lines on
++// the water, shifted lightmaps).
++namespace {
++float owner_uniform(const OwnerMap& m) noexcept { return std::min(m.bw / m.pw, m.bh / m.ph); }
++void owner_corner(const OwnerMap& m, const gfx::ClipRect& area, float& cx, float& cy, float& bx, float& by) noexcept {
++  cx = static_cast<float>(area.x) * m.sx; // the corner on the picture
++  cy = static_cast<float>(area.y) * m.sy;
++  bx = m.bx + (cx - m.px) * (m.bw / m.pw); // ...and in the band
++  by = m.by + (cy - m.py) * (m.bh / m.ph);
++}
++} // namespace
++
++gfx::Viewport owner_viewport(const gfx::Viewport& v) noexcept {
++  OwnerMap m;
++  if (!owner_map(m)) {
++    return v;
++  }
++  float kx = m.bw / m.pw, ky = m.bh / m.ph;
++  auto out = v;
++  if (const auto* area = rtt_rect(g_gxState.logicalViewport)) {
++    float cx, cy, bx, by;
++    owner_corner(m, *area, cx, cy, bx, by);
++    kx = ky = owner_uniform(m);
++    out.left = bx + (v.left - cx) * kx;
++    out.top = by + (v.top - cy) * ky;
++  } else {
++    out.left = m.bx + (v.left - m.px) * kx;
++    out.top = m.by + (v.top - m.py) * ky;
++  }
++  out.width = v.width * kx;
++  out.height = v.height * ky;
++  // within the target (a full-screen draw drawn again for the band may have a viewport taller than
++  // owner 2's frame: 480 lines of 450; WebGPU wants the viewport inside the attachment)
++  const float fw = static_cast<float>(m.fullWidth), fh = static_cast<float>(m.fullHeight);
++  if (out.left < 0.f || out.top < 0.f || out.left + out.width > fw || out.top + out.height > fh) {
++    const float l = std::clamp(out.left, 0.f, fw), t = std::clamp(out.top, 0.f, fh);
++    out.width = std::clamp(out.left + out.width, l, fw) - l;
++    out.height = std::clamp(out.top + out.height, t, fh) - t;
++    out.left = l;
++    out.top = t;
++  }
++  return out;
++}
++
++gfx::ClipRect owner_rect(const gfx::ClipRect& r, const gfx::ClipRect* area) noexcept {
++  OwnerMap m;
++  if (!owner_map(m)) {
++    return r;
++  }
++  float kx = m.bw / m.pw, ky = m.bh / m.ph;
++  float left = m.bx + (static_cast<float>(r.x) - m.px) * kx;
++  float top = m.by + (static_cast<float>(r.y) - m.py) * ky;
++  if (area != nullptr) {
++    float cx, cy, bx, by;
++    owner_corner(m, *area, cx, cy, bx, by);
++    kx = ky = owner_uniform(m);
++    left = bx + (static_cast<float>(r.x) - cx) * kx;
++    top = by + (static_cast<float>(r.y) - cy) * ky;
++  }
++  const float right = left + static_cast<float>(r.width) * kx;
++  const float bottom = top + static_cast<float>(r.height) * ky;
++  const auto l = std::clamp(static_cast<int32_t>(std::floor(left)), 0, m.fullWidth);
++  const auto t = std::clamp(static_cast<int32_t>(std::floor(top)), 0, m.fullHeight);
++  const auto rr = std::clamp(static_cast<int32_t>(std::ceil(right)), l, m.fullWidth);
++  const auto b = std::clamp(static_cast<int32_t>(std::ceil(bottom)), t, m.fullHeight);
++  return {.x = l, .y = t, .width = rr - l, .height = b - t};
++}
++
++bool owner_point(float x, float y, float& tx, float& ty) noexcept {
++  OwnerMap m;
++  if (!owner_map(m, true)) {
++    return false;
++  }
++  const auto& f = g_gxState.ownerFrame;
++  tx = m.bx + (x - f.left) / f.width * m.bw;
++  ty = m.by + (y - f.top) / f.height * m.bh;
++  return true;
++}
++
+ void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
+   if (viewport.left != g_gxState.logicalViewport.left || viewport.width != g_gxState.logicalViewport.width ||
+       viewport.height != g_gxState.logicalViewport.height || viewport.znear != g_gxState.logicalViewport.znear ||
+@@ -640,7 +777,7 @@ void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
+     g_gxState.dirty |= DirtyUniform;
+   }
+   g_gxState.logicalViewport = viewport;
+-  set_render_viewport(map_logical_viewport(viewport));
++  set_render_viewport(owner_viewport(map_logical_viewport(viewport)));
+   // the scratch area this viewport draws at the area's one scale (as map_logical_viewport took it)
+   const auto* area = rtt_rect(viewport);
+   g_gxState.scratchCurrent = area != nullptr ? static_cast<s32>(area - g_gxState.scratchRects.data()) : -1;
+@@ -648,7 +785,7 @@ void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
+   const float wide = area != nullptr ? scratch_wide_factor(static_cast<size_t>(g_gxState.scratchCurrent)) : 1.f;
+   g_gxState.scratchCurrentWide = wide > 1.f ? wide : 0.f;
+   // the scissor follows the viewport's scale (one scale on both axes for render-to-texture)
+-  set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
++  set_render_scissor(owner_rect(map_logical_scissor(g_gxState.logicalScissor), rtt_rect(viewport)));
+   if (uniform_rtt_viewport(viewport)) {
+     const gfx::ClipRect r{static_cast<int32_t>(std::lround(viewport.left)), static_cast<int32_t>(std::lround(viewport.top)),
+                           static_cast<int32_t>(std::lround(viewport.width)),
+@@ -670,7 +807,7 @@ void set_render_viewport(const gfx::Viewport& viewport) noexcept {
+ 
+ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
+   g_gxState.logicalScissor = scissor;
+-  set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
++  set_render_scissor(owner_rect(map_logical_scissor(g_gxState.logicalScissor), rtt_rect(g_gxState.logicalViewport)));
+ }
+ 
+ void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index c7619c0..86c7f9f 100755
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -433,6 +433,10 @@ struct GXState {
+   std::array<std::array<float, 12>, 2> stereoPose{};
+   std::array<std::array<float, 4>, 2> stereoTan{};
+   int currentEye = -1;
++  // GX_AURORA_SET_VIEW_OWNER (Red Three, VR two-player): the owner of what follows (2: the band
++  // under the picture) and owner 2's frame in logical coordinates
++  u8 viewOwner = 0;
++  gfx::Viewport ownerFrame{};
+   // GX_AURORA_SET_VR_LAYERS: where 2D goes in each eye (0 off, 1 play, 2 screen), the layers'
+   // places (seat space, the game's units), and the layer of the draw being made (VrLayer)
+   u8 vrMode = 0;
+@@ -675,6 +679,17 @@ void set_logical_viewport(const gfx::Viewport& viewport) noexcept;
+ void set_render_viewport(const gfx::Viewport& viewport) noexcept;
+ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;
+ void set_render_scissor(const gfx::ClipRect& scissor) noexcept;
++// Red Three, VR two-player (GX_AURORA_SET_VIEW_OWNER): whether what follows goes to player 2's band
++// (owner 2, a band this frame); a render rectangle of the picture moved into the band (as owner 2's
++// frame maps onto it); a logical point of owner 2's frame as a point of the target (pixels)
++bool owner_band() noexcept;
++gfx::Viewport owner_viewport(const gfx::Viewport& renderViewport) noexcept;
++// (area: the logical render-to-texture area it belongs to, drawn and read at one scale; null: none)
++gfx::ClipRect owner_rect(const gfx::ClipRect& renderRect, const gfx::ClipRect* area = nullptr) noexcept;
++// (owner_point works whatever the current owner: a peek is processed after the frame's owner went back to 0)
++bool owner_point(float logicalX, float logicalY, float& targetX, float& targetY) noexcept;
++// ...the band's shape (width / height; 0: no band)
++float owner_band_aspect() noexcept;
+ void copy_tex(const void* dest, GXBool clear) noexcept;
+ void copy_disp(GXBool clear) noexcept;
+ void clear_efb(const gfx::ClipRect& logicalRect, bool wholeTarget, bool clearColor, bool clearAlpha, bool clearDepth,
+diff --git a/lib/gx/readback.cpp b/lib/gx/readback.cpp
+index 8fecdb4..7a870ed 100755
+--- a/lib/gx/readback.cpp
++++ b/lib/gx/readback.cpp
+@@ -94,7 +94,8 @@ GXBool capture_peeks(AuroraReadbackStream stream, const AuroraReadbackPeekReques
+   const auto logical = vi::configured_fb_size();
+   for (u32 i = 0; i < count; ++i) {
+     const auto& request = requests[i];
+-    if (request.kind != AURORA_READBACK_PEEK_Z && request.kind != AURORA_READBACK_PEEK_ARGB) {
++    if (request.kind != AURORA_READBACK_PEEK_Z && request.kind != AURORA_READBACK_PEEK_ARGB &&
++        request.kind != AURORA_READBACK_PEEK_Z_OWNER2) {
+       return reject(fmt::format("invalid peek kind {}", static_cast<int>(request.kind)));
+     }
+     if (request.x >= logical.x || request.y >= logical.y) {
+@@ -177,16 +178,30 @@ void handle_capture_peeks(ByteReader& reader) {
+   bool color = false;
+   for (uint32_t i = 0; i < header.count; ++i) {
+     const auto key = reader.read<u64>();
+-    const bool isColor = reader.read<u8>() == AURORA_READBACK_PEEK_ARGB;
++    const u8 kind = reader.read<u8>();
++    const bool isColor = kind == AURORA_READBACK_PEEK_ARGB;
+     uint32_t x = reader.read<u16>();
+     uint32_t y = reader.read<u16>();
+     if (!isColor) {
+       // (Red Three) where the scene's widescreen scales drew the point the game projected
+       float fx = static_cast<float>(x) + 0.5f, fy = static_cast<float>(y) + 0.5f;
+-      fifo::scene_peek_point(fx, fy);
++      // (not for owner 2's: their frame is drawn at the band's shape, which the game's camera
++      // already has - the current scene scales may be the eyes')
++      if (kind != AURORA_READBACK_PEEK_Z_OWNER2) {
++        fifo::scene_peek_point(fx, fy);
++      }
+       const auto logicalSize = vi::configured_fb_size();
+       x = static_cast<uint32_t>(std::clamp(fx, 0.f, static_cast<float>(logicalSize.x) - 1.f));
+       y = static_cast<uint32_t>(std::clamp(fy, 0.f, static_cast<float>(logicalSize.y) - 1.f));
++      // (Red Three, VR two-player) a point of player 2's frame: where their band holds it, written
++      // in the picture's logical units (the gather scales by the picture; past its edge is the band)
++      float tx = 0.f, ty = 0.f;
++      const auto picture = gfx::get_render_target_size();
++      if (kind == AURORA_READBACK_PEEK_Z_OWNER2 && picture.x != 0 && picture.y != 0 &&
++          owner_point(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, tx, ty)) {
++        x = static_cast<uint32_t>(std::max(0.f, tx * static_cast<float>(logicalSize.x) / static_cast<float>(picture.x)));
++        y = static_cast<uint32_t>(std::max(0.f, ty * static_cast<float>(logicalSize.y) / static_cast<float>(picture.y)));
++      }
+     }
+     outputs[i] = {
+         .key = key,
+@@ -225,12 +240,14 @@ void handle_capture_peeks(ByteReader& reader) {
+     return;
+   }
+   const bool native = g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE;
++  // (Red Three, VR two-player: scaled as the picture, which is the target less player 2's band)
++  const auto picture = gfx::get_render_target_size();
+   const EfbGatherParams params{
+       .jobCount = header.count,
+       .totalWords = header.count,
+-      .scaleNumX = native ? 1 : capture.width,
++      .scaleNumX = native ? 1 : picture.x,
+       .scaleDenX = native ? 1 : logical.x,
+-      .scaleNumY = native ? 1 : capture.height,
++      .scaleNumY = native ? 1 : picture.y,
+       .scaleDenY = native ? 1 : logical.y,
+       .targetWidth = capture.width,
+       .targetHeight = capture.height,
+@@ -239,7 +256,9 @@ void handle_capture_peeks(ByteReader& reader) {
+     return static_cast<uint32_t>((uint64_t{2} * v + 1) * num / (uint64_t{2} * den));
+   };
+   for (const auto& job : jobs) {
+-    if (job.x >= logical.x || job.y >= logical.y ||
++    // (a point of player 2's band lies past the picture's logical edge: only the target bounds it)
++    const bool band = picture.x != capture.width || picture.y != capture.height;
++    if ((!band && (job.x >= logical.x || job.y >= logical.y)) ||
+         mapped(job.x, params.scaleNumX, params.scaleDenX) >= capture.width ||
+         mapped(job.y, params.scaleNumY, params.scaleDenY) >= capture.height) {
+       fail(fmt::format("EFB point ({}, {}) is outside the render target", job.x, job.y));

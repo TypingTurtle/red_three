@@ -1,0 +1,265 @@
+VR two-player (Red Three, docs/VR_TWO_PLAYER_DESIGN.md stage 2): the window shows player 2's band. A frame
+that drew into the band (GX_AURORA_SET_VIEW_OWNER 2 with a band, patch 0151) copies the whole band into a
+texture of its own with each display copy (the band is complete by then), and the window presents that
+texture as it is - it is the window's shape and was drawn for it: no VI widening, no letterbox stretch, no
+present aspect - instead of the XFB. The XFB, both eyes side by side, stays what frameEncode gets (the
+headset, R2_VR_VIEW_DUMP). Frames that drew nothing into the band present the XFB as before. The band is
+cleared (black, far depth) before the frame's first draw into it: the display copy's clear for the next
+frame covers only the picture, and the game's first pass in a view draws before that view's clearing copy.
+vr_hooks.hpp window_picture(): inside frameEncode, the band's texture exactly as the window presents it
+(null on frames that present the XFB), for tests (R2_VR_VIEW_DUMP's gx_frame_<n>_window.png).
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index b6d2be6..2fceaa6 100755
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -44,6 +44,9 @@ bool feature_enabled(wgpu::FeatureName feature) noexcept;
+ wgpu::Texture screen_picture() noexcept;
+ // its shape as the window shows it (width over height; the texture's own size may differ)
+ float screen_aspect() noexcept;
++// Inside frameEncode (Red Three, VR two-player): on a frame whose window shows player 2's band
++// (AuroraSetViewBand), the band's texture exactly as it is presented; null on other frames.
++wgpu::Texture window_picture() noexcept;
+ // The ImGui overlay for the headset (Red Three's F1 menu on a quad layer of its own). The thread
+ // that ends Aurora's frames (aurora_end_frame; it also runs ImGui), before aurora_end_frame: the
+ // frame it ends draws its ImGui overlay a second time, alone, into a texture of its own
+@@ -60,6 +63,7 @@ void menu_picture_extent(uint32_t& width, uint32_t& height) noexcept;
+ 
+ namespace detail {
+ void set_screen_picture(wgpu::Texture picture, float aspect) noexcept;
++void set_window_picture(wgpu::Texture picture) noexcept;
+ bool take_menu_wanted() noexcept;
+ void set_menu_picture(wgpu::Texture picture, uint32_t width, uint32_t height) noexcept;
+ }
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index e61bee7..c720466 100755
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -327,13 +327,15 @@ void end_frame() noexcept {
+ #endif
+   gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
+   // VR (vr_hooks.hpp): the picture as the window gets it, for the headset
+-  wgpu::Texture vrPicture;
++  wgpu::Texture vrPicture, vrWindow;
+   if (vr::hooks().frameEncode) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
+     vrPicture = gfx::detail::xfb_present_source().texture;
++    vrWindow = gfx::detail::band_presented();  // (VR two-player: what the window shows)
+   }
+-  gfx::end_frame([vrPicture, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
++  gfx::end_frame([vrPicture, vrWindow, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
+                                                                     std::vector<gfx::AfterSubmitCallback> callbacks) {
+     const auto& vrHooks = vr::hooks();
++    vr::detail::set_window_picture(vrWindow);
+     vr::detail::set_screen_picture(vrScreen ? gfx::vr_screen::mono() : wgpu::Texture{}, gfx::vr_screen::mono_aspect());
+     {
+       // (render thread) the texture is let go after 120 frames without a request (the menu closed)
+diff --git a/lib/gfx/encoding.cpp b/lib/gfx/encoding.cpp
+index 21d2430..8ad12dd 100755
+--- a/lib/gfx/encoding.cpp
++++ b/lib/gfx/encoding.cpp
+@@ -363,6 +363,25 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
+     };
+     cmd.CopyTextureToTexture(&src, &dst, &size);
+   }
++  // Red Three, VR two-player: player 2's band, the picture the window shows (recording.cpp)
++  if (passInfo.bandDst) {
++    const webgpu::gpu_prof::Zone zone{cmd, "Band copy"};
++    const wgpu::TexelCopyTextureInfo src{
++        .texture = passInfo.copySourceTexture,
++        .origin =
++            wgpu::Origin3D{
++                .x = static_cast<uint32_t>(passInfo.bandRect.x),
++                .y = static_cast<uint32_t>(passInfo.bandRect.y),
++            },
++    };
++    const wgpu::TexelCopyTextureInfo dst{.texture = passInfo.bandDst};
++    const wgpu::Extent3D size{
++        .width = static_cast<uint32_t>(passInfo.bandRect.width),
++        .height = static_cast<uint32_t>(passInfo.bandRect.height),
++        .depthOrArrayLayers = 1,
++    };
++    cmd.CopyTextureToTexture(&src, &dst, &size);
++  }
+ }
+ 
+ constexpr uint64_t VertexStagingOffset = 0;
+diff --git a/lib/gfx/frame_packet.hpp b/lib/gfx/frame_packet.hpp
+index 3694ba9..a99717a 100755
+--- a/lib/gfx/frame_packet.hpp
++++ b/lib/gfx/frame_packet.hpp
+@@ -103,6 +103,9 @@ struct RenderPass {
+   wgpu::Texture xfbDst;
+   ClipRect xfbRect;
+   uint32_t xfbDstY = 0; // line within a composed XFB
++  // Red Three, VR two-player: player 2's band copied with the display copy (recording.cpp copy_disp)
++  wgpu::Texture bandDst;
++  ClipRect bandRect;
+   float clearDepthValue = 1.f;
+   wgpu::LoadOp depthLoadOp = wgpu::LoadOp::Undefined;
+   wgpu::StoreOp depthStoreOp = wgpu::StoreOp::Store;
+@@ -121,7 +124,8 @@ struct RenderPass {
+ 
+   RenderTargetLayout target_layout() const noexcept;
+   bool has_consumer() const {
+-    return resolveTarget || snapshotColorDst || snapshotDepthDst || snapshotNormalDst || xfbDst || presentConsumer;
++    return resolveTarget || snapshotColorDst || snapshotDepthDst || snapshotNormalDst || xfbDst || bandDst ||
++           presentConsumer;
+   }
+   bool has_content() const {
+     if (hasDraws || clearDepth) {
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index ce92525..0ceeee8 100755
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -631,6 +631,34 @@ std::array<PresentPool, FrameSlotCount> g_presentPools;
+ 
+ webgpu::TextureWithSampler g_xfb;
+ bool g_xfbCopied = false; // this frame (Red Three VR: vr_screen.cpp)
++// Red Three, VR two-player: player 2's band as last copied, and whether this frame drew into it /
++// copied it (the window presents it instead of the XFB, which keeps the eyes for the headset)
++webgpu::TextureWithSampler g_band;
++bool g_bandDrawn = false, g_bandCopied = false;
++
++const webgpu::TextureWithSampler& acquire_band(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
++  if (!g_band.texture || g_band.size.width != width || g_band.size.height != height || g_band.format != format) {
++    const wgpu::Extent3D size{width, height, 1};
++    const wgpu::TextureDescriptor desc{
++        .label = "Player 2's band",
++        .usage = wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc,
++        .dimension = wgpu::TextureDimension::e2D,
++        .size = size,
++        .format = format,
++        .mipLevelCount = 1,
++        .sampleCount = 1,
++    };
++    auto texture = webgpu::g_device.CreateTexture(&desc);
++    auto view = texture.CreateView();
++    g_band = webgpu::TextureWithSampler{
++        .texture = std::move(texture),
++        .view = std::move(view),
++        .size = size,
++        .format = format,
++    };
++  }
++  return g_band;
++}
+ 
+ const webgpu::TextureWithSampler& acquire_xfb(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+   // Red Three VR: once VR layers were asked for, the XFB can be drawn into (the screen for
+@@ -749,6 +777,8 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
+   g_recorder.mergedDrawCallCount = 0;
+   g_recorder.suspendedEfbPass.reset();
+   g_xfbCopied = false;
++  g_bandDrawn = false;
++  g_bandCopied = false;
+ 
+   current_render_passes().emplace_back();
+   auto& pass = current_render_passes()[0];
+@@ -765,6 +795,14 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
+ 
+ bool xfb_copied_this_frame() noexcept { return g_xfbCopied; }
+ 
++wgpu::Texture band_presented() noexcept { return g_bandCopied && g_band.view ? g_band.texture : wgpu::Texture{}; }
++
++bool note_band_drawn() noexcept {
++  const bool first = !g_bandDrawn;
++  g_bandDrawn = true;
++  return first;
++}
++
+ webgpu::TextureWithSampler xfb_present_source() {
+   return g_xfb.view ? g_xfb : current_frame_packet().efb.present_source();
+ }
+@@ -794,12 +832,21 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   // (only a composed XFB: the EFB presented as it is already spans the whole width)
+   float scaleX = g_xfb.view ? gxs.xfbScaleX : 1.f;
+   auto source = xfb_present_source();
++  // Red Three, VR two-player: a frame that drew player 2's band shows the band, as it is (it is the
++  // window's shape and drawn for it: no VI widening, no letterbox stretch, no present aspect); the
++  // XFB, both eyes, stays the headset's (frameEncode gets xfb_present_source)
++  const bool band = g_bandCopied && g_band.view;
++  if (band) {
++    source = g_band;
++    scaleX = 1.f;
++    scaleY = 1.f;
++  }
+   // Red Three (GX_AURORA_SET_PRESENT_ASPECT): a frame wider than the aspect asked for is squeezed
+   // to it, and the present viewport centers it with black at the sides. Only in a window wider
+   // than the given aspect (a movie at 16:9 in the middle third of a 48:9 triple-screen window).
+   const auto& window = efb.xfb.size;
+   bool presentAt = false;
+-  if (gxs.presentAspect > 0.f && window.native_fb_height != 0 && source.size.height != 0 &&
++  if (!band && gxs.presentAspect > 0.f && window.native_fb_height != 0 && source.size.height != 0 &&
+       static_cast<float>(window.native_fb_width) > gxs.presentAspectMin * static_cast<float>(window.native_fb_height)) {
+     presentAt = true;
+     const float aspect = static_cast<float>(source.size.width) * scaleX / (static_cast<float>(source.size.height) * scaleY);
+@@ -1287,6 +1334,17 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+     g_xfbCopied = true;
+     prevPass.xfbRect = {.x = left, .y = top, .width = right - left, .height = bottom - top};
+     prevPass.xfbDstY = static_cast<uint32_t>(dstY);
++    // Red Three, VR two-player: with it, player 2's whole band (efb.hpp frame_band) - the band is
++    // complete by the display copy (every display copy of a frame that drew it copies it again)
++    if (const auto b = efb::frame_band(); g_bandDrawn && b.height != 0 && b.width != 0 &&
++                                          color.size.width >= b.width && color.size.height >= b.pictureHeight + b.height) {
++      prevPass.bandDst = acquire_band(b.width, b.height, color.format).texture;
++      prevPass.bandRect = {.x = 0,
++                           .y = static_cast<int32_t>(b.pictureHeight),
++                           .width = static_cast<int32_t>(b.width),
++                           .height = static_cast<int32_t>(b.height)};
++      g_bandCopied = true;
++    }
+   }
+   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+   resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+index b7da7bb..94a6d78 100755
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -21,6 +21,12 @@ void prepare_recording();
+ webgpu::TextureWithSampler xfb_present_source();
+ // Red Three VR: whether the game copied a picture into the XFB this frame (vr_screen.cpp)
+ bool xfb_copied_this_frame() noexcept;
++// Red Three, VR two-player: this frame drew into player 2's band (gx: GX_AURORA_SET_VIEW_OWNER 2);
++// its display copies then copy the band too, and the window shows the band (record_xfb_present)
++// true the first time in a frame (the band is then cleared before anything is drawn into it)
++bool note_band_drawn() noexcept;
++// the band's texture when this frame presents it (null otherwise)
++wgpu::Texture band_presented() noexcept;
+ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay);
+ RecordedFrame end_recording();
+ void shutdown_recording();
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 3d6a0b3..985e100 100755
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -2188,6 +2188,16 @@ void handle_aurora(ByteReader& reader) noexcept {
+       set_logical_viewport(g_gxState.logicalViewport);
+       set_logical_scissor(g_gxState.logicalScissor);
+     }
++    // (the window shows the band this frame: patch 0152). The band is cleared before the frame's
++    // first draw into it: the display copy that clears the picture for the next frame does not
++    // reach it, and the game's own first pass in a view (Rebel Strike's pre-pass) draws before
++    // its view's clearing copy - into last frame's depth otherwise.
++    if (owner_band() && gfx::detail::note_band_drawn()) {
++      const auto& f = g_gxState.ownerFrame;
++      const gfx::ClipRect frame{static_cast<int32_t>(std::floor(f.left)), static_cast<int32_t>(std::floor(f.top)),
++                                static_cast<int32_t>(std::ceil(f.width)), static_cast<int32_t>(std::ceil(f.height))};
++      clear_efb(frame, false, true, true, true, GXColor{0, 0, 0, 0}, 0xFFFFFF);
++    }
+   } else if (subCmd == GX_AURORA_SET_VR_EYE_ONLY) {
+     const u8 eye = reader.read<u8>();
+     if (eye != g_gxState.vrEyeOnly && eye <= 2) {
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index cc47473..6ffa4e6 100755
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -1147,6 +1147,9 @@ static wgpu::Texture g_vrScreenPicture; // (render thread)
+ static float g_vrScreenAspect = 0.f;
+ wgpu::Texture screen_picture() noexcept { return g_vrScreenPicture; }
+ float screen_aspect() noexcept { return g_vrScreenAspect; }
++static wgpu::Texture g_vrWindowPicture; // (render thread)
++wgpu::Texture window_picture() noexcept { return g_vrWindowPicture; }
++void detail::set_window_picture(wgpu::Texture picture) noexcept { g_vrWindowPicture = std::move(picture); }
+ void detail::set_screen_picture(wgpu::Texture picture, float aspect) noexcept {
+   g_vrScreenPicture = std::move(picture);
+   g_vrScreenAspect = aspect;

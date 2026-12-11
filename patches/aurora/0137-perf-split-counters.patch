@@ -1,0 +1,343 @@
+From ba58cf7f557898ede0ebb5f6bcba6dc7d79bba2e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 15:14:42 -0600
+Subject: [PATCH 1/3] Perf: R2_PERF_SPLIT counters (FIFO and render workers'
+ busy time, waits, per-draw work)
+
+Measurement only, off by default (one branch on a flag read at start): the game thread's waits
+in fifo::drain, for a frame slot and a staging buffer; the FIFO worker's and render worker's busy
+wall time and CPU clocks (Linux); waits on a full render queue; counts of recorded, merged and
+stereo-split draws, uniform builds, pipeline lookups, bind group builds and viewport/scissor
+commands. The runtime reads and logs them (gx_bridge.cpp, perfSplitFrame).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERVae6xrb3ATT45Sr5pns7
+---
+ lib/gfx/frame.cpp            | 13 ++++++--
+ lib/gfx/recording.cpp        |  7 +++++
+ lib/gfx/render_worker.cpp    |  7 +++++
+ lib/gx/command_processor.cpp | 20 ++++++++++++
+ lib/gx/fifo.cpp              | 48 ++++++++++++++++++++++++++++
+ lib/r3_perf.hpp              | 61 ++++++++++++++++++++++++++++++++++++
+ 6 files changed, 154 insertions(+), 2 deletions(-)
+ create mode 100644 lib/r3_perf.hpp
+
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+index a115f22..a651808 100644
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -1,3 +1,4 @@
++#include "../r3_perf.hpp"
+ #include "frame.hpp"
+ 
+ #include "pipeline_cache.hpp"
+@@ -626,8 +627,16 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
+ bool begin_frame() {
+   ZoneScoped;
+   // pace_frame_start();
+-  const size_t frameSlot = acquire_frame_slot();
+-  const auto stagingSlot = acquire_mapped_staging_buffer();
++  size_t frameSlot;
++  {
++    r3perf::Timer wait{r3perf::SlotWaitNs};
++    frameSlot = acquire_frame_slot();
++  }
++  std::optional<size_t> stagingSlot;
++  {
++    r3perf::Timer wait{r3perf::StagingWaitNs};
++    stagingSlot = acquire_mapped_staging_buffer();
++  }
+   if (!stagingSlot) {
+     g_frameSlots.release(frameSlot);
+     return false;
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 347e17d..e22db13 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1,3 +1,4 @@
++#include "../r3_perf.hpp"
+ #include "recording.hpp"
+ 
+ #include "encoding.hpp"
+@@ -1000,6 +1001,9 @@ Vec2<uint32_t> get_render_target_size() noexcept {
+ 
+ void set_viewport(const Viewport& cmd) noexcept {
+   if (cmd != g_recorder.cachedViewport) {
++    if (r3perf::g_on) {
++      r3perf::add(r3perf::ViewportScissor, 1);
++    }
+     push_command(CommandType::SetViewport, Command::Data{.setViewport = cmd});
+     g_recorder.cachedViewport = cmd;
+   }
+@@ -1007,6 +1011,9 @@ void set_viewport(const Viewport& cmd) noexcept {
+ 
+ void set_scissor(const ClipRect& cmd) noexcept {
+   if (cmd != g_recorder.cachedScissor) {
++    if (r3perf::g_on) {
++      r3perf::add(r3perf::ViewportScissor, 1);
++    }
+     push_command(CommandType::SetScissor, Command::Data{.setScissor = cmd});
+     g_recorder.cachedScissor = cmd;
+   }
+diff --git a/lib/gfx/render_worker.cpp b/lib/gfx/render_worker.cpp
+index 8a56d78..3ba060f 100644
+--- a/lib/gfx/render_worker.cpp
++++ b/lib/gfx/render_worker.cpp
+@@ -1,3 +1,4 @@
++#include "../r3_perf.hpp"
+ #include "render_worker.hpp"
+ 
+ #include "../thread.hpp"
+@@ -33,6 +34,7 @@ void complete_sync(const std::shared_ptr<SyncState>& sync) {
+ 
+ void worker_main(std::stop_token token) {
+   g_workerThreadId = std::this_thread::get_id();
++  r3perf::note_thread_clock(r3perf::RwClockId);
+ 
+   while (true) {
+     bool closed = false;
+@@ -46,6 +48,7 @@ void worker_main(std::stop_token token) {
+ 
+     if (item->work) {
+       ZoneScopedN("QueueItem work");
++      r3perf::Timer busy{r3perf::RwBusyNs};
+       item->work();
+     }
+     complete_sync(item->sync);
+@@ -88,6 +91,10 @@ BoundedQueue::BoundedQueue(size_t capacity) : m_capacity(capacity) {}
+ bool BoundedQueue::push(QueueItem item) {
+   ZoneScoped;
+   std::unique_lock lock{m_mutex};
++  if (r3perf::g_on && !(m_closed || m_items.size() < m_capacity)) {
++    r3perf::Timer wait{r3perf::t_fifoWorker ? r3perf::RwFullWaitFifoNs : r3perf::RwFullWaitOtherNs};
++    m_notFull.wait(lock, [&] { return m_closed || m_items.size() < m_capacity; });
++  }
+   m_notFull.wait(lock, [&] { return m_closed || m_items.size() < m_capacity; });
+   if (m_closed) {
+     return false;
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 7c68ee6..3172e2f 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1,3 +1,4 @@
++#include "../r3_perf.hpp"
+ #include "command_processor.hpp"
+ 
+ #include "../gfx/pipeline_cache.hpp"
+@@ -1164,6 +1165,9 @@ static void push_gx_draw_one(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::
+     const bool hadPipeline = cache.hasPipeline;
+     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
+     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
++    if (r3perf::g_on) {
++      r3perf::add(r3perf::PipelineLookups, 1);
++    }
+     populate_pipeline_config(cache.config, prim, fmt);
+     cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
+ #ifndef NDEBUG
+@@ -1193,6 +1197,9 @@ static void push_gx_draw_one(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::
+     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
+     resolve_sampled_textures(cache.shaderInfo);
+     cache.bindGroups = build_bind_groups(cache.shaderInfo);
++    if (r3perf::g_on) {
++      r3perf::add(r3perf::BindGroupBuilds, 1);
++    }
+     cache.bindGeneration = texture::current_bind_generation();
+     state.dirty &= ~DirtyTextures;
+     // For texture_size_bias uniform
+@@ -1224,6 +1231,10 @@ static void push_gx_draw_one(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::
+     cache.uniformRange = useUber ? build_uber_uniform(cache.config.shaderConfig, cache.shaderInfo)
+                                  : build_uniform(cache.shaderInfo);
+     cache.uniformUber = useUber;
++    if (r3perf::g_on) {
++      r3perf::add(r3perf::UniformBuilds, 1);
++      r3perf::add(r3perf::UniformBytes, cache.uniformRange.size);
++    }
+     cache.zFreezePlaneGen = state.zFreezePlaneGen;
+     cache.nbtCacheGen = state.nbtCacheGen;
+     state.dirty &= ~DirtyUniform;
+@@ -1249,6 +1260,9 @@ static void push_gx_draw_one(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::
+     instanceCount = vtxCount;
+   }
+   cache.lastDrawFmt = fmt;
++  if (r3perf::g_on) {
++    r3perf::add(r3perf::PushedDraws, 1);
++  }
+   gfx::push_draw_command(DrawData{
+       .pipeline = useUber ? cache.uberRef : cache.pipelineRef,
+       .bindGroups = cache.bindGroups,
+@@ -1403,6 +1417,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+     push_gx_draw_one(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+     return;
+   }
++  if (r3perf::g_on) {
++    r3perf::add(r3perf::StereoDraws, 1);
++  }
+   // Each eye gets half of the game's own picture (the scene viewport: on a 4:3 picture that is
+   // 512 of the EFB's 640, which the VI then widens), not half of the render target.
+   const auto viewport = g_gxState.renderViewport;
+@@ -1590,6 +1607,9 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+     lastDraw->vtxCount += vtxCount;
+     lastDraw->indexCount += numIndices;
+     gfx::detail::increment_merged_draw_count();
++    if (r3perf::g_on) {
++      r3perf::add(r3perf::MergedDraws, 1);
++    }
+     return;
+   }
+ 
+diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
+index 0e7644d..65aa1d6 100644
+--- a/lib/gx/fifo.cpp
++++ b/lib/gx/fifo.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "../thread.hpp"
+ #include "command_processor.hpp"
++#include "../r3_perf.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -11,6 +12,46 @@
+ 
+ #include <tracy/Tracy.hpp>
+ 
++#include <cstdlib>
++#if defined(__linux__)
++#include <pthread.h>
++#include <time.h>
++#endif
++
++namespace aurora::r3perf {
++bool g_on = [] {
++  const char* e = std::getenv("R2_PERF_SPLIT");
++  return e != nullptr && *e != '\0' && *e != '0';
++}();
++std::atomic<uint64_t> g_counters[Count]{};
++thread_local bool t_fifoWorker = false;
++void note_thread_clock(Counter c) noexcept { g_counters[c].store(r3_perf_self_clock(), std::memory_order_relaxed); }
++} // namespace aurora::r3perf
++
++extern "C" std::atomic<uint64_t>* r3_perf_counters() noexcept { return aurora::r3perf::g_counters; }
++extern "C" bool r3_perf_on() noexcept { return aurora::r3perf::g_on; }
++extern "C" uint64_t r3_perf_self_clock() noexcept {
++#if defined(__linux__)
++  clockid_t id;
++  if (pthread_getcpuclockid(pthread_self(), &id) == 0) {
++    return static_cast<uint64_t>(static_cast<uint32_t>(id)) + 1;
++  }
++#endif
++  return 0;
++}
++extern "C" uint64_t r3_perf_thread_cpu_ns(uint64_t clock) noexcept {
++#if defined(__linux__)
++  if (clock == 0) {
++    return 0;
++  }
++  timespec ts{};
++  if (clock_gettime(static_cast<clockid_t>(static_cast<uint32_t>(clock - 1)), &ts) == 0) {
++    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
++  }
++#endif
++  return 0;
++}
++
+ namespace aurora::gx::fifo {
+ namespace detail {
+ uint8_t* sBufferData = nullptr;
+@@ -83,11 +124,14 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
+ 
+ void worker_main(std::stop_token token) noexcept {
+   std::stop_callback wakeOnStop{token, wake_worker};
++  r3perf::note_thread_clock(r3perf::FifoClockId);
++  r3perf::t_fifoWorker = true;
+   while (true) {
+     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
+     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
+     const uint64_t published = sPublished.load(std::memory_order_acquire);
+     if (published != processed) {
++      r3perf::Timer busy{r3perf::FifoBusyNs};
+       process_to(published, std::memory_order_release);
+       continue;
+     }
+@@ -259,7 +303,11 @@ void drain() {
+     wake_worker();
+ 
+     uint64_t processed = sProcessed.load(std::memory_order_acquire);
++    if (r3perf::g_on) {
++      r3perf::add(r3perf::DrainCalls, 1);
++    }
+     if (processed < target) {
++      r3perf::Timer wait{r3perf::DrainWaitNs};
+       do {
+         sProcessed.wait(processed, std::memory_order_acquire);
+         processed = sProcessed.load(std::memory_order_acquire);
+diff --git a/lib/r3_perf.hpp b/lib/r3_perf.hpp
+new file mode 100644
+index 0000000..3a2908c
+--- /dev/null
++++ b/lib/r3_perf.hpp
+@@ -0,0 +1,61 @@
++#pragma once
++// Red Three: R2_PERF_SPLIT=<frames> (measurement only; off by default): where each thread's time
++// goes per frame - the game thread's waits on the FIFO worker and the render worker, each worker's
++// busy and CPU time, and counts of the per-draw work. Read and logged by the runtime (gx_bridge.cpp).
++// Off, each hook costs one predictable branch on a flag read once at start.
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace aurora::r3perf {
++enum Counter : uint32_t {
++  DrainWaitNs,       // game thread: fifo::drain waiting for the FIFO worker
++  DrainCalls,        // fifo::drain calls with something to process
++  SlotWaitNs,        // game thread: gfx::begin_frame waiting for a frame slot (render worker / GPU)
++  StagingWaitNs,     // game thread: waiting for a mapped staging buffer (GPU)
++  RwFullWaitFifoNs,  // FIFO worker: render worker queue full
++  RwFullWaitOtherNs, // any other thread: render worker queue full
++  FifoClockId,       // the FIFO worker's CPU clock (Linux clockid_t + 1; 0: unknown)
++  RwClockId,         // the render worker's CPU clock (as above)
++  PushedDraws,       // gx draws recorded (push_draw_command from push_gx_draw_one)
++  UniformBuilds,     // build_uniform / build_uber_uniform calls
++  PipelineLookups,   // populate_pipeline_config + pipeline_ref
++  BindGroupBuilds,   // build_bind_groups
++  FifoBusyNs,        // FIFO worker: wall time processing commands
++  RwBusyNs,          // render worker: wall time in work items
++  MergedDraws,       // gx draws merged into the previous one
++  ViewportScissor,   // SetViewport / SetScissor commands recorded
++  UniformBytes,      // bytes of uniforms built
++  StereoDraws,       // gx draws split into two eyes
++  GameExecNs,        // game thread: the runtime's GX command execution (bridge; incl. nested waits)
++  BeginFrameNs,      // game thread: ensureFrame (aurora_begin_frame + VR/stereo frame setup)
++  EndFrameNs,        // game thread: endFrame's aurora_end_frame
++  VrFrameNs,         // game thread: vrFrame (OpenXR waits) inside ensureFrame
++  PrepTexNs,         // game thread: the bridge's texture preparation (hashing, uploads)
++  Count
++};
++extern bool g_on;
++extern thread_local bool t_fifoWorker;  // this thread is the FIFO worker
++extern std::atomic<uint64_t> g_counters[Count];
++inline void add(Counter c, uint64_t v) noexcept { g_counters[c].fetch_add(v, std::memory_order_relaxed); }
++inline uint64_t now_ns() noexcept {
++  return static_cast<uint64_t>(
++      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++void note_thread_clock(Counter c) noexcept;  // the calling thread's CPU clock into counter c
++struct Timer {
++  Counter c;
++  uint64_t t0;
++  explicit Timer(Counter counter) noexcept : c(counter), t0(g_on ? now_ns() : 0) {}
++  ~Timer() {
++    if (g_on) add(c, now_ns() - t0);
++  }
++};
++} // namespace aurora::r3perf
++
++// For the runtime (no Aurora header): the counters, and a thread's CPU time by its noted clock
++extern "C" std::atomic<uint64_t>* r3_perf_counters() noexcept;
++extern "C" bool r3_perf_on() noexcept;
++extern "C" uint64_t r3_perf_thread_cpu_ns(uint64_t clock) noexcept;  // clock: a *ClockId value; 0 on failure
++extern "C" uint64_t r3_perf_self_clock() noexcept;                   // the calling thread's clock value
+-- 
+2.43.0
+

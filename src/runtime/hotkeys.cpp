@@ -25,6 +25,7 @@
 #include "savestate.h"
 #include "settings.h"
 #include "hotas.h"
+#include "vr/openxr.h"
 
 namespace rt::hotkeys {
 namespace {
@@ -139,6 +140,11 @@ const Set& combo(int action, int device) {
     return p.combo;
 }
 
+// An action that does nothing this session: the VR recenter without VR asked for (its binding
+// stays saved). Such a combination neither fires, nor logs, nor mutes the game, nor makes
+// modifiers - the release's hotkeys exactly.
+bool live(int action) { return action != settings::HkVrRecenter || vr::xr::wanted(); }
+
 bool s_was[settings::HkCount][kDevices] = {};
 Set s_modifiers;        // controller buttons that only serve as hotkey modifiers
 Set s_mutedUntilUp;     // a combination that fired: muted until all of it is up
@@ -151,7 +157,7 @@ std::string s_modifierKey;  // the combinations the modifiers were computed for
 void refreshModifiers() {
     const auto set = aurora::pad::binding_set(0);
     std::string key;
-    for (int a = 0; a < settings::HkCount; a++) key += combo(a, 0).size() > 1 ? setting(a, true) + ";" : ";";
+    for (int a = 0; a < settings::HkCount; a++) key += live(a) && combo(a, 0).size() > 1 ? setting(a, true) + ";" : ";";
     if (set.get() == s_bindingsSeen && key == s_modifierKey) return;
     s_bindingsSeen = set.get();
     s_modifierKey = key;
@@ -171,6 +177,7 @@ void refreshModifiers() {
     }
     s_modifiers.clear();
     for (int a = 0; a < settings::HkCount; a++) {
+        if (!live(a)) continue;
         const Set& c = combo(a, 0);
         if (c.size() < 2) continue;
         for (int x : c)
@@ -201,6 +208,9 @@ void fire(int action) {
     }
     case settings::HkToggleTextures: gfx::toast(mods::toggleTexturesShown()); break;
     case settings::HkFrameDump: gfx::requestFrameDump(); break;  // (no toast: it would be in the picture)
+    case settings::HkVrRecenter:
+        if (live(action)) vr::xr::recenter();
+        break;  // (logged there; no toast: it would be in the eyes)
     default: break;
     }
 }
@@ -315,7 +325,7 @@ void tick() {
     const Set held[kDevices] = {enabled ? heldPad() : Set{}, enabled ? heldKeys() : Set{}};
     bool sat[settings::HkCount][kDevices] = {};
     for (int d = 0; d < kDevices; d++)
-        for (int a = 0; a < settings::HkCount; a++) sat[a][d] = !combo(a, d).empty() && contains(held[d], combo(a, d));
+        for (int a = 0; a < settings::HkCount; a++) sat[a][d] = live(a) && !combo(a, d).empty() && contains(held[d], combo(a, d));
     for (int d = 0; d < kDevices; d++)
         for (int a = 0; a < settings::HkCount; a++) {
             if (!sat[a][d] || s_was[a][d]) continue;
@@ -328,23 +338,23 @@ void tick() {
                  : a == settings::HkLoadState      ? "load state"
                  : a == settings::HkToggleTextures ? "texture packs"
                  : a == settings::HkFrameDump      ? "frame dump"
+                 : a == settings::HkVrRecenter     ? "VR: reset seated position"
                                                    : "slot");
             fire(a);
             if (d == 0) s_mutedUntilUp = combo(a, d);
             // A key that is a hotkey can be one of the keyboard's game keys too (Space is A, Left
-            // Shift B: input.cpp defaultKeyboard). The playtester bound the frame dump to Space, then to Left
+            // Shift B: input.cpp defaultKeyboard). The tester bound the frame dump to Space, then to Left
             // Shift (his fourth session), so each F10 also fired the craft's guns or pressed B. Muted
-            // like a controller's combination, until all its keys are up - opt-in,
-            // R2_HOTKEY_KEYS_MUTE=1 (it mutes the game's buttons while those keys are down); by
-            // default the keys play the game as well, as in 0.3.2.
-            static const bool keysMute = envFlag("R2_HOTKEY_KEYS_MUTE");
-            if (d == 1 && keysMute) s_keysMutedUntilUp = combo(a, d);
+            // like a controller's combination, until all its keys are up. R2_HOTKEY_KEYS_PLAY=1:
+            // they play the game as well, as before (A/B).
+            static const bool keysPlay = envFlag("R2_HOTKEY_KEYS_PLAY");
+            if (d == 1 && !keysPlay) s_keysMutedUntilUp = combo(a, d);
         }
     for (int d = 0; d < kDevices; d++)
         for (int a = 0; a < settings::HkCount; a++) s_was[a][d] = sat[a][d];
     // the flight stick's frame dump button (FLIGHT STICK page, "F10 (frame dump)")
     // (a press while hotkeys are off - the F1 menu open, a hotkey being set - is dropped: logged, so a
-    // capture that did not happen shows in the log; the Dec 3 playtest session)
+    // capture that did not happen shows in the log; the tester's Dec 3 session)
     if (hotas::takeFrameDumpPress()) {
         if (enabled) {
             logf("hotkey", "flight stick: frame dump");
@@ -353,6 +363,11 @@ void tick() {
             logf("hotkey", "flight stick: frame dump pressed while hotkeys are off (%s): no capture",
                  gfx::menuOpen() ? "the F1 menu is open" : s_cap.active ? "a hotkey is being set" : "an automated run");
         }
+    }
+    // the flight stick's VR recenter button (FLIGHT STICK page, "VR: reset seated position")
+    if (hotas::takeRecenterPress() && enabled && live(settings::HkVrRecenter)) {
+        logf("hotkey", "flight stick: VR recenter");
+        fire(settings::HkVrRecenter);
     }
     // the game's buttons: muted while a modifier is down, or a fired combination is not all up
     bool any = false;

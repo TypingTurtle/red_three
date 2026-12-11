@@ -80,3 +80,15 @@ hle     GpuRingDestroy
 # 48:9 crash (v0.3.2): the views' map span tables get room for the rows a wide view crosses
 # (R2_SPAN_SCALE, hle_game_glre64.cpp)
 hle     ViewMapRows
+
+# R2_GAME_HZ=<N> (test only, off by default; issue #17): the game's video rate R and period P at N Hz
+# (hle_game_glre64.cpp); without the switch the original runs alone
+hle     SetVideoRate
+
+# R2_GAME_HZ above 60 (test only): the readers of the game clock's frame count as time see a
+# 60 Hz count while they run (R2_FRAMECOUNT_60, hle_game_glre64.cpp)
+hle     FramePattern
+hle     FrameEvery64
+hle     FrameStagger
+hle     FrameEvery
+hle     FrameSlot

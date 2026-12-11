@@ -1,0 +1,278 @@
+VR (Red Three): the F1 menu in the headset. vr_hooks.hpp want_menu_picture() (the thread ending
+Aurora's frames, before aurora_end_frame) has that frame's frozen ImGui draw data, but its foreground
+list (toasts, pop-ups), drawn a second time on the render thread into a texture of its own (cleared
+transparent, premultiplied alpha, at least 1440 tall, at most 4096 either way; whole pixels with the
+scale derived from them, so the backend's float viewport never passes the texture's edge; the
+texture only grows, and is let go 120 frames after the last request), read in frameEncode as
+menu_picture() / menu_picture_extent(). Only the pixel scale differs from the window's draw, so the
+backend's shared projection uniform is the same for both. Nothing changes while it is not asked for.
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index 5954540..b6d2be6 100644
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -44,9 +44,24 @@ bool feature_enabled(wgpu::FeatureName feature) noexcept;
+ wgpu::Texture screen_picture() noexcept;
+ // its shape as the window shows it (width over height; the texture's own size may differ)
+ float screen_aspect() noexcept;
++// The ImGui overlay for the headset (Red Three's F1 menu on a quad layer of its own). The thread
++// that ends Aurora's frames (aurora_end_frame; it also runs ImGui), before aurora_end_frame: the
++// frame it ends draws its ImGui overlay a second time, alone, into a texture of its own
++// (menu_picture). Asked for frame by frame; nothing extra is drawn while it is not.
++void want_menu_picture() noexcept;
++// Inside frameEncode: on a frame that asked for it (and had ImGui draw data), the ImGui overlay
++// alone but its foreground list (toasts, pop-ups) - transparent elsewhere, premultiplied alpha, the
++// window's ImGui format - in the texture's top left menu_picture_extent (the ImGui display's shape:
++// the window's pixels, scaled so it is at least 1440 tall and at most 4096 either way; the texture
++// may be larger: it is made anew only to grow, and let go 120 frames after the last request); null
++// on other frames.
++wgpu::Texture menu_picture() noexcept;
++void menu_picture_extent(uint32_t& width, uint32_t& height) noexcept;
+ 
+ namespace detail {
+ void set_screen_picture(wgpu::Texture picture, float aspect) noexcept;
++bool take_menu_wanted() noexcept;
++void set_menu_picture(wgpu::Texture picture, uint32_t width, uint32_t height) noexcept;
+ }
+ 
+ } // namespace aurora::vr
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index 64818fe..e61bee7 100644
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -307,6 +307,11 @@ void end_frame() noexcept {
+     drawData = imgui::freeze();
+     g_imguiFrame = false;
+   }
++  // Red Three VR (vr_hooks.hpp want_menu_picture): the same draw data, drawn again for the headset
++  imgui::DrawData vrMenu;
++  if (vr::detail::take_menu_wanted() && drawData && vr::hooks().frameEncode) {
++    vrMenu = drawData;
++  }
+   const auto efb = gfx::efb::applied_state();
+   wgpu::BindGroup rmlBindGroup;
+   bool rmlOverlay = false;
+@@ -326,9 +331,25 @@ void end_frame() noexcept {
+   if (vr::hooks().frameEncode) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
+     vrPicture = gfx::detail::xfb_present_source().texture;
+   }
+-  gfx::end_frame([vrPicture, vrScreen](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
++  gfx::end_frame([vrPicture, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
++                                                                    std::vector<gfx::AfterSubmitCallback> callbacks) {
+     const auto& vrHooks = vr::hooks();
+     vr::detail::set_screen_picture(vrScreen ? gfx::vr_screen::mono() : wgpu::Texture{}, gfx::vr_screen::mono_aspect());
++    {
++      // (render thread) the texture is let go after 120 frames without a request (the menu closed)
++      static wgpu::Texture menuTexture;
++      static uint32_t menuIdle = 0;
++      uint32_t menuW = 0, menuH = 0;
++      if (vrMenu && imgui::render_to_texture(encoder, vrMenu, menuTexture, menuW, menuH)) {
++        menuIdle = 0;
++        vr::detail::set_menu_picture(menuTexture, menuW, menuH);
++      } else {
++        if (menuTexture && ++menuIdle > 120) {
++          menuTexture = {};
++        }
++        vr::detail::set_menu_picture({}, 0, 0);
++      }
++    }
+     if (vrHooks.frameEncode) {  // (also without a picture: the headset's frame still ends)
+       vrHooks.frameEncode(g_device, encoder, vrPicture, vrPicture ? vrPicture.GetWidth() : 0,
+                           vrPicture ? vrPicture.GetHeight() : 0);
+diff --git a/lib/imgui.cpp b/lib/imgui.cpp
+index b85e001..f06bd02 100644
+--- a/lib/imgui.cpp
++++ b/lib/imgui.cpp
+@@ -1,6 +1,7 @@
+ #include "imgui.hpp"
+ #include <SDL3/SDL_timer.h>
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cmath>
+ #include <cstring>
+@@ -86,6 +87,7 @@ struct DrawData::Impl {
+   ImDrawData drawData;
+   std::vector<std::unique_ptr<ImDrawList>> drawLists;
+   std::vector<wgpu::TextureView> textures;
++  std::vector<bool> foreground; // (Red Three VR: the viewport's foreground list, left out of render_to_texture)
+ };
+ 
+ void create_context() noexcept {
+@@ -233,6 +235,8 @@ DrawData freeze() noexcept {
+   for (int i = 0; i < data->CmdListsCount; ++i) {
+     frozen->drawLists.emplace_back(data->CmdLists[i]->CloneOutput());
+     frozen->drawData.CmdLists[i] = frozen->drawLists.back().get();
++    const char* owner = data->CmdLists[i]->_OwnerName;
++    frozen->foreground.push_back(owner != nullptr && std::strcmp(owner, "##Foreground") == 0);
+     if (!g_useSdlRenderer) {
+       for (const auto& cmd : frozen->drawLists.back()->CmdBuffer) {
+         if (!cmd.UserCallback && cmd.GetTexID()) {
+@@ -267,6 +271,102 @@ void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexc
+   }
+ }
+ 
++bool render_to_texture(const wgpu::CommandEncoder& encoder, const DrawData& drawData, wgpu::Texture& target,
++                       uint32_t& width, uint32_t& height) noexcept {
++  ZoneScoped;
++  if (g_useSdlRenderer || !drawData.m_impl || !webgpu::g_device) {
++    return false;
++  }
++  // A copy of the frozen draw data (the draw lists stay shared) without the foreground list (toasts,
++  // pop-ups, counters drawn over everything: the headset has its own toast), at its own pixel scale.
++  // The display (DisplayPos, DisplaySize) - and with it the projection the WebGPU backend writes into
++  // its one uniform buffer with a queue write - stays the window's, so this draw and the window's in
++  // the same frame need the same uniforms (a second projection would overwrite the first before
++  // either command buffer ran). The vertex and index buffers are the backend's per-call ring.
++  const auto& impl = *drawData.m_impl;
++  ImDrawData data = impl.drawData;
++  data.CmdLists.resize(0);
++  data.TotalVtxCount = data.TotalIdxCount = 0;
++  for (int i = 0; i < impl.drawData.CmdListsCount; ++i) {
++    if (i < static_cast<int>(impl.foreground.size()) && impl.foreground[i]) {
++      continue;
++    }
++    ImDrawList* list = impl.drawData.CmdLists[i];
++    data.CmdLists.push_back(list);
++    data.TotalVtxCount += list->VtxBuffer.Size;
++    data.TotalIdxCount += list->IdxBuffer.Size;
++  }
++  data.CmdListsCount = data.CmdLists.Size;
++  if (data.CmdListsCount == 0 || data.DisplaySize.x < 1.f || data.DisplaySize.y < 1.f) {
++    return false;
++  }
++  ImVec2 scale = data.FramebufferScale;
++  if (scale.x <= 0.f || scale.y <= 0.f) {
++    scale = ImVec2(1.f, 1.f);
++  }
++  float k = 1.f;
++  const float fbW = data.DisplaySize.x * scale.x, fbH = data.DisplaySize.y * scale.y;
++  constexpr float MinHeight = 1440.f, MaxSide = 4096.f;
++  if (fbH < MinHeight) {
++    k = MinHeight / fbH;
++  }
++  k = std::min({k, (MaxSide - 1.f) / fbW, (MaxSide - 1.f) / fbH});
++  // Whole pixels first, then the scale that gives them: the backend sets its viewport to the float
++  // DisplaySize * FramebufferScale (not rounded), which must not pass the texture's edge (Dawn would
++  // invalidate the frame's whole encoder). The extent is the ceiling of that product as the backend
++  // computes it; its scissors are clamped to the product rounded, never more.
++  const float wantW = std::ceil(fbW * k), wantH = std::ceil(fbH * k);
++  data.FramebufferScale = ImVec2(wantW / data.DisplaySize.x, wantH / data.DisplaySize.y);
++  const float viewW = data.DisplaySize.x * data.FramebufferScale.x, viewH = data.DisplaySize.y * data.FramebufferScale.y;
++  width = static_cast<uint32_t>(std::ceil(viewW));
++  height = static_cast<uint32_t>(std::ceil(viewH));
++  if (width < 16 || height < 16 || width > static_cast<uint32_t>(MaxSide) || height > static_cast<uint32_t>(MaxSide)) {
++    return false;
++  }
++  // Made anew only to grow (a window being resized does not remake it each frame): the picture is
++  // its top left width x height
++  const auto format = webgpu::g_efbFormat; // (the format the backend's pipeline was made for)
++  if (!target || target.GetWidth() < width || target.GetHeight() < height || target.GetFormat() != format) {
++    const uint32_t tw = std::max(width, target && target.GetFormat() == format ? target.GetWidth() : 0u);
++    const uint32_t th = std::max(height, target && target.GetFormat() == format ? target.GetHeight() : 0u);
++    const wgpu::TextureDescriptor desc{
++        .label = "VR menu picture",
++        .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc |
++                 wgpu::TextureUsage::TextureBinding,
++        .dimension = wgpu::TextureDimension::e2D,
++        .size = {tw, th, 1},
++        .format = format,
++        .mipLevelCount = 1,
++        .sampleCount = 1,
++    };
++    target = webgpu::g_device.CreateTexture(&desc);
++    if (!target) {
++      return false;
++    }
++  }
++  const auto view = target.CreateView();
++  const wgpu::RenderPassColorAttachment attachment{
++      .view = view,
++      .loadOp = wgpu::LoadOp::Clear,
++      .storeOp = wgpu::StoreOp::Store,
++      .clearValue = {0.0, 0.0, 0.0, 0.0},
++  };
++  const wgpu::RenderPassDescriptor passDesc{
++      .label = "VR menu ImGui pass",
++      .colorAttachmentCount = 1,
++      .colorAttachments = &attachment,
++  };
++  const auto pass = encoder.BeginRenderPass(&passDesc);
++  pass.SetViewport(0.f, 0.f, viewW, viewH, 0.f, 1.f);
++  pass.SetScissorRect(0, 0, width, height);
++  {
++    std::lock_guard lock{g_rendererMutex};
++    ImGui_ImplWGPU_RenderDrawData(&data, pass.Get());
++  }
++  pass.End();
++  return true;
++}
++
+ ImTextureID add_texture(uint32_t width, uint32_t height, const uint8_t* data) noexcept {
+   if (SDL_Renderer* renderer = window::get_sdl_renderer()) {
+     SDL_Texture* texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, width, height);
+diff --git a/lib/imgui.hpp b/lib/imgui.hpp
+index 67f7252..5fdf7f0 100644
+--- a/lib/imgui.hpp
++++ b/lib/imgui.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <aurora/event.h>
+ 
++#include <cstdint>
+ #include <memory>
+ #include <utility>
+ 
+@@ -9,6 +10,8 @@ union SDL_Event;
+ 
+ namespace wgpu {
+ class RenderPassEncoder;
++class CommandEncoder;
++class Texture;
+ } // namespace wgpu
+ 
+ namespace aurora::imgui {
+@@ -29,6 +32,8 @@ private:
+ 
+   friend DrawData freeze() noexcept;
+   friend void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexcept;
++  friend bool render_to_texture(const wgpu::CommandEncoder& encoder, const DrawData& drawData,
++                                wgpu::Texture& target, uint32_t& width, uint32_t& height) noexcept;
+ };
+ 
+ bool is_initialized() noexcept;
+@@ -41,4 +46,10 @@ void set_cursor_managed(bool managed) noexcept;
+ void new_frame(const AuroraWindowSize& size) noexcept;
+ DrawData freeze() noexcept;
+ void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexcept;
++// Red Three VR (vr_hooks.hpp menu_picture): render thread, the frame's ImGui draw data but its
++// foreground list (toasts, pop-ups) drawn alone into the top left width x height of `target` (made
++// anew when too small: the display at the window's pixel scale, at least 1440 tall, at most 4096
++// either way), cleared to transparent first. false: nothing drawn (the SDL renderer, no draw data).
++bool render_to_texture(const wgpu::CommandEncoder& encoder, const DrawData& drawData, wgpu::Texture& target,
++                       uint32_t& width, uint32_t& height) noexcept;
+ } // namespace aurora::imgui
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index e6c7da6..cc47473 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -1151,4 +1151,19 @@ void detail::set_screen_picture(wgpu::Texture picture, float aspect) noexcept {
+   g_vrScreenPicture = std::move(picture);
+   g_vrScreenAspect = aspect;
+ }
++static bool g_vrMenuWanted = false;    // (the thread ending Aurora's frames)
++static wgpu::Texture g_vrMenuPicture;  // (render thread)
++static uint32_t g_vrMenuWidth = 0, g_vrMenuHeight = 0;
++void want_menu_picture() noexcept { g_vrMenuWanted = true; }
++wgpu::Texture menu_picture() noexcept { return g_vrMenuPicture; }
++void menu_picture_extent(uint32_t& width, uint32_t& height) noexcept {
++  width = g_vrMenuWidth;
++  height = g_vrMenuHeight;
++}
++bool detail::take_menu_wanted() noexcept { return std::exchange(g_vrMenuWanted, false); }
++void detail::set_menu_picture(wgpu::Texture picture, uint32_t width, uint32_t height) noexcept {
++  g_vrMenuPicture = std::move(picture);
++  g_vrMenuWidth = g_vrMenuPicture ? width : 0;
++  g_vrMenuHeight = g_vrMenuPicture ? height : 0;
++}
+ } // namespace aurora::vr

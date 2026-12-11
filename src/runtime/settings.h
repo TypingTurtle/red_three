@@ -69,6 +69,13 @@ struct PadFeel {
     StickCurve stickCurve = StickCurve::Smooth;
     bool bumperClicks = false;
 };
+// Player 2's own auto roll / auto level in two-player play (hle_game_glre64.cpp coopAssist): the
+// game keeps both per craft, but fills both craft from its one Settings page. Same: player 2's
+// craft gets what the game's page says (as before); On / Off: player 2's own, whatever the page
+// says (player 1 keeps the page's). settings.ini: p2_auto_roll / p2_auto_level = same|on|off
+enum class P2Assist : int { Same = 0, On, Off, Count };
+// The DualSense adaptive triggers' strength (Settings::adaptiveTriggerStrength)
+enum class TriggerFeel : int { Low = 0, Medium, High, Count };
 enum class Speakers : int { Auto = 0, Stereo, Surround51, Surround71, Folded, Count };
 // The European discs' language (R2_GAME_PAL builds: Europe, France, Germany): the console's SRAM
 // language byte (0x12), which the game reads once at boot (OSGetLanguage) for its text. The values
@@ -88,11 +95,23 @@ enum class TatooineTime : int { Clock = 0, Morning, Day, Evening, Night, Count }
 // offset moved) but it was not checked in their code (no regional data map here), so there the
 // setting does nothing and its row is hidden; the clock itself (cpu.cpp) works in every release.
 inline constexpr bool kTatooineTimeVerified = game::detail::sameId(R2_GAME_ADDR_RELEASE, "GLRE64");
+// any_craft and same_craft (hle_game_glre64.cpp anyCraftFrame, sameCraftFrame) were read from the USA code only: the hangar levels'
+// numbers, the mission numbers of the fixed-craft hangars and the craft numbers the hangar builders
+// use. Europe and Japan are expected to match but were not checked, so there the setting does
+// nothing and its row is hidden.
+inline constexpr bool kAnyCraftVerified = game::detail::sameId(R2_GAME_ADDR_RELEASE, "GLRE64");
+// mission_timer (hle_game_glre64.cpp missionTimerFrame): the stats records and their mission clock
+// at +0x28 were read from the USA code only (no European or Japanese generated code to check them
+// against), so there the setting does nothing and its row is hidden - no guessed clock on screen.
+inline constexpr bool kMissionTimerVerified = game::detail::sameId(R2_GAME_ADDR_RELEASE, "GLRE64");
+// coop_partner_cross (Settings::coopPartnerCross)
+inline constexpr int kPartnerCrossGreen = 0, kPartnerCrossNormal = 1, kPartnerCrossHidden = 2;
 // HOTAS (experimental): the GameCube buttons a flight stick's buttons can be (Settings::hotasButtons)
 inline constexpr int kHotasNone = -1, kHotasAuto = -2;
 enum HotasButton : int { HbA = 0, HbB, HbX, HbY, HbZ, HbL, HbR, HbStart, HbUp, HbDown, HbLeft, HbRight,
                          HbFrameDump,  // not a GameCube button: the F10 frame dump (hotkeys.cpp)
                          HbCUp, HbCDown, HbCLeft, HbCRight,  // the C-stick pushed all the way, from stick buttons
+                         HbVrRecenter,  // not a GameCube button: VR's reset seated position (hotkeys.cpp)
                          kHotasButtonCount };
 const char* hotasButtonKey(int b);  // its name in settings.ini (hotas_button_<key>)
 // the throttle lever's modes (Settings::hotasThrottleMode; settings.ini hotas_throttle_mode=split|boost|speed)
@@ -140,6 +159,9 @@ struct Settings {
     bool gameDither = false;
     int fps = 60;  // 60, 90, 120 or 144: the emulated retrace rate
     bool showFps = false;
+    // A small timer in the top-left corner during a mission: the game's own mission clock (the
+    // results screen's completion time; hle_game.cpp missionTimerFrame, drawn by menu.cpp). Off by default.
+    bool missionTimer = false;
     // Multisample anti-aliasing: 1 (off) or 4 samples (WebGPU allows no other count); Aurora sets
     // it up when it starts, so a change applies from the next start
     int msaa = 1;
@@ -189,6 +211,12 @@ struct Settings {
     bool infiniteLives = false;
     bool infiniteAmmo = false;  // secondary weapons: torpedoes, bombs, missiles
     bool perfectStats = false;  // mission results: 0:01, every enemy, 100%, nothing lost (hle_game.cpp)
+    // Experimental: every craft the hangar has a bay for can be flown, in any mission whose hangar
+    // lets the player choose (hle_game_glre64.cpp hangarFrame). Off: the game's own lists.
+    bool anyCraft = false;
+    // Experimental: in a co-op hangar both players may choose the same craft (hle_game_glre64.cpp
+    // sameCraftFrame). Off: the game's own rule (a craft one player has taken is closed to the other).
+    bool sameCraft = false;
     // RetroAchievements (achievements.cpp): softcore only. The account's name and its login token
     // (from logging in with the password in the menu, or Dolphin's RetroAchievements.ini); the
     // password itself is never stored.
@@ -206,6 +234,7 @@ struct Settings {
     Player2 player2 = Player2::Controller;  // a second controller plays player 2 as soon as it is connected
     Player1 player1 = Player1::Auto;
     PadFeel p2Feel;  // player 2's sticks and trigger clicks (player 1's are the fields below)
+    P2Assist p2AutoRoll = P2Assist::Same, p2AutoLevel = P2Assist::Same;  // player 2's flight assists (above)
     ButtonPrompts buttonPrompts = ButtonPrompts::Auto;  // the game's on-screen button prompts (gfx/button_icons.cpp)
     // Controller sticks (input.cpp shapeStick): a round deadzone in % of the stick's travel that
     // the output rescales from (both sticks), and the control stick's sensitivity in % (output =
@@ -233,6 +262,84 @@ struct Settings {
     std::string gyroButton = "misc3";
     int gyroSpeedX = 100, gyroSpeedY = 100;
     bool gyroInvertY = false;
+    // DualSense adaptive triggers (ds5_triggers.cpp): a PS5 DualSense's (or DualSense Edge's) L2 / R2
+    // resist in flight where the GameCube trigger clicks, the throttle lightly over its travel, and a
+    // trigger that fires shakes while firing; neutral elsewhere. Only ever sent to a DualSense (none on
+    // Android). Both players' controllers. settings.ini: adaptive_triggers=1|0,
+    // adaptive_trigger_strength=low|medium|high
+    bool adaptiveTriggers = false;
+    TriggerFeel adaptiveTriggerStrength = TriggerFeel::Medium;
+    // VR (experimental build, vr/openxr.cpp; UNTESTED): the game in a headset through OpenXR
+    // (SteamVR), from the next start; R2_VR=1/0 overrides. vrScale: the game's units in a metre
+    // for the eyes' separation (0: the measured default, vr::kUnitsPerMetre; R2_VR_SCALE overrides).
+    bool vr = false;
+    float vrScale = 0.f;
+    // VR eye height (cm): raises (or, below 0, lowers) the view from the seated position the
+    // headset was recentered at; the HUD panel and the screen stay with the seat (R2_VR_SEAT_Y,
+    // in meters, overrides)
+    int vrEyeHeight = 0;
+    // VR HUD panel (vr/layers.h): it follows the head lazily (true) or stays fixed to the seat; its
+    // width and its distance from the head (cm). R2_VR_HUD_FOLLOW / _SIZE / _DIST override.
+    bool vrHudFollow = true;
+    int vrHudSize = 160;
+    int vrHudDist = 150;
+    // VR: the game's in-engine cutscenes (letterboxed scenes, deaths, scripted cameras in a mission)
+    // drawn in 3D around the player (true) or on the flat screen like the movies (false).
+    // R2_VR_CUTSCENES=3d|flat overrides.
+    bool vrCutscenes3D = true;
+    // VR: the in-game menu (F1) also in the headset, on a quad in front of the head (vr/openxr.h
+    // menuFrame). R2_VR_MENU=0/1 overrides.
+    bool vrMenu = true;
+    // VR two-player (docs/VR_TWO_PLAYER_DESIGN.md): in the game's co-op missions player 1 plays in the
+    // headset and player 2 on the monitor, each with their own full view. Off by default; it does
+    // nothing without VR. Read once at start (gfx/gx_bridge.cpp vr2pAtlas): a change takes effect at
+    // the next start, so a session never runs half of it. R2_VR_2P=1/0 overrides (logged).
+    // vrTwoPlayerWindowed: player 2's window is a plain window (false: borderless on its display;
+    // R2_VR_2P_WINDOWED=1 overrides). vrTwoPlayerDisplay: the display it starts on (0: the main one;
+    // n: the n-th display as the system lists them). Both from the next start.
+    // vrTwoPlayerFov: player 2's field of view in percent of the split screen's own (133: the
+    // one-player look; 100: the split screen's tighter view), applied at once; R2_VR_2P_FOV (a
+    // factor) overrides. vrTwoPlayerRes: player 2's picture in percent of the window's pixels
+    // (25-100, stretched to the window), from the next start; R2_VR_2P_RES (0.25-1) overrides.
+    // vrTwoPlayerWindowHz: player 2's window presents at most this many times a second (60: a
+    // monitor of 120 Hz or more still gets 60, so the PC's work goes to the headset's 90; 0: no
+    // cap, the window presents every game frame). R2_VR_2P_WINDOW_HZ overrides. No menu row.
+    bool vrTwoPlayer = false;
+    bool vrTwoPlayerWindowed = false;
+    int vrTwoPlayerDisplay = 0;
+    int vrTwoPlayerFov = 133;
+    int vrTwoPlayerRes = 100;
+    int vrTwoPlayerWindowHz = 60;
+    // vrTwoPlayerTwoMonitors (VR + two monitors; experimental, off by default): with VR two-player on
+    // and a second display, player 2 gets a borderless window of their own on that display (the one
+    // vrTwoPlayerDisplay names, else the first that is not the game window's) and the game's window
+    // shows a copy of player 1's left eye for people watching. With one display: VR two-player as
+    // without it (player 2 in the game's window). Next start; R2_VR_2M=1/0 overrides (logged).
+    bool vrTwoPlayerTwoMonitors = false;
+    // Co-op on two monitors (docs/TWO_MONITOR_COOP_DESIGN.md; experimental, off by default): in
+    // two-player missions (co-op and versus) each player gets a whole display of their own - player 1
+    // the game's window, player 2 a second borderless window on another display. Read once at start
+    // (gfx/gx_bridge.cpp coop2mMode): a change takes effect at the next start. R2_COOP_2M=1/0
+    // overrides (logged). Ignored (logged) with VR or the three-screen (48:9) aspect; with one
+    // display the game plays its split screen. coopTwoMonitorsSwap: player 1 (the game's window,
+    // with the F1 menu) on the second display and player 2 on the main one (next start;
+    // R2_COOP_2M_SWAP=1/0). coopTwoMonitorsDisplay: player 2's display (0: the first that is not the
+    // game window's; n: the n-th display as the system lists them; next start; R2_COOP_2M_DISPLAY).
+    // coopTwoMonitorsFov: both players' field of view in percent of the split screen's own (133:
+    // the one-player look), applied at once; R2_COOP_2M_FOV (a factor) overrides.
+    // coopTwoMonitorsRes: player 2's picture in percent of their display's pixels (25-100,
+    // stretched to the display), next start; R2_COOP_2M_RES (0.25-1) overrides.
+    bool coopTwoMonitors = false;
+    bool coopTwoMonitorsSwap = false;
+    int coopTwoMonitorsDisplay = 0;
+    int coopTwoMonitorsFov = 133;
+    int coopTwoMonitorsRes = 100;
+    // Co-op: the partner's command cross (the wingman D-pad) where it shows in the other player's
+    // picture (two monitors, VR two-player, the split screen's other half): kPartnerCrossGreen tinted
+    // green (the default), kPartnerCrossNormal as the game draws it, kPartnerCrossHidden not drawn
+    // there. Each player's own cross in their own picture is never changed. Applies at once
+    // (gfx/gx_bridge.cpp, the command cross). Saved as coop_partner_cross=green / normal / hidden.
+    int coopPartnerCross = 0;
     // HOTAS / flight stick (experimental build, hotas.cpp; the menu's FLIGHT STICK page): a joystick
     // that is not a gamepad flies with its axes mapped one by one. Off by default. Axis and button
     // numbers are SDL's (from 0); kHotasNone: unused, kHotasAuto: chosen from the stick's layout
@@ -242,7 +349,7 @@ struct Settings {
     // without a twist still turns with its side to side (unless hotasFlightSim, below).
     bool hotas = false;
     std::string hotasDevice;  // part of the stick's name; empty: the first joystick that is not a gamepad
-    int hotasPort = 1;        // the player it flies for: the GameCube port it plays as (1-2)
+    int hotasPort = 1;        // the GameCube port it plays as (1-4)
     int hotasPitch = 1, hotasRoll = kHotasAuto, hotasYaw = kHotasAuto, hotasThrottle = kHotasAuto, hotasCStickX = kHotasNone,
         hotasCStickY = kHotasNone;
     bool hotasInvertPitch = false, hotasInvertRoll = false, hotasInvertYaw = false, hotasInvertThrottle = false;
@@ -272,7 +379,7 @@ struct Settings {
     bool hotasHatCStick = false;      // the first hat switch is the C-stick instead (hotas_hat=cstick; wins over hotasHatDpad)
     int hotasButtons[kHotasButtonCount] = {kHotasAuto, kHotasAuto, kHotasAuto, kHotasAuto, kHotasAuto, kHotasAuto,
                                            kHotasAuto, kHotasAuto, kHotasNone, kHotasNone, kHotasNone, kHotasNone, kHotasNone,
-                                           kHotasNone, kHotasNone, kHotasNone, kHotasNone};
+                                           kHotasNone, kHotasNone, kHotasNone, kHotasNone, kHotasNone};
     // input profiles (user/profiles/<name>.ini: the device and every hotas_* setting above but
     // hotas_enabled): the one last loaded or saved, and whether a device connecting loads the
     // profile saved for it
@@ -284,9 +391,10 @@ struct Settings {
     int stateSlot = 1;
     // (frame dump: Back + a click of the right stick, a pair play never presses together; F10 on
     // the keyboard is built in)
-    std::string hotkeyPad[6] = {"back + rightshoulder", "back + leftshoulder", "back + dpright", "back + dpleft", "back + dpup",
-                                "back + rightstick"};
-    std::string hotkeyKeys[6] = {"F5", "F8", "F7", "F6", "F9", ""};
+    // (VR: reset seated position: Back + a click of the left stick, F3)
+    std::string hotkeyPad[7] = {"back + rightshoulder", "back + leftshoulder", "back + dpright", "back + dpleft", "back + dpup",
+                                "back + rightstick", "back + leftstick"};
+    std::string hotkeyKeys[7] = {"F5", "F8", "F7", "F6", "F9", "", "F3"};
     // The game's passcode cheats as Red Three last knew them (bit n: cheat n), so the launcher can
     // show and switch them before the game has loaded its save: passcodesSet marks the bits this
     // record decides, passcodes their state. Applied when the game loads its save (unlocks::).
@@ -294,12 +402,36 @@ struct Settings {
 };
 // hotkey actions (the index into hotkeyPad / hotkeyKeys)
 // (HkToggleTextures: texture packs hidden / shown at once, mods.cpp toggleTexturesShown)
-enum HotkeyAction : int { HkSaveState = 0, HkLoadState, HkNextSlot, HkPrevSlot, HkToggleTextures, HkFrameDump, HkCount };
+// (HkVrRecenter: the headset's seated position, vr/openxr.cpp recenter)
+enum HotkeyAction : int { HkSaveState = 0, HkLoadState, HkNextSlot, HkPrevSlot, HkToggleTextures, HkFrameDump, HkVrRecenter, HkCount };
 const char* hotkeyDefault(int action, bool pad);
 
 Settings& get();
+// R2_GAME_HZ=<N> (Rebel Strike only, test switch, off by default; issue #17): the rate the game is
+// told its video runs at (SetVideoRate, hle_game_glre64.cpp), 30-240; 60 means NTSC's 59.94.
+// 0 when unset, out of range, or in Rogue Leader.
+// R2_GAME_HZ=hmd | hmd/2 (VR): the headset's refresh, or half of it (vr/openxr.cpp: from
+// XR_FB_display_refresh_rate, else the frame period the headset's frame thread sees), fixed once at
+// start by gameHzSettle; 0 until then and when no refresh is known (no headset: the game's own 60).
+// Rounded here (37.5 Hz -> 38): gameRate() is the exact rate.
+int gameHz();
+// The exact rate the game is told (gameHz's, unrounded: hmd/2 on a 75 Hz headset is 37.5); 0 as gameHz
+double gameRate();
+// R2_GAME_HZ=hmd | hmd/2: fixes the game's rate from the headset's refresh, waiting at most 5 s
+// for it while the headset's frame thread is still measuring it. Once, after the renderer and the
+// headset's session start (gx_bridge.cpp), and again (no-op by then) at SetVideoRate. Nothing for
+// other values.
+void gameHzSettle();
+// The retrace rate for play (viSetRate): R2_GAME_HZ when set, so the host's retrace and the game's
+// own rate agree; else the fps setting
+int playFps();
+// playFps unrounded (gameRate when R2_GAME_HZ is set; viSetRate takes it)
+double playRate();
 void load();  // once at startup, before anything reads the settings
 void save();  // after a change in the menu (no-op for automated runs)
+// Netplay, the joining machine: the host's game_dither for this session (the menu shows it and
+// cannot change it). save() keeps writing this machine's own value, so the host's does not stay.
+void setSessionGameDither(bool host);
 std::string summary();  // every setting on one line (the session log)
 
 // Flight stick input profiles (the FLIGHT STICK page): user/profiles/<name>.ini. None for
@@ -318,14 +450,23 @@ std::string hotasProfileFileName(const std::string& typed);  // usable as a prof
 bool hotasProfilesAvailable();  // a user folder to keep them in
 
 const char* resolutionName(Resolution r);
+// Co-op on two monitors (stage 4, gfx/coop2m_window.cpp beforeAurora): for this session player 1's
+// picture takes its display's shape - the aspect setting reads as "Match window" wherever the picture
+// is made (a fixed choice only: 48:9 never runs with the mode), without the setting being changed or
+// saved. Called once, before the window opens. aspectInUse(): the aspect the picture is made at (the
+// setting, unless that was called).
+void followWindowAspect();
+Aspect aspectInUse();
 const char* aspectName(Aspect a);
 const char* buttonPromptsName(ButtonPrompts p);  // as settings.ini writes it
 const char* gyroModeName(GyroMode m);
+const char* triggerFeelName(TriggerFeel f);  // as settings.ini writes it
 const char* speakersName(Speakers s);  // as settings.ini writes it
 const char* stickCurveName(StickCurve c);
 const char* tatooineTimeName(TatooineTime t);  // as settings.ini writes it
 const char* player2Name(Player2 p);  // as settings.ini writes it
 const char* player1Name(Player1 p);  // as settings.ini writes it
+const char* p2AssistName(P2Assist a);  // as settings.ini writes it
 // a GameCube port's stick feel and trigger clicks (0-based; port 2 is player 2's, the others player 1's)
 PadFeel padFeel(int port);
 // the Player 2 option in effect (Keyboard reads as Controller while player 1 has the keyboard)

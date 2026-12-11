@@ -91,6 +91,7 @@ void rootSave() {
     w.buf.clear();
     w.buf.reserve(48u << 20);
     s_savedTb = tbNow();
+    vr2pBeforeSave();  // (R2_VR_2P=window: no state holds player 2's altered field of view)
     memSaveState(w);
     threadsSaveState(w);
     cpuSaveState(w);
@@ -216,6 +217,7 @@ bool readState(int slot) {
 }
 
 void message(const char* fmt, int slot) {
+    if (slot == kCheckSlot) return;  // (the stereo check: nothing on screen)
     char buf[96];
     snprintf(buf, sizeof buf, fmt, slot);
     gfx::toast(buf);
@@ -271,7 +273,7 @@ std::string slotInfo(int slot) {
 }
 
 void request(Op op, int slot) {
-    if (slot < 1 || slot > kSlots) return;
+    if ((slot < 1 && slot != kCheckSlot) || slot > kSlots) return;
     s_op = op;
     s_slot = slot;
     g_pending = true;
@@ -288,7 +290,7 @@ void service(Ctx&) {
     s_done = Done::None;
     if (op == Op::Save) {
         if (cinematicSkip()) {
-            gfx::toast("NO SAVE STATE WHILE SKIPPING");
+            if (s_doneSlot != kCheckSlot) gfx::toast("NO SAVE STATE WHILE SKIPPING");
             return;
         }
         // The GP stopped and its mail served (R2_PERF_GPTHREAD=2 and up) until the tail below,
@@ -309,7 +311,7 @@ void service(Ctx&) {
     } else if (op == Op::Load) {
         if (!readState(s_doneSlot)) {
             logf("state", "%s", s_error.c_str());
-            gfx::toast(s_error);
+            if (s_doneSlot != kCheckSlot) gfx::toast(s_error);
             return;
         }
         gpStop();  // (as for a save; resumed in the tail, by the saved call)

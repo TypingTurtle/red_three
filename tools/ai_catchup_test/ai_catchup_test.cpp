@@ -30,6 +30,9 @@
 namespace rt {
 volatile u32 g_irqPending = 0;
 volatile u32 g_irqLine = 0;
+bool g_detLoops = false;  // (the deterministic clock: never on here)
+void detAdvanceOn(u64) {}
+bool deterministic() { return false; }
 u64 g_benchViWanted = 0;
 void (*g_eventHandlers[EV_COUNT])() = {};
 

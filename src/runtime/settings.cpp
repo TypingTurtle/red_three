@@ -4,7 +4,9 @@
 #include <SDL3/SDL_stdinc.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include "mods.h"
 #include "runtime.h"
 #include "game.h"
+#include "vr/openxr.h"
 #include "gyro.h"
 
 namespace rt::settings {
@@ -26,7 +29,7 @@ Settings s_settings;
 std::string s_path;  // empty: do not persist (automated runs)
 bool s_hotasSeen = false;  // settings.ini has the HOTAS settings (else an old hotas.ini is imported)
 void setHotas(const std::string& key, const std::string& value);
-const char* const kHotkeyNames[HkCount] = {"save_state", "load_state", "next_slot", "previous_slot", "toggle_textures", "frame_dump"};
+const char* const kHotkeyNames[HkCount] = {"save_state", "load_state", "next_slot", "previous_slot", "toggle_textures", "frame_dump", "vr_recenter"};
 
 bool parseBool(const std::string& v) { return v == "1" || v == "true" || v == "on" || v == "yes"; }
 
@@ -75,6 +78,7 @@ void set(const std::string& key, const std::string& value) {
     }
     else if (key == "fps") { for (int f : kFpsChoices) if (f == n) s.fps = n; }
     else if (key == "show_fps") s.showFps = parseBool(value);
+    else if (key == "mission_timer") s.missionTimer = parseBool(value);
     else if (key == "ubershaders") s.ubershaders = parseBool(value);
     else if (key == "precompile_shaders") s.precompileShaders = parseBool(value);
     else if (key == "full_cpu_speed") s.fullCpuSpeed = parseBool(value);  // * Ported from Red Two (fdee314, MIT, Copyright (c) 2026 fhclimited)
@@ -109,6 +113,8 @@ void set(const std::string& key, const std::string& value) {
     else if (key == "infinite_ammo") s.infiniteAmmo = parseBool(value);
     else if (key == "perfect_stats") s.perfectStats = parseBool(value);
     else if (key == "all_craft") {}  // (removed: it did nothing in Red Three; still read so older files load silently)
+    else if (key == "any_craft") s.anyCraft = parseBool(value);
+    else if (key == "same_craft") s.sameCraft = parseBool(value);
     else if (key == "passcodes") s.passcodes = strtoull(value.c_str(), nullptr, 16);
     else if (key == "passcodes_set") s.passcodesSet = strtoull(value.c_str(), nullptr, 16);
     else if (key == "achievements") s.achievements = parseBool(value);
@@ -145,6 +151,10 @@ void set(const std::string& key, const std::string& value) {
         for (int i = 0; i < int(StickCurve::Count); i++)
             if (value == stickCurveName(StickCurve(i))) s.p2Feel.stickCurve = StickCurve(i);
     }
+    else if (key == "p2_auto_roll" || key == "p2_auto_level") {
+        for (int i = 0; i < int(P2Assist::Count); i++)
+            if (value == p2AssistName(P2Assist(i))) (key == "p2_auto_roll" ? s.p2AutoRoll : s.p2AutoLevel) = P2Assist(i);
+    }
     else if (key == "stick_curve") {
         for (int i = 0; i < int(StickCurve::Count); i++)
             if (value == stickCurveName(StickCurve(i))) s.stickCurve = StickCurve(i);
@@ -157,8 +167,41 @@ void set(const std::string& key, const std::string& value) {
     else if (key == "gyro_speed_x") s.gyroSpeedX = std::clamp(n, kGyroSpeedMin, kGyroSpeedMax);
     else if (key == "gyro_speed_y") s.gyroSpeedY = std::clamp(n, kGyroSpeedMin, kGyroSpeedMax);
     else if (key == "gyro_invert_y") s.gyroInvertY = parseBool(value);
+    else if (key == "adaptive_triggers") s.adaptiveTriggers = parseBool(value);
+    else if (key == "adaptive_trigger_strength") {
+        for (int i = 0; i < int(TriggerFeel::Count); i++)
+            if (value == triggerFeelName(TriggerFeel(i))) s.adaptiveTriggerStrength = TriggerFeel(i);
+    }
     else if (key == "state_slot") s.stateSlot = n < 1 ? 1 : n > 8 ? 8 : n;
     else if (key.rfind("hotas_", 0) == 0) setHotas(key.substr(6), value);
+    else if (key == "vr") s.vr = parseBool(value);
+    else if (key == "vr_scale") { const double v = atof(value.c_str()); s.vrScale = v > 0.0 && v < 1000.0 ? float(v) : 0.f; }
+    else if (key == "vr_eye_height") s.vrEyeHeight = std::clamp(atoi(value.c_str()), -100, 100);
+    else if (key == "vr_hud_follow") s.vrHudFollow = parseBool(value);
+    else if (key == "vr_hud_size") s.vrHudSize = std::clamp(atoi(value.c_str()), 20, 1000);
+    else if (key == "vr_hud_dist") s.vrHudDist = std::clamp(atoi(value.c_str()), 30, 1000);
+    else if (key == "vr_cutscenes_3d") s.vrCutscenes3D = parseBool(value);
+    else if (key == "vr_menu") s.vrMenu = parseBool(value);
+    else if (key == "vr_two_player") s.vrTwoPlayer = parseBool(value);
+    else if (key == "vr_two_player_windowed") s.vrTwoPlayerWindowed = parseBool(value);
+    else if (key == "vr_two_player_display") s.vrTwoPlayerDisplay = std::clamp(atoi(value.c_str()), 0, 16);
+    else if (key == "vr_two_player_fov") s.vrTwoPlayerFov = std::clamp(atoi(value.c_str()), 100, 200);
+    else if (key == "vr_two_player_res") s.vrTwoPlayerRes = std::clamp(atoi(value.c_str()), 25, 100);
+    else if (key == "vr_two_player_two_monitors") s.vrTwoPlayerTwoMonitors = parseBool(value);
+    else if (key == "vr_two_player_window_hz") {  // (0: no cap; else 24-240)
+        const int hz = atoi(value.c_str());
+        s.vrTwoPlayerWindowHz = hz <= 0 ? 0 : std::clamp(hz, 24, 240);
+    }
+    else if (key == "coop_two_monitors") s.coopTwoMonitors = parseBool(value);
+    else if (key == "coop_two_monitors_swap") s.coopTwoMonitorsSwap = parseBool(value);
+    else if (key == "coop_two_monitors_display") s.coopTwoMonitorsDisplay = std::clamp(atoi(value.c_str()), 0, 16);
+    else if (key == "coop_two_monitors_fov") s.coopTwoMonitorsFov = std::clamp(atoi(value.c_str()), 100, 200);
+    else if (key == "coop_two_monitors_res") s.coopTwoMonitorsRes = std::clamp(atoi(value.c_str()), 25, 100);
+    else if (key == "coop_partner_cross") {
+        if (value == "green") s.coopPartnerCross = kPartnerCrossGreen;
+        else if (value == "normal") s.coopPartnerCross = kPartnerCrossNormal;
+        else if (value == "hidden") s.coopPartnerCross = kPartnerCrossHidden;
+    }
     else {
         for (int a = 0; a < HkCount; a++) {
             const std::string base = std::string("hotkey_") + kHotkeyNames[a];
@@ -181,7 +224,7 @@ void setHotas(const std::string& key, const std::string& value) {
     s_hotasSeen = true;
     if (key == "enabled") s.hotas = parseBool(value);
     else if (key == "device") s.hotasDevice = value;
-    else if (key == "port") s.hotasPort = std::clamp(atoi(value.c_str()), 1, 2);
+    else if (key == "port") s.hotasPort = std::clamp(atoi(value.c_str()), 1, 4);
     else if (key == "pitch") s.hotasPitch = hotasNumber(value);
     else if (key == "roll") s.hotasRoll = hotasNumber(value);
     else if (key == "yaw") s.hotasYaw = hotasNumber(value);
@@ -224,6 +267,11 @@ std::string trim(std::string s) {
     return s.substr(i);
 }
 
+// coop_partner_cross's saved word
+const char* partnerCrossName(int v) {
+    return v == kPartnerCrossNormal ? "normal" : v == kPartnerCrossHidden ? "hidden" : "green";
+}
+
 void parseLine(const std::string& line) {
     const std::string l = trim(line);
     if (l.empty() || l[0] == '#' || l[0] == ';' || l[0] == '[') return;
@@ -241,8 +289,8 @@ bool importHotasIni() {
     FILE* f = fopen((dir + "hotas.ini").c_str(), "r");
     if (!f) return false;
     Settings& s = s_settings;
-    // (not "enabled": on a release the stick starts off until the player turns it on)
-    static const char* const kNames[kHotasButtonCount] = {"A", "B", "X", "Y", "Z", "L", "R", "START", "UP", "DOWN", "LEFT", "RIGHT", "F10", "C-UP", "C-DOWN", "C-LEFT", "C-RIGHT"};
+    s.hotas = true;  // (hotas.ini's own default)
+    static const char* const kNames[kHotasButtonCount] = {"A", "B", "X", "Y", "Z", "L", "R", "START", "UP", "DOWN", "LEFT", "RIGHT", "F10", "C-UP", "C-DOWN", "C-LEFT", "C-RIGHT", "RECENTER"};
     bool buttons = false;
     int fromIni[kHotasButtonCount];
     std::fill(std::begin(fromIni), std::end(fromIni), kHotasNone);
@@ -261,7 +309,7 @@ bool importHotasIni() {
                 if (u == kNames[b] && fromIni[b] == kHotasNone) fromIni[b] = atoi(k.c_str() + 6);
         } else if (k == "throttle_mode" || k == "hat" || k == "device") {
             setHotas(k, v);
-        } else if (k == "port" || k == "pitch" || k == "yaw" || k == "throttle" || k == "cstick_x" ||
+        } else if (k == "enabled" || k == "port" || k == "pitch" || k == "yaw" || k == "throttle" || k == "cstick_x" ||
                    k == "cstick_y" || k == "invert_pitch" || k == "invert_yaw" || k == "invert_throttle" || k == "deadzone") {
             setHotas(k, atoi(v.c_str()) < 0 ? std::string("none") : v);
         }
@@ -283,7 +331,7 @@ const char* hotasTurretAimKey(int m) { return m == kHotasTurretCenter ? "center"
 const char* hotasCurveKey(int c) { return c == kHotasCurveLinear ? "linear" : c == kHotasCurveFine ? "fine" : "smooth"; }
 
 const char* hotasButtonKey(int b) {
-    static const char* const kKeys[kHotasButtonCount] = {"a", "b", "x", "y", "z", "l", "r", "start", "up", "down", "left", "right", "frame_dump", "c_up", "c_down", "c_left", "c_right"};
+    static const char* const kKeys[kHotasButtonCount] = {"a", "b", "x", "y", "z", "l", "r", "start", "up", "down", "left", "right", "frame_dump", "c_up", "c_down", "c_left", "c_right", "vr_recenter"};
     return b >= 0 && b < kHotasButtonCount ? kKeys[b] : "?";
 }
 
@@ -338,6 +386,63 @@ static void writeHotasMapping(FILE* f, const Settings& s) { fputs(hotasMappingTe
 
 Settings& get() { return s_settings; }
 
+// R2_GAME_HZ as asked: N (30-240), -1 hmd, -2 hmd/2, 0 none (unset or not understood)
+static int gameHzAsked() {
+    static const int hz = [] {
+        const char* v = getenv("R2_GAME_HZ");
+        if (!v || !*v) return 0;
+        if (!strcmp(v, "hmd")) return -1;
+        if (!strcmp(v, "hmd/2")) return -2;
+        const int n = atoi(v);
+        if (n >= 30 && n <= 240) return n;
+        logf("config", "R2_GAME_HZ=%s ignored (30-240, hmd or hmd/2)", v);
+        return 0;
+    }();
+    return hz;
+}
+
+// R2_GAME_HZ=hmd | hmd/2: the rate gameHzSettle fixed (0: none), and whether it has
+static std::atomic<double> s_headsetRate{0.0};
+static std::atomic<bool> s_headsetRateSettled{false};
+
+void gameHzSettle() {
+    const int asked = gameHzAsked();
+    if (asked >= 0 || s_headsetRateSettled.load()) return;
+    const char* name = asked == -1 ? "hmd" : "hmd/2";
+    // the headset's refresh: known once its session started (XR_FB_display_refresh_rate), or as soon
+    // as the headset's frame thread has its first frame period (up to 5 s); 0 without a headset
+    const double refresh = vr::xr::headsetRefreshHz(5000);
+    double rate = refresh > 0.0 ? (asked == -2 ? refresh / 2.0 : refresh) : 0.0;
+    if (rate > 0.0 && (rate < 30.0 || rate > 240.0)) {
+        logf("config", "R2_GAME_HZ=%s: the headset refreshes at %.3f Hz, %.3f Hz is out of range (30-240): the game's own rate",
+             name, refresh, rate);
+        rate = 0.0;
+    } else if (rate > 0.0) {
+        logf("config", "R2_GAME_HZ=%s: the headset refreshes at %.3f Hz: the game runs at %.3f Hz (fixed for this session)", name,
+             refresh, rate);
+    } else {
+        logf("config", "R2_GAME_HZ=%s: no headset refresh known (no headset session, or it could not be read): the game's own rate",
+             name);
+    }
+    s_headsetRate = rate;
+    s_headsetRateSettled = true;
+}
+
+int gameHz() {
+    const int asked = gameHzAsked();
+    if (asked >= 0) return asked;
+    return s_headsetRateSettled.load() ? int(std::lround(s_headsetRate.load())) : 0;
+}
+
+double gameRate() {
+    const int asked = gameHzAsked();
+    if (asked >= 0) return double(asked);
+    return s_headsetRateSettled.load() ? s_headsetRate.load() : 0.0;
+}
+
+int playFps() { return gameHz() ? gameHz() : s_settings.fps; }
+double playRate() { return gameHz() ? gameRate() : double(s_settings.fps); }
+
 void load() {
     const bool automated = envFlag("R2_BACKGROUND") || envFlag("R2_HEADLESS") || getenv("R2_INPUT");
     if (automated) {
@@ -347,6 +452,15 @@ void load() {
     if (const std::string note = mods::userDirNote(); !note.empty()) logf("config", "%s", note.c_str());
     if (!automated) {
         if (const std::string dir = mods::userDir(); !dir.empty()) s_path = dir + "settings.ini";
+    }
+    // R2_SETTINGS_FILE=<path> (tests): this settings file is read, and written by a change, in any
+    // run - automated runs too, which otherwise neither read nor write one - so a scripted run can
+    // prove a setting through the file itself
+    const char* testFile = getenv("R2_SETTINGS_FILE");
+    if (testFile && !*testFile) testFile = nullptr;
+    if (testFile) {
+        s_path = testFile;
+        logf("config", "R2_SETTINGS_FILE: the settings file is %s", testFile);
     }
     if (!s_path.empty()) {
         if (FILE* f = fopen(s_path.c_str(), "r")) {
@@ -380,6 +494,13 @@ void load() {
 #endif
         }
     }
+    // R2_SETTINGS_FILE in a scripted run: the file cannot undo what scripted runs need (input
+    // scripts are timed without the fast disc; their shader caches were made without ubershaders),
+    // whatever it holds. R2_SET, below, still sets them when a test asks.
+    if (testFile && automated) {
+        s_settings.fastDisc = false;
+        s_settings.ubershaders = false;
+    }
     // a Steam Deck with settings from before Dec 3: glows not hidden behind objects, once (issue #7:
     // ~23 fps with the depth readback, ~35 without). Turned back on by the player, it stays on.
     if (steamDeck() && s_settings.deckDefaults < 1 && !s_path.empty()) {
@@ -392,7 +513,9 @@ void load() {
     }
     // HOTAS (experimental): the settings once lived in hotas.ini (written when a stick was first
     // seen); without them in settings.ini that file's are taken over, once
-    if (!s_path.empty() && !s_hotasSeen && importHotasIni()) save();
+    // (not into an R2_SETTINGS_FILE test file: hotas.ini is the user folder's, and taking it over
+    // would turn the stick on in a test run that was meant to differ from a scripted run by its file only)
+    if (!s_path.empty() && !testFile && !s_hotasSeen && importHotasIni()) save();
     // R2_SET="fps=120;aspect=1": overrides, e.g. for test runs
     if (const char* o = getenv("R2_SET")) {
         std::string all = o;
@@ -414,11 +537,11 @@ std::string summary() {
     snprintf(b, sizeof b,
              "disc_path=%s launcher=%d check_updates=%d fullscreen=%d resolution=%s msaa=%d anisotropy=%d aspect=%s fps=%d ubershaders=%d precompile_shaders=%d full_cpu_speed=%d hud_edges=%d glow_occlusion=%d tile_menus=%d game_dither=%d "
              "show_fps=%d volume=%d background_audio=%d speakers=%s skip_logos=%d skip_cutscenes=%d tatooine_time=%s fast_disc=%d invincible=%d "
-             "infinite_lives=%d infinite_ammo=%d perfect_stats=%d custom_textures=%d prefetch_textures=%d "
+             "infinite_lives=%d infinite_ammo=%d perfect_stats=%d any_craft=%d same_craft=%d custom_textures=%d prefetch_textures=%d "
              "textures_folder=%s button_prompts=%s stick_deadzone=%d stick_sensitivity=%d stick_curve=%s cstick_deadzone=%d cstick_sensitivity=%d turret_aim_hold=%d atst_aim_vertical=%d bumper_clicks=%d state_slot=%d achievements=%d ra_user=%s ra_notifications=%d ra_encore=%d passcodes=%llX/%llX",
              s.discPath.empty() ? "-" : s.discPath.c_str(), s.launcher, s.checkUpdates, s.fullscreen, resolutionName(s.resolution), s.msaa, s.anisotropy, aspectName(s.aspect), s.fps, s.ubershaders, s.precompileShaders, s.fullCpuSpeed, s.hudEdges, s.glowOcclusion,
              s.tileMenus, s.gameDither, s.showFps, s.volume, s.backgroundAudio, speakersName(s.speakers), s.skipLogos, s.skipCutscenes, tatooineTimeName(s.tatooineTime),
-             s.fastDisc, s.invincible, s.infiniteLives, s.infiniteAmmo, s.perfectStats, s.customTextures,
+             s.fastDisc, s.invincible, s.infiniteLives, s.infiniteAmmo, s.perfectStats, s.anyCraft, s.sameCraft, s.customTextures,
              s.prefetchTextures, s.texturesFolder.empty() ? "-" : s.texturesFolder.c_str(), buttonPromptsName(s.buttonPrompts), s.stickDeadzone, s.stickSensitivity, stickCurveName(s.stickCurve), s.cStickDeadzone, s.cStickSensitivity, s.turretAimHold, s.atstAimVertical, s.bumperClicks,
              s.stateSlot, s.achievements, s.raUser.empty() ? "-" : s.raUser.c_str(),
              s.raNotifications, s.raEncore, (unsigned long long)s.passcodes, (unsigned long long)s.passcodesSet);
@@ -431,15 +554,44 @@ std::string summary() {
     }
     {
         char pl[192];
-        snprintf(pl, sizeof pl, " player1=%s p2_feel=%d/%d/%d/%d/%s/%d", player1Name(s.player1), s.p2Feel.stickDeadzone,
-                 s.p2Feel.stickSensitivity, s.p2Feel.cStickDeadzone, s.p2Feel.cStickSensitivity, stickCurveName(s.p2Feel.stickCurve),
-                 s.p2Feel.bumperClicks);
+        snprintf(pl, sizeof pl, " player1=%s p2_feel=%d/%d/%d/%d/%s/%d adaptive_triggers=%d/%s", player1Name(s.player1),
+                 s.p2Feel.stickDeadzone, s.p2Feel.stickSensitivity, s.p2Feel.cStickDeadzone, s.p2Feel.cStickSensitivity,
+                 stickCurveName(s.p2Feel.stickCurve), s.p2Feel.bumperClicks, s.adaptiveTriggers,
+                 triggerFeelName(s.adaptiveTriggerStrength));
         out += pl;
     }
 #if defined(R2_GAME_PAL)
     out += " language=";
     out += languageName(s.language);
 #endif
+    out += " vr=" + std::to_string(s.vr);
+    if (s.vrScale > 0.f) out += " vr_scale=" + std::to_string(s.vrScale);
+    if (s.vrEyeHeight) out += " vr_eye_height=" + std::to_string(s.vrEyeHeight);
+    if (s.vr) {
+        out += " vr_hud_follow=" + std::to_string(s.vrHudFollow);
+        out += " vr_hud_size=" + std::to_string(s.vrHudSize);
+        out += " vr_hud_dist=" + std::to_string(s.vrHudDist);
+        out += " vr_cutscenes_3d=" + std::to_string(s.vrCutscenes3D);
+        out += " vr_menu=" + std::to_string(s.vrMenu);
+        out += " vr_two_player=" + std::to_string(s.vrTwoPlayer);
+        if (s.vrTwoPlayer) {
+            out += " vr_two_player_windowed=" + std::to_string(s.vrTwoPlayerWindowed);
+            out += " vr_two_player_display=" + std::to_string(s.vrTwoPlayerDisplay);
+            out += " vr_two_player_fov=" + std::to_string(s.vrTwoPlayerFov);
+            out += " vr_two_player_res=" + std::to_string(s.vrTwoPlayerRes);
+            out += " vr_two_player_window_hz=" + std::to_string(s.vrTwoPlayerWindowHz);
+            out += " vr_two_player_two_monitors=" + std::to_string(s.vrTwoPlayerTwoMonitors);
+        }
+    }
+    out += " mission_timer=" + std::to_string(s.missionTimer);
+    out += " coop_two_monitors=" + std::to_string(s.coopTwoMonitors);
+    if (s.coopTwoMonitors) {
+        out += " coop_two_monitors_swap=" + std::to_string(s.coopTwoMonitorsSwap);
+        out += " coop_two_monitors_display=" + std::to_string(s.coopTwoMonitorsDisplay);
+        out += " coop_two_monitors_fov=" + std::to_string(s.coopTwoMonitorsFov);
+        out += " coop_two_monitors_res=" + std::to_string(s.coopTwoMonitorsRes);
+    }
+    out += std::string(" coop_partner_cross=") + partnerCrossName(s.coopPartnerCross);
     out += " hotas=" + std::to_string(s.hotas);
     if (s.hotas) {
         char h[512];
@@ -453,6 +605,12 @@ std::string summary() {
         out += std::string(" hotas_turret_aim=") + hotasTurretAimKey(s.hotasTurretAim);
     }
     return out;
+}
+
+static int s_ownGameDither = -1;  // this machine's game_dither while a session uses the host's (-1: none)
+void setSessionGameDither(bool host) {
+    if (s_ownGameDither < 0) s_ownGameDither = s_settings.gameDither ? 1 : 0;
+    s_settings.gameDither = host;
 }
 
 void save() {
@@ -480,6 +638,8 @@ void save() {
     fprintf(f, "aspect=%d\n", s.aspect == Aspect::Window ? 5 : s.aspect == Aspect::R48_9 ? 6 : int(s.aspect));
     fprintf(f, "fps=%d\n", s.fps);
     fprintf(f, "show_fps=%d\n", s.showFps);
+    fprintf(f, "# a small timer in the top-left corner during a mission: the game's own mission clock (1 on)\n");
+    fprintf(f, "mission_timer=%d\n", s.missionTimer);
     fprintf(f, "# a generic shader draws objects whose own shader is still compiling (no pop-in)\n");
     fprintf(f, "ubershaders=%d\n", s.ubershaders);
     fprintf(f, "# every shader this PC has seen compiled before the game starts (0: start at once, shaders compile in play)\n");
@@ -494,7 +654,7 @@ void save() {
     fprintf(f, "deck_defaults=%d\n", s.deckDefaults);
     fprintf(f, "tile_menus=%d\n", s.tileMenus);
     fprintf(f, "# the game's own dither pattern (made for 640x480: a grid at higher resolutions)\n");
-    fprintf(f, "game_dither=%d\n", s.gameDither);
+    fprintf(f, "game_dither=%d\n", s_ownGameDither >= 0 ? s_ownGameDither : int(s.gameDither));  // (not the host's)
     fprintf(f, "# master volume 0..100\n");
     fprintf(f, "volume=%d\n", s.volume);
     fprintf(f, "background_audio=%d\n", s.backgroundAudio);
@@ -516,6 +676,10 @@ void save() {
     fprintf(f, "infinite_lives=%d\n", s.infiniteLives);
     fprintf(f, "infinite_ammo=%d\n", s.infiniteAmmo);
     fprintf(f, "perfect_stats=%d\n", s.perfectStats);
+    fprintf(f, "# experimental: every craft the hangar has a bay for can be flown in any mission with a craft choice\n");
+    fprintf(f, "any_craft=%d\n", s.anyCraft);
+    fprintf(f, "# experimental: in a co-op hangar both players may choose the same craft\n");
+    fprintf(f, "same_craft=%d\n", s.sameCraft);
     fprintf(f, "# the game's passcode cheats (bit n: cheat n, hexadecimal), put into its save when it loads; set: the bits decided here\n");
     fprintf(f, "passcodes=%llX\n", (unsigned long long)s.passcodes);
     fprintf(f, "passcodes_set=%llX\n", (unsigned long long)s.passcodesSet);
@@ -550,6 +714,9 @@ void save() {
     fprintf(f, "p2_cstick_sensitivity=%d\n", s.p2Feel.cStickSensitivity);
     fprintf(f, "p2_stick_curve=%s\n", stickCurveName(s.p2Feel.stickCurve));
     fprintf(f, "p2_bumper_clicks=%d\n", s.p2Feel.bumperClicks);
+    fprintf(f, "# player 2's auto roll and auto level in two-player play: same (as the game's Settings page, which player 1 uses), on, off\n");
+    fprintf(f, "p2_auto_roll=%s\n", p2AssistName(s.p2AutoRoll));
+    fprintf(f, "p2_auto_level=%s\n", p2AssistName(s.p2AutoLevel));
     fprintf(f, "# the triggers' clicks (full boost / brake) on LB / RB, the triggers analog only, Z on the right stick click\n");
     fprintf(f, "bumper_clicks=%d\n", s.bumperClicks);
     if (gyro::enabled()) {  // (gyro aiming is hidden unless R2_GYRO=1: gyro.h; the keys are still read)
@@ -562,12 +729,46 @@ void save() {
         fprintf(f, "gyro_speed_y=%d\n", s.gyroSpeedY);
         fprintf(f, "gyro_invert_y=%d\n", s.gyroInvertY);
     }
+    fprintf(f, "# a DualSense's adaptive triggers in flight (only ever sent to a DualSense): 1 on, 0 off; strength low, medium, high\n");
+    fprintf(f, "adaptive_triggers=%d\n", s.adaptiveTriggers);
+    fprintf(f, "adaptive_trigger_strength=%s\n", triggerFeelName(s.adaptiveTriggerStrength));
     fprintf(f, "# RetroAchievements (softcore): the account and its login token (not the password)\n");
     fprintf(f, "achievements=%d\n", s.achievements);
     fprintf(f, "ra_user=%s\n", s.raUser.c_str());
     fprintf(f, "ra_token=%s\n", s.raToken.c_str());
     fprintf(f, "ra_notifications=%d\n", s.raNotifications);
     fprintf(f, "ra_encore=%d\n", s.raEncore);
+    fprintf(f, "# VR through OpenXR / SteamVR (experimental, untested): 1 on (from the next start); vr_scale the game's units a metre (0: measured, 1.0); vr_eye_height cm added to the seated view's height; vr_hud_follow 1: the HUD follows the head (0: fixed to the seat), vr_hud_size / vr_hud_dist its width and distance in cm; vr_cutscenes_3d 1: in-engine cutscenes in 3D around you (0: on the flat screen); vr_menu 1: the F1 menu also in the headset\n");
+    fprintf(f, "vr=%d\n", s.vr);
+    fprintf(f, "vr_scale=%g\n", double(s.vrScale));
+    fprintf(f, "vr_eye_height=%d\n", s.vrEyeHeight);
+    fprintf(f, "vr_hud_follow=%d\n", s.vrHudFollow);
+    fprintf(f, "vr_hud_size=%d\n", s.vrHudSize);
+    fprintf(f, "vr_hud_dist=%d\n", s.vrHudDist);
+    fprintf(f, "vr_cutscenes_3d=%d\n", s.vrCutscenes3D);
+    fprintf(f, "vr_menu=%d\n", s.vrMenu);
+    fprintf(f, "# VR two-player (experimental): 1 = in co-op missions player 1 in the headset, player 2 on the monitor (from the next start; needs vr=1); "
+               "vr_two_player_windowed 1: player 2's window a plain window (0: borderless); vr_two_player_display the display it starts on (0: the main one, n: the n-th); "
+               "vr_two_player_fov player 2's field of view in percent of the split screen's (133: the one-player look); vr_two_player_res player 2's picture in percent of the window's pixels; "
+               "vr_two_player_window_hz the most presents a second for player 2's window (60; 0: no cap); "
+               "vr_two_player_two_monitors 1: with a second display player 2 plays there and the game's window shows a copy of player 1's left eye\n");
+    fprintf(f, "vr_two_player=%d\n", s.vrTwoPlayer);
+    fprintf(f, "vr_two_player_windowed=%d\n", s.vrTwoPlayerWindowed);
+    fprintf(f, "vr_two_player_display=%d\n", s.vrTwoPlayerDisplay);
+    fprintf(f, "vr_two_player_fov=%d\n", s.vrTwoPlayerFov);
+    fprintf(f, "vr_two_player_res=%d\n", s.vrTwoPlayerRes);
+    fprintf(f, "vr_two_player_window_hz=%d\n", s.vrTwoPlayerWindowHz);
+    fprintf(f, "vr_two_player_two_monitors=%d\n", s.vrTwoPlayerTwoMonitors);
+    fprintf(f, "# Co-op on two monitors (experimental): 1 = in two-player missions each player on a display of their own (from the next start; needs a second display; not with VR or 48:9); "
+               "coop_two_monitors_swap 1: player 1 on the second display, player 2 on the main one; coop_two_monitors_display player 2's display (0: the first that is not the game window's, n: the n-th); "
+               "coop_two_monitors_fov both players' field of view in percent of the split screen's (133: the one-player look); coop_two_monitors_res player 2's picture in percent of their display's pixels\n");
+    fprintf(f, "coop_two_monitors=%d\n", s.coopTwoMonitors);
+    fprintf(f, "coop_two_monitors_swap=%d\n", s.coopTwoMonitorsSwap);
+    fprintf(f, "coop_two_monitors_display=%d\n", s.coopTwoMonitorsDisplay);
+    fprintf(f, "coop_two_monitors_fov=%d\n", s.coopTwoMonitorsFov);
+    fprintf(f, "coop_two_monitors_res=%d\n", s.coopTwoMonitorsRes);
+    fprintf(f, "# Co-op: the partner's command cross (wingman D-pad) in your picture: green (tinted green), normal (as the game draws it), hidden\n");
+    fprintf(f, "coop_partner_cross=%s\n", partnerCrossName(s.coopPartnerCross));
     fprintf(f, "# HOTAS / flight stick (experimental): axes and buttons as SDL numbers them (from 0); none, or auto (from the stick's layout)\n");
     fprintf(f, "hotas_enabled=%d\n", s.hotas);
     fprintf(f, "# the input profile last loaded or saved (profiles\\<name>.ini); auto: a device connecting loads its profile\n");
@@ -637,6 +838,14 @@ const char* player1Name(Player1 p) {
     }
 }
 
+const char* p2AssistName(P2Assist a) {
+    switch (a) {
+    case P2Assist::On: return "on";
+    case P2Assist::Off: return "off";
+    default: return "same";
+    }
+}
+
 PadFeel padFeel(int port) {
     const Settings& s = get();
     if (port == 1) return s.p2Feel;
@@ -695,6 +904,14 @@ const char* tatooineTimeName(TatooineTime t) {
     }
 }
 
+const char* triggerFeelName(TriggerFeel f) {
+    switch (f) {
+    case TriggerFeel::Low: return "low";
+    case TriggerFeel::High: return "high";
+    default: return "medium";
+    }
+}
+
 const char* gyroModeName(GyroMode m) {
     switch (m) {
     case GyroMode::Off: return "Off";
@@ -716,6 +933,13 @@ float resolutionScale(Resolution r) {
     }
 }
 
+// (co-op on two monitors, stage 4: settings.h followWindowAspect)
+static std::atomic<bool> s_followWindowAspect{false};
+void followWindowAspect() { s_followWindowAspect.store(true, std::memory_order_relaxed); }
+Aspect aspectInUse() {
+    return s_followWindowAspect.load(std::memory_order_relaxed) && s_settings.aspect != Aspect::R48_9 ? Aspect::Window : s_settings.aspect;
+}
+
 float maxAspect() {
     static const float forced = [] {
         const char* e = getenv("R2_MAX_ASPECT");
@@ -733,7 +957,7 @@ float maxAspect() {
         return on;
     }();
     if (s_settings.aspect == Aspect::R48_9) return 48.f / 9.f;
-    if (s_settings.aspect == Aspect::Window && !matchWindow21x9) return kMatchWindowMaxAspect;
+    if (aspectInUse() == Aspect::Window && !matchWindow21x9) return kMatchWindowMaxAspect;  // (two monitors: aspectInUse)
     return kMaxAspect;
 }
 

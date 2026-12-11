@@ -1,0 +1,168 @@
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+new file mode 100644
+index 0000000..404bce7
+--- /dev/null
++++ b/include/aurora/vr_hooks.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++// Red Three VR (OpenXR): what the renderer offers a headset's compositor. Set before
++// aurora_initialize; all of it unused (and Aurora unchanged) while no hook is set.
++
++#include <webgpu/webgpu_cpp.h>
++
++#include <array>
++#include <cstdint>
++#include <vector>
++
++namespace aurora::vr {
++
++struct Hooks {
++  // Windows (D3D12): the adapter the headset is on (OpenXR's XrGraphicsRequirementsD3D12KHR::adapterLuid,
++  // LowPart then HighPart, 8 bytes). The adapter request asks for that one.
++  bool pinAdapter = false;
++  std::array<uint8_t, 8> adapterLuid{};
++  // Device features asked for when the adapter has them (shared texture memory and fences).
++  std::vector<wgpu::FeatureName> wantFeatures;
++  // Every frame on the render thread, after the frame's commands are recorded and before they
++  // are submitted: the picture the window gets (the XFB, both eyes side by side in stereo); null
++  // (and 0 x 0) on a frame without one.
++  void (*frameEncode)(const wgpu::Device& device, const wgpu::CommandEncoder& encoder, const wgpu::Texture& picture,
++                      uint32_t width, uint32_t height) = nullptr;
++  // Right after that frame's commands were submitted to the queue.
++  void (*frameSubmitted)(const wgpu::Device& device) = nullptr;
++};
++
++Hooks& hooks() noexcept;
++// The device and the backend Aurora made (after aurora_initialize).
++wgpu::Device device() noexcept;
++wgpu::BackendType backend() noexcept;
++// whether a feature of wantFeatures was enabled on the device
++bool feature_enabled(wgpu::FeatureName feature) noexcept;
++
++} // namespace aurora::vr
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index 0806828..7939f20 100644
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -16,6 +16,7 @@
+ #include "webgpu/gpu.hpp"
+ #include "webgpu/gpu_prof.hpp"
+ #include <webgpu/webgpu_cpp.h>
++#include <aurora/vr_hooks.hpp>
+ #endif
+ 
+ #ifdef AURORA_ENABLE_RMLUI
+@@ -317,13 +318,26 @@ void end_frame() noexcept {
+   }
+ #endif
+   gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
+-  gfx::end_frame([](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
++  // VR (vr_hooks.hpp): the picture as the window gets it, for the headset
++  wgpu::Texture vrPicture;
++  if (vr::hooks().frameEncode && efb.xfb.state) {
++    vrPicture = gfx::detail::xfb_present_source().texture;
++  }
++  gfx::end_frame([vrPicture](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
++    const auto& vrHooks = vr::hooks();
++    if (vrHooks.frameEncode) {  // (also without a picture: the headset's frame still ends)
++      vrHooks.frameEncode(g_device, encoder, vrPicture, vrPicture ? vrPicture.GetWidth() : 0,
++                          vrPicture ? vrPicture.GetHeight() : 0);
++    }
+     constexpr wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
+     const auto commands = encoder.Finish(&cmdBufDescriptor);
+     {
+       ZoneScopedN("Queue Submit");
+       g_queue.Submit(1, &commands);
+     }
++    if (vrHooks.frameSubmitted) {
++      vrHooks.frameSubmitted(g_device);
++    }
+     for (auto& callback : callbacks) {
+       if (callback) {
+         callback();
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index edadbe1..b3be907 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <map>
+ #include <cstdint>
++#include <cstring>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -27,15 +28,24 @@
+ #include "../internal.hpp"
+ #include "../window.hpp"
+ #include "gpu_prof.hpp"
++#include <aurora/vr_hooks.hpp>
+ 
+ #ifdef WEBGPU_DAWN
+ #include "../dawn/TracyPlatform.hpp"
+ #include <dawn/native/DawnNative.h>
++#if defined(_WIN32) && __has_include(<dawn/native/D3DBackend.h>)
++#include <dawn/native/D3DBackend.h>
++#define AURORA_VR_LUID 1
++#endif
+ #endif
+ 
+ namespace aurora::webgpu {
+ static Module Log("aurora::gpu");
+ 
++// VR (vr_hooks.hpp)
++static aurora::vr::Hooks g_vrHooks;
++static std::vector<wgpu::FeatureName> g_vrFeatures;
++
+ wgpu::Device g_device;
+ wgpu::Queue g_queue;
+ wgpu::TextureFormat g_efbFormat = wgpu::TextureFormat::RGBA8Unorm;
+@@ -767,7 +777,21 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+     return false;
+   }
+   {
++    // VR (vr_hooks.hpp): the adapter the headset is on
++#ifdef AURORA_VR_LUID
++    dawn::native::d3d::RequestAdapterOptionsLUID luidOptions;
++    const bool pinAdapter = g_vrHooks.pinAdapter;
++    if (pinAdapter) {
++      std::memcpy(&luidOptions.adapterLUID.LowPart, g_vrHooks.adapterLuid.data(), 4);
++      std::memcpy(&luidOptions.adapterLUID.HighPart, g_vrHooks.adapterLuid.data() + 4, 4);
++      Log.info("VR: asking for the headset's adapter (LUID {:08X}:{:08X})",
++               static_cast<uint32_t>(luidOptions.adapterLUID.HighPart), luidOptions.adapterLUID.LowPart);
++    }
++#endif
+     const wgpu::RequestAdapterOptions options{
++#ifdef AURORA_VR_LUID
++        .nextInChain = pinAdapter ? &luidOptions : nullptr,
++#endif
+         .featureLevel = wgpu::FeatureLevel::Compatibility,
+         .powerPreference = wgpu::PowerPreference::HighPerformance,
+         .backendType = backend,
+@@ -906,6 +930,12 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+         requiredFeatures.push_back(feature);
+       }
+ #endif
++      const auto& want = g_vrHooks.wantFeatures;
++      if (std::find(want.begin(), want.end(), feature) != want.end() &&
++          std::find(requiredFeatures.begin(), requiredFeatures.end(), feature) == requiredFeatures.end()) {
++        requiredFeatures.push_back(feature);
++        g_vrFeatures.push_back(feature);
++      }
+     }
+     std::string featureList;
+     for (auto featureName : requiredFeatures) {
+@@ -1080,3 +1110,13 @@ void aurora_enable_vsync(const bool enabled) {
+   aurora::webgpu::g_vsyncEnabled.store(enabled, std::memory_order_release);
+   aurora::gfx::present::set_vsync(enabled);
+ }
++
++namespace aurora::vr {
++Hooks& hooks() noexcept { return webgpu::g_vrHooks; }
++wgpu::Device device() noexcept { return webgpu::g_device; }
++wgpu::BackendType backend() noexcept { return webgpu::g_backendType; }
++bool feature_enabled(wgpu::FeatureName feature) noexcept {
++  const auto& f = webgpu::g_vrFeatures;
++  return std::find(f.begin(), f.end(), feature) != f.end();
++}
++} // namespace aurora::vr

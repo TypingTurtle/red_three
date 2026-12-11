@@ -1,0 +1,178 @@
+VR two-player (Red Three, docs/VR_TWO_PLAYER_DESIGN.md stage 4): out of play the window shows the game's flat
+picture. With a band configured (AuroraSetViewBand, patch 0151), a VR screen frame (GX_AURORA_SET_VR_LAYERS 2: a menu,
+a movie, a cutscene, the pause screen; vr_screen.cpp) copies the picture as the game composed it into a texture of its
+own before the XFB is redrawn as the eyes see the screen, and the window presents that copy (the XFB's size and
+sampling: VI widening and present aspect as without VR). The XFB, the eyes' view of the screen, stays what the
+headset and R2_VR_VIEW_DUMP's _vr.png get; the headset's quad layer still takes mono(). window_picture() returns
+the copy on those frames (R2_VR_VIEW_DUMP's _window.png). Without a band nothing changes.
+
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index 9cd3884..b594ee9 100755
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -331,6 +331,9 @@ void end_frame() noexcept {
+   if (vr::hooks().frameEncode) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
+     vrPicture = gfx::detail::xfb_present_source().texture;
+     vrWindow = gfx::detail::band_presented();  // (VR two-player: what the window shows)
++    if (!vrWindow) {
++      vrWindow = gfx::vr_screen::window_flat().texture;  // (patch 0153: a screen frame's flat picture)
++    }
+   }
+   gfx::end_frame([vrPicture, vrWindow, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
+                                                                     std::vector<gfx::AfterSubmitCallback> callbacks) {
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 9430705..93d0c98 100755
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1,5 +1,6 @@
+ #include "../r3_perf.hpp"
+ #include "recording.hpp"
++#include "vr_screen.hpp"
+ #include "stereo_batch.hpp"
+ 
+ #include <atomic>
+@@ -840,6 +841,11 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+     source = g_band;
+     scaleX = 1.f;
+     scaleY = 1.f;
++  } else if (auto flat = vr_screen::window_flat(); flat.view) {
++    // (patch 0153: on a VR screen frame - a menu, a movie, a cutscene, the pause screen - the picture
++    // as the game composed it, kept before the XFB was redrawn as the eyes see the screen; the same
++    // size and sampling as the XFB, so the VI widening and the present aspect stay as they are)
++    source = std::move(flat);
+   }
+   // Red Three (GX_AURORA_SET_PRESENT_ASPECT): a frame wider than the aspect asked for is squeezed
+   // to it, and the present viewport centers it with black at the sides. Only in a window wider
+diff --git a/lib/gfx/vr_screen.cpp b/lib/gfx/vr_screen.cpp
+index 63a46f6..ecefc3f 100755
+--- a/lib/gfx/vr_screen.cpp
++++ b/lib/gfx/vr_screen.cpp
+@@ -11,6 +11,7 @@
+ #include "../gx/gx.hpp"
+ #include "../internal.hpp"
+ #include "../webgpu/gpu.hpp"
++#include "efb.hpp"
+ #include "recording.hpp"
+ 
+ #include <aurora/gfx.hpp>
+@@ -57,11 +58,19 @@ struct Payload {
+   Range eye[2];
+   uint32_t slot;
+   float aspect;
++  uint32_t flat; // Red Three, VR two-player: also copy the picture into g_flats[slot] (the window's)
+ };
+ 
+ constexpr size_t kSlots = 8;
+ std::array<wgpu::Texture, kSlots> g_xfbs; // (game thread writes the next slot, the render thread reads older ones)
+ uint32_t g_nextSlot = 0;
++// Red Three, VR two-player: the flat picture the window presents on screen frames (window_flat).
++// Made on the recording thread (as recording.cpp's band texture); the render thread copies into
++// the texture its slot names.
++std::array<wgpu::Texture, kSlots> g_flats;
++webgpu::TextureWithSampler g_flat; // (recording thread)
++bool g_flatThisFrame = false;      // (recording thread)
++webgpu::TextureWithSampler g_flatSource; // (recording thread: what window_flat() returns this frame)
+ EncoderTaskId g_task = InvalidEncoderTask;
+ 
+ // render thread
+@@ -166,6 +175,12 @@ void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, cons
+   const wgpu::TexelCopyTextureInfo dst{.texture = g_mono};
+   const wgpu::Extent3D extent{w, h, 1};
+   cmd.CopyTextureToTexture(&src, &dst, &extent);
++  // (VR two-player: the same picture for the window, before the XFB is redrawn for the eyes)
++  if (const wgpu::Texture flat = g_flats[p.slot % kSlots];
++      p.flat != 0 && flat && flat.GetWidth() == w && flat.GetHeight() == h && flat.GetFormat() == format) {
++    const wgpu::TexelCopyTextureInfo flatDst{.texture = flat};
++    cmd.CopyTextureToTexture(&src, &flatDst, &extent);
++  }
+ 
+   const auto xfbView = xfb.CreateView();
+   const std::array attachments{wgpu::RenderPassColorAttachment{
+@@ -199,6 +214,7 @@ std::atomic<bool> g_logged{false};
+ } // namespace
+ 
+ bool record() noexcept {
++  g_flatThisFrame = false;
+   const auto& s = gx::g_gxState;
+   if (!s.stereo || s.vrMode != gx::VrModeScreen || !detail::xfb_copied_this_frame()) {
+     return false;
+@@ -253,9 +269,44 @@ bool record() noexcept {
+   p.slot = g_nextSlot++ % kSlots;
+   p.aspect = aspect;
+   g_xfbs[p.slot] = source.texture;
++  // Red Three, VR two-player (a band configured, patch 0151): the window shows the flat picture on
++  // screen frames, not the eyes' view of the screen (record_xfb_present takes window_flat())
++  g_flats[p.slot] = {};
++  if (efb::frame_band().height != 0) {
++    if (!g_flat.texture || g_flat.size.width != source.texture.GetWidth() ||
++        g_flat.size.height != source.texture.GetHeight() || g_flat.format != source.texture.GetFormat()) {
++      const wgpu::Extent3D size{source.texture.GetWidth(), source.texture.GetHeight(), 1};
++      const wgpu::TextureDescriptor desc{
++          .label = "VR two-player window picture (flat)",
++          .usage = wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc,
++          .dimension = wgpu::TextureDimension::e2D,
++          .size = size,
++          .format = source.texture.GetFormat(),
++          .mipLevelCount = 1,
++          .sampleCount = 1,
++      };
++      auto texture = webgpu::g_device.CreateTexture(&desc);
++      auto view = texture.CreateView();
++      g_flat = webgpu::TextureWithSampler{
++          .texture = std::move(texture),
++          .view = std::move(view),
++          .size = size,
++          .format = desc.format,
++      };
++    }
++    g_flats[p.slot] = g_flat.texture;
++    p.flat = 1;
++  }
+   if (!push_encoder_task(g_task, &p, sizeof p)) {
+     return false;
+   }
++  if (p.flat != 0) {
++    // (the window's picture: the XFB's own sampling and size, the flat copy's texture)
++    g_flatSource = source;
++    g_flatSource.texture = g_flat.texture;
++    g_flatSource.view = g_flat.view;
++    g_flatThisFrame = true;
++  }
+   if (!g_logged.exchange(true)) {
+     Log.info("VR screen: the picture ({}x{}) shown on a screen {:.2f} wide at {:.2f}, {:.2f}, {:.2f}",
+              source.size.width, source.size.height, 2.f * hx, c[0], c[1], c[2]);
+@@ -264,6 +315,9 @@ bool record() noexcept {
+ }
+ 
+ wgpu::Texture mono() noexcept { return g_mono; }
++webgpu::TextureWithSampler window_flat() noexcept {
++  return g_flatThisFrame && g_flatSource.view ? g_flatSource : webgpu::TextureWithSampler{};
++}
+ float mono_aspect() noexcept { return g_monoAspect; }
+ 
+ } // namespace aurora::gfx::vr_screen
+diff --git a/lib/gfx/vr_screen.hpp b/lib/gfx/vr_screen.hpp
+index 926fddc..4bf8a30 100755
+--- a/lib/gfx/vr_screen.hpp
++++ b/lib/gfx/vr_screen.hpp
+@@ -3,6 +3,8 @@
+ 
+ #include <webgpu/webgpu_cpp.h>
+ 
++#include "../webgpu/gpu.hpp"
++
+ namespace aurora::gfx::vr_screen {
+ 
+ // Game thread, at the end of a frame (before the frame's passes are finished): in screen mode, and
+@@ -16,4 +18,11 @@ bool record() noexcept;
+ wgpu::Texture mono() noexcept;
+ float mono_aspect() noexcept; // its shape as the window shows it
+ 
++// Red Three, VR two-player (a band configured: efb.hpp frame_band). On a frame record() recorded,
++// the picture as the game composed it, copied aside before the XFB is redrawn for the eyes: the
++// window presents it (record_xfb_present) - the flat picture, as without VR - while the XFB stays
++// the eyes' view of the screen for the headset. Recording thread, after record(); empty on other
++// frames and without a band.
++webgpu::TextureWithSampler window_flat() noexcept;
++
+ } // namespace aurora::gfx::vr_screen

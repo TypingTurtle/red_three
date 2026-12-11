@@ -4,11 +4,7 @@
 #   tools/make_appimage.sh --runtime <runtime-x86_64> [--build-dir build/linux] [--icon <png>] [--out <file>]
 # --icon: a 256x256 PNG (default: Red Three's own, res/red_three.png scaled down).
 # The build folder must be a Rebel Strike build (R2_GAME=GLRE64, or GLRP64/GLRF64/GLRD64/GWXJ13 for
-# the other releases: RedThree-GLRP64-linux.AppImage).
-# Only the USA AppImage's name may end in "-x86_64.AppImage": the updater of 0.3.1 and before takes
-# the last asset of a release whose name ends that way. The other names also leave out the
-# processor (x86_64, amd64), so RecompLauncher scores them below the USA AppImage and never gives
-# a USA copy one of them (src/runtime/update_asset.h says why, and has the names).
+# the other releases; their AppImages carry the ID: RedThree-GLRP64-x86_64.AppImage).
 # --runtime: the AppImage type 2 runtime (github.com/AppImage/type2-runtime, release
 # "continuous", runtime-x86_64); the squashfs image goes after it. Needs mksquashfs and patchelf.
 # The AppImage holds the recompiled game: it is for the person whose disc it was built from.
@@ -33,10 +29,10 @@ case "$game" in
     GLRE64) region=USA ;; GLRP64) region=Europe ;; GLRF64) region=France ;; GLRD64) region=Germany ;; GWXJ13) region=Japan ;;
     *) echo "$build is not a Rebel Strike build (R2_GAME=GLRE64, GLRP64, GLRF64, GLRD64 or GWXJ13): R2_GAME=${game:-none}" >&2; exit 2 ;;
 esac
-bin=red_three; appid=red-three; appname="Red Three"; appimage=RedThree-x86_64; [ "$game" = GLRE64 ] || appimage="RedThree-$game-linux"
+bin=red_three; appid=red-three; appname="Red Three"; appimage=RedThree; [ "$game" = GLRE64 ] || appimage="RedThree-$game"
 title="Star Wars: Rogue Squadron III"; longtitle="Star Wars: Rogue Squadron III - Rebel Strike"
 disc="Rebel Strike disc image ($region, $game"; deficon="$root/res/red_three.png"
-[ -n "$out" ] || out="$build/$appimage.AppImage"
+[ -n "$out" ] || out="$build/$appimage-x86_64.AppImage"
 if [ -z "$icon" ] && [ -f "$deficon" ]; then
     icon="$build/$appid-256.png"
     python3 -c 'import sys
@@ -116,14 +112,8 @@ Categories=Game;ActionGame;
 Terminal=false
 EOF
 cp "$app/usr/share/applications/$appid.desktop" "$app/$appid.desktop"
-# RecompLauncher's profile at the AppDir root (/recomplauncher.json in the image): Red Three's;
-# another release's build folder has its own (CMakeLists.txt writes it: that disc's ID and name)
-rl="$root/recomplauncher.json"
-if [ "$game" != GLRE64 ]; then
-    rl="$build/recomplauncher.json"
-    [ -f "$rl" ] || { echo "$build has no recomplauncher.json of its own (configure it again)" >&2; exit 1; }
-fi
-[ -f "$rl" ] && cp "$rl" "$app/recomplauncher.json"
+# RecompLauncher's profile at the AppDir root (/recomplauncher.json in the image): Red Three's
+[ -f "$root/recomplauncher.json" ] && cp "$root/recomplauncher.json" "$app/recomplauncher.json"
 if [ -n "$icon" ]; then
     cp "$icon" "$app/usr/share/icons/hicolor/256x256/apps/$appid.png"
     cp "$icon" "$app/$appid.png"

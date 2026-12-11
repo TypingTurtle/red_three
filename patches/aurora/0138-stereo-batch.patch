@@ -1,0 +1,337 @@
+From 0908c4926e73793ce4c535ad8d6f3ec71b39ab2c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 15:14:42 -0600
+Subject: [PATCH 2/3] VR: R2_PERF_STEREO_BATCH - a run of stereo draws recorded
+ left eye first, then right eye
+
+Stereo drew each draw into the left half, then the right, setting the viewport and scissor for
+each eye and back to the full picture after it: 3 SetViewport + 3 SetScissor + 2 draws per GX draw
+for the render worker to encode. With the switch, the right eye's commands are held while
+consecutive stereo draws come and join the pass when the run ends (any other command, a
+viewport or scissor the game changes, a pass ending, a texture copy): each eye's draws keep their
+order and their rects (the eyes' halves are disjoint), and the viewport/scissor commands drop to
+about 4 a run. Draw data, uniforms and merging are unchanged. Off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERVae6xrb3ATT45Sr5pns7
+---
+ lib/gfx/recording.cpp        | 136 ++++++++++++++++++++++++++++++++++-
+ lib/gfx/stereo_batch.hpp     |  18 +++++
+ lib/gx/command_processor.cpp |  12 ++++
+ 3 files changed, 165 insertions(+), 1 deletion(-)
+ create mode 100644 lib/gfx/stereo_batch.hpp
+
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index e22db13..d4e05af 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1,5 +1,6 @@
+ #include "../r3_perf.hpp"
+ #include "recording.hpp"
++#include "stereo_batch.hpp"
+ 
+ #include "encoding.hpp"
+ #include "frame.hpp"
+@@ -76,6 +77,20 @@ struct FrameRecorder {
+ 
+ FrameRecorder g_recorder;
+ 
++// R2_PERF_STEREO_BATCH (stereo_batch.hpp)
++struct StereoRun {
++  int route = -1;
++  std::vector<Command> right;  // the run's right-eye commands
++  bool rightHasDraws = false;
++  Viewport rightViewport{};    // the right list's last viewport / scissor (valid once set)
++  ClipRect rightScissor{};
++  bool rightViewportSet = false, rightScissorSet = false;
++  Viewport trueViewport{};     // the game's (restored when the run ends)
++  ClipRect trueScissor{};
++  bool active = false;
++};
++StereoRun g_stereo;
++
+ std::string pass_label(std::string_view kind) {
+ #ifdef AURORA_GFX_DEBUG_GROUPS
+   if (!g_recorder.debugGroupStack.empty()) {
+@@ -337,6 +352,25 @@ bool check_recording(const char* name) {
+ }
+ 
+ void push_command(CommandType type, const Command::Data& data) {
++  if (g_stereo.active)
++    UNLIKELY {
++      if (g_stereo.route == 1) {
++        if (type == CommandType::Draw || type == CommandType::CustomDraw) {
++          g_stereo.rightHasDraws = true;
++        }
++        g_stereo.right.push_back({
++            .type = type,
++#ifdef AURORA_GFX_DEBUG_GROUPS
++            .debugGroupStack = g_recorder.debugGroupStack,
++#endif
++            .data = data,
++        });
++        return;
++      }
++      if (g_stereo.route == -1) {
++        stereo_flush();
++      }
++    }
+   if (g_recorder.currentRenderPass == UINT32_MAX)
+     UNLIKELY {
+       Log.warn("Dropping command {}", magic_enum::enum_name(type));
+@@ -447,6 +481,7 @@ OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height) {
+ void enqueue_pass(FramePacket& frame, uint32_t passIndex);
+ 
+ void resume_pass_loading(const RenderPass& prevPass) {
++  stereo_flush();
+   RenderPass newPass{
+       .label = pass_label(g_recorder.inOffscreen ? "Offscreen" : "EFB"),
+       .colorAttachments = prevPass.colorAttachments,
+@@ -474,6 +509,7 @@ void resume_pass_loading(const RenderPass& prevPass) {
+ }
+ 
+ void suspend_efb() {
++  stereo_flush();
+   AURORA_ASSERT(g_recorder.active() && g_recorder.currentRenderPass != UINT32_MAX,
+                 "suspend_efb called outside of an active recording frame");
+   AURORA_ASSERT(!g_recorder.inOffscreen, "suspend_efb called while offscreen rendering is active");
+@@ -492,6 +528,7 @@ void suspend_efb() {
+ }
+ 
+ void finish_current_offscreen() {
++  stereo_flush();
+   AURORA_ASSERT(g_recorder.active() && g_recorder.currentRenderPass != UINT32_MAX,
+                 "finish_current_offscreen called outside of an active recording frame");
+   AURORA_ASSERT(g_recorder.inOffscreen, "finish_current_offscreen called without an active offscreen pass");
+@@ -577,6 +614,7 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
+ }
+ 
+ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
++  stereo_flush();
+   seal_pass(frame, passIndex);
+   const auto opIndex = static_cast<uint32_t>(frame.ops.size());
+   frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::RenderPass, passIndex));
+@@ -686,6 +724,7 @@ void prepare_recording() {
+ }
+ 
+ void begin_recording(FramePacket& packet, size_t frameSlot) {
++  g_stereo = StereoRun{};
+   CHECK(!g_recorder.active(), "A recording session is already active");
+   if (!packet.efb.layout.colorAttachmentCount) {
+     prepare_recording();
+@@ -752,6 +791,7 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+ }
+ 
+ RecordedFrame end_recording() {
++  stereo_flush();
+   CHECK(g_recorder.active(), "No active recording session");
+   AURORA_ASSERT(!g_recorder.inOffscreen, "end_frame called while offscreen rendering is active");
+   AURORA_ASSERT(g_recorder.currentRenderPass == UINT32_MAX,
+@@ -905,6 +945,7 @@ void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32
+ }
+ 
+ void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureInfo dst, wgpu::Extent3D size) {
++  stereo_flush();
+   ZoneScoped;
+   auto& frame = current_frame_packet();
+   if (g_recorder.currentRenderPass != UINT32_MAX) {
+@@ -924,6 +965,7 @@ void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureIn
+ }
+ 
+ void begin_color_pass(const ColorPassDescriptor& desc) {
++  stereo_flush();
+   ZoneScoped;
+   auto& frame = current_frame_packet();
+   if (g_recorder.currentRenderPass != UINT32_MAX) {
+@@ -969,6 +1011,7 @@ void begin_color_pass(const ColorPassDescriptor& desc) {
+ }
+ 
+ void end_color_pass() {
++  stereo_flush();
+   ZoneScoped;
+   if (g_recorder.currentRenderPass == UINT32_MAX) {
+     return;
+@@ -979,7 +1022,7 @@ void end_color_pass() {
+ 
+ template <>
+ gx::DrawData* get_last_draw_command() {
+-  if (g_recorder.currentRenderPass >= current_render_passes().size()) {
++  if (g_stereo.active || g_recorder.currentRenderPass >= current_render_passes().size()) {
+     return nullptr;
+   }
+   auto& last = current_render_passes()[g_recorder.currentRenderPass].commands.back();
+@@ -1000,6 +1043,26 @@ Vec2<uint32_t> get_render_target_size() noexcept {
+ }
+ 
+ void set_viewport(const Viewport& cmd) noexcept {
++  if (g_stereo.active)
++    UNLIKELY {
++      if (g_stereo.route == 1) {
++        if (!g_stereo.rightViewportSet || cmd != g_stereo.rightViewport) {
++          if (r3perf::g_on) {
++            r3perf::add(r3perf::ViewportScissor, 1);
++          }
++          push_command(CommandType::SetViewport, Command::Data{.setViewport = cmd});
++          g_stereo.rightViewport = cmd;
++          g_stereo.rightViewportSet = true;
++        }
++        return;
++      }
++      if (g_stereo.route == -1) {
++        if (cmd == g_stereo.trueViewport) {
++          return;  // (the game's own again: restored when the run ends)
++        }
++        stereo_flush();
++      }
++    }
+   if (cmd != g_recorder.cachedViewport) {
+     if (r3perf::g_on) {
+       r3perf::add(r3perf::ViewportScissor, 1);
+@@ -1010,6 +1073,26 @@ void set_viewport(const Viewport& cmd) noexcept {
+ }
+ 
+ void set_scissor(const ClipRect& cmd) noexcept {
++  if (g_stereo.active)
++    UNLIKELY {
++      if (g_stereo.route == 1) {
++        if (!g_stereo.rightScissorSet || cmd != g_stereo.rightScissor) {
++          if (r3perf::g_on) {
++            r3perf::add(r3perf::ViewportScissor, 1);
++          }
++          push_command(CommandType::SetScissor, Command::Data{.setScissor = cmd});
++          g_stereo.rightScissor = cmd;
++          g_stereo.rightScissorSet = true;
++        }
++        return;
++      }
++      if (g_stereo.route == -1) {
++        if (cmd == g_stereo.trueScissor) {
++          return;
++        }
++        stereo_flush();
++      }
++    }
+   if (cmd != g_recorder.cachedScissor) {
+     if (r3perf::g_on) {
+       r3perf::add(r3perf::ViewportScissor, 1);
+@@ -1652,3 +1735,54 @@ void pop_debug_group() {
+   aurora::gfx::g_recorder.debugGroupStack.pop_back();
+ #endif
+ }
++
++namespace aurora::gfx {
++bool stereo_batch_enabled() noexcept {
++  static const bool on = [] {
++    const char* e = std::getenv("R2_PERF_STEREO_BATCH");
++    return e != nullptr && *e == '1';
++  }();
++  return on;
++}
++
++void stereo_route(int eye) noexcept {
++  if (eye >= 0 && !g_stereo.active) {
++    g_stereo.active = true;
++    g_stereo.right.clear();
++    g_stereo.rightHasDraws = false;
++    g_stereo.rightViewportSet = g_stereo.rightScissorSet = false;
++  }
++  g_stereo.route = g_stereo.active ? eye : -1;
++}
++
++void stereo_true_state(const Viewport& viewport, const ClipRect& scissor) noexcept {
++  g_stereo.trueViewport = viewport;
++  g_stereo.trueScissor = scissor;
++}
++
++void stereo_flush() noexcept {
++  if (!g_stereo.active) {
++    return;
++  }
++  g_stereo.active = false;
++  g_stereo.route = -1;
++  if (g_recorder.currentRenderPass != UINT32_MAX && !g_stereo.right.empty()) {
++    auto& pass = current_render_passes()[g_recorder.currentRenderPass];
++    AURORA_ASSERT(!pass.sealed, "stereo run flushed into sealed render pass {}", g_recorder.currentRenderPass);
++    pass.commands.insert(pass.commands.end(), g_stereo.right.begin(), g_stereo.right.end());
++    pass.hasDraws = pass.hasDraws || g_stereo.rightHasDraws;
++    if (g_stereo.rightViewportSet) {
++      g_recorder.cachedViewport = g_stereo.rightViewport;
++    }
++    if (g_stereo.rightScissorSet) {
++      g_recorder.cachedScissor = g_stereo.rightScissor;
++    }
++  }
++  g_stereo.right.clear();
++  // the game's own viewport and scissor again, as the unbatched path leaves them after each draw
++  if (g_recorder.currentRenderPass != UINT32_MAX) {
++    set_viewport(g_stereo.trueViewport);
++    set_scissor(g_stereo.trueScissor);
++  }
++}
++} // namespace aurora::gfx
+diff --git a/lib/gfx/stereo_batch.hpp b/lib/gfx/stereo_batch.hpp
+new file mode 100644
+index 0000000..8b55696
+--- /dev/null
++++ b/lib/gfx/stereo_batch.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++// Red Three VR (R2_PERF_STEREO_BATCH=1): a run of consecutive stereo draws is recorded as all its
++// left-eye draws, then all its right-eye draws (recording.cpp). The eyes draw into disjoint halves
++// of the target, each with its own viewport and scissor, so the order inside each half is
++// unchanged; the run ends (the right eye's commands join the pass) at any other command, at a
++// viewport or scissor change, and before a pass ends.
++#include "types.hpp"
++
++namespace aurora::gfx {
++bool stereo_batch_enabled() noexcept;
++// Where push_command puts what follows: -1 the pass (ends a run), 0 a run's left eye (the pass),
++// 1 a run's right eye (held until the run ends)
++void stereo_route(int eye) noexcept;
++// The viewport and scissor the game set (the full picture), restored once the run ends
++void stereo_true_state(const Viewport& viewport, const ClipRect& scissor) noexcept;
++// Ends the run now (its right eye's commands join the pass)
++void stereo_flush() noexcept;
++} // namespace aurora::gfx
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 3172e2f..defdcbf 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1,4 +1,5 @@
+ #include "../r3_perf.hpp"
++#include "../gfx/stereo_batch.hpp"
+ #include "command_processor.hpp"
+ 
+ #include "../gfx/pipeline_cache.hpp"
+@@ -1425,10 +1426,18 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+   const auto viewport = g_gxState.renderViewport;
+   const auto scissor = g_gxState.renderScissor;
+   const float half = viewport.width * 0.5f;
++  // R2_PERF_STEREO_BATCH: the right eye's commands wait until the run of stereo draws ends
++  const bool batch = gfx::stereo_batch_enabled();
++  if (batch) {
++    gfx::stereo_true_state(viewport, scissor);
++  }
+   for (int eye = 0; eye < 2; ++eye) {
+     if (eyeOnly && eye != gs.vrEyeOnly - 1) {
+       continue;
+     }
++    if (batch) {
++      gfx::stereo_route(eye);
++    }
+     g_gxState.currentEye = eye;
+     auto v = viewport;
+     v.left = viewport.left + half * static_cast<float>(eye);
+@@ -1443,6 +1452,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+     push_gx_draw_one(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+   }
+   g_gxState.currentEye = -1;
++  if (batch) {
++    gfx::stereo_route(-1);
++  }
+   set_render_viewport(viewport);
+   set_render_scissor(scissor);
+   g_gxState.dirty |= DirtyUniform;
+-- 
+2.43.0
+

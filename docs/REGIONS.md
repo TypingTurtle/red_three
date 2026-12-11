@@ -268,23 +268,7 @@ How the runtime tells releases apart:
   setting below. The region in messages, the codes file (`codes_<ID>.ini`: codes are written for
   one release's addresses), Dolphin's region folders (`GC/EUR`) and the RecompLauncher profile
   (`<build>/recomplauncher.json`, with the disc's ID and the language row) follow `R2_GAME`.
-- Every release's build checks the same GitHub releases (`game.h`: `updateRepo`; not on Android,
-  where only the USA build checks) and installs only its own release's download, by its exact
-  name, checked against that name's line in `SHA256SUMS.txt`. A release without this build's file
-  (a USA-only fix, say) is no update for it: the menu says the release has no download for this
-  build's disc release and offers the release page. The download names
-  (`src/runtime/update_asset.h`, `tools/make_release_win.ps1`, `tools/make_appimage.sh`): USA `RedThree-windows-x64.zip`, `RedThree-x86_64.AppImage`; another
-  release `RedThree-GLRP64-WindowsPC.zip`, `RedThree-GLRP64-linux.AppImage`. Only the USA files end
-  in `-windows-x64.zip` / `-x86_64.AppImage`, because the USA updater of 0.3.1 and before takes the
-  last asset ending that way; the updater since 0.3.2 takes its own file by its exact name and
-  nothing else. The other names also leave out the words RecompLauncher scores as Windows or as a
-  64-bit PC (`windows`, `win64`, `pc`, `x64`, `amd64`, ...), so the launcher always ranks the USA
-  file first and never updates a USA copy to another release's build. The launcher has no way to
-  take another release's file for a folder, so another release's `recomplauncher.json` names no
-  `repo`: the launcher is then never sure such a folder is Red Three and leaves the choice to the
-  player, who should keep it untracked (a folder matched to Red Three by hand would be updated to
-  the USA build). Such a copy gets its updates from the in-game updater when started on its own
-  (the launcher turns the in-game updater off) or from the release page.
+- Another release has no updater: the releases published are USA builds.
 - Hooks added after the other releases were mapped: `DitherStage` (the sky's dither, the
   `game_dither` setting), USA `0x7F3B5674`, Europe `0x7F3B5898`, Japan `0x7F3B5980`. Its other
   addresses were read from each release's generated code (functions.txt and the recompiled

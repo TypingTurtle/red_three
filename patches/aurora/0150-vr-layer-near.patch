@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 21:00:00 -0600
+Subject: [PATCH] VR: R2_VR_LAYER_NEAR=1: nothing drawn on a VR layer is cut by
+ the near plane (the turret's aim reticle drawn as half a ring)
+
+---
+ lib/gx/shader.cpp      |  6 ++++++
+ lib/gx/shader_info.cpp | 26 +++++++++++++++++++++++++-
+ lib/gx/uber.cpp        |  3 +++
+ 3 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -1075,6 +1075,12 @@
+   // Viewport depth range (see depth_range in shader_info.cpp): applied to vertices inside the
+   // projection's near/far planes and saturated like the hardware's 24-bit depth; vertices outside
+   // keep their clip-space z and are clipped.
++  // Red Three (R2_VR_LAYER_NEAR, shader_info.cpp draw_depth_range): depth_range.z, when set, is
++  // the most z / w a vertex of a draw on a VR layer may have (0 for every other draw: nothing).
++  vtxXfrAttrsPre +=
++      "\n    if (ubuf.depth_range.z > 0.0 && out.pos.w > 0.0) {"
++      "\n        out.pos.z = min(out.pos.z, out.pos.w * ubuf.depth_range.z);"
++      "\n    }";
+   vtxXfrAttrsPre +=
+       "\n    if (out.pos.z >= 0.0 && out.pos.z <= out.pos.w) {"
+       "\n        out.pos.z = clamp(out.pos.w * ubuf.depth_range.x + out.pos.z * ubuf.depth_range.y, 0.0, out.pos.w);"
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -7,6 +7,7 @@
+ #include <atomic>
+ #include <cmath>
+ #include <cstddef>
++#include <cstdlib>
+ 
+ #include <tracy/Tracy.hpp>
+ 
+@@ -643,7 +644,30 @@
+ static Vec4<f32> draw_depth_range() noexcept {
+   const auto& vp = g_gxState.logicalViewport;
+   const f32 range = vp.zfar - vp.znear;
+-  return Vec4<f32>{UseReversedZ ? 1.f - vp.zfar : vp.znear, range, 0.f, 0.f};
++  // R2_VR_LAYER_NEAR=1 (Red Three): nothing drawn on a VR layer is cut by the near plane. A layer
++  // draw's clip z is its own depth times the distance of the layer's center along the eye's
++  // forward axis, while w is each point's own distance along it (vr_layer_projection). 2D lying on
++  // the near plane (the aim reticles, most of the HUD) so comes out at z / w = 0.9999 dist / w:
++  // past the near plane, and clipped, wherever the point is nearer than the center - on the sight
++  // plane, which is square to the seat and not turned with the head, the half on the side the head
++  // turned away from, cut along a line through the plane's center, where a gun turret's aim
++  // reticle is drawn (the tester's Dec 8 turret captures: half a ring, the half this predicts in
++  // seven of seven pictures). The third component, when set, is the most z / w a vertex may have:
++  // the vertex shader lowers z to it (shader.cpp, uber.cpp), so such 2D lies a hair inside the
++  // near plane all over the layer. Every depth below that is exactly what it was, so 2D that
++  // carries a depth of its own on a layer (engine glows, markings on targets, the flight reticle)
++  // is hidden by the scene and ordered as before. Only for a draw on a layer (the condition of
++  // draw_projection), with reversed z (near is z = w); otherwise 0: the shader does nothing.
++  static const bool layerNear = [] {
++    const char* v = std::getenv("R2_VR_LAYER_NEAR");
++    return v != nullptr && *v == '1';
++  }();
++  f32 nearCap = 0.f;
++  if (layerNear && UseReversedZ && g_gxState.currentEye >= 0 && g_gxState.vrMode == VrModePlay &&
++      g_gxState.vrLayer != VrLayerEye) {
++    nearCap = 0.9999f;
++  }
++  return Vec4<f32>{UseReversedZ ? 1.f - vp.zfar : vp.znear, range, nearCap, 0.f};
+ }
+ 
+ static Fog draw_fog() noexcept {
+diff --git a/lib/gx/uber.cpp b/lib/gx/uber.cpp
+--- a/lib/gx/uber.cpp
++++ b/lib/gx/uber.cpp
+@@ -355,6 +355,9 @@
+     @builtin(vertex_index) vidx: u32%VTX_IN%
+ ) -> VertexOutput {
+     var out: VertexOutput;%VTX_PRE%
++    if (ubuf.depth_range.z > 0.0 && out.pos.w > 0.0) { // (Red Three, R2_VR_LAYER_NEAR: shader_info.cpp)
++        out.pos.z = min(out.pos.z, out.pos.w * ubuf.depth_range.z);
++    }
+     if (out.pos.z >= 0.0 && out.pos.z <= out.pos.w) {
+         out.pos.z = clamp(out.pos.w * ubuf.depth_range.x + out.pos.z * ubuf.depth_range.y, 0.0, out.pos.w);
+     }
+-- 
+2.43.0
+

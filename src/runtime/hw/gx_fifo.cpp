@@ -22,6 +22,8 @@
 
 #include "../runtime.h"
 
+#include "../../../extern/aurora/lib/r3_perf.hpp"
+
 namespace rt {
 namespace {
 
@@ -571,11 +573,20 @@ void cpRunLocal() {
         if (s_cpRp >= s_cpEnd + 32) s_cpRp = s_cpBase;
     }
     size_t pos = 0;
-    while (pos < s_cmd.size()) {
-        const size_t len = cmdLength(&s_cmd[pos], s_cmd.size() - pos);
-        if (!len || pos + len > s_cmd.size()) break;
-        execute(&s_cmd[pos], len, 0);
-        pos += len;
+    {
+        // R2_PERF_SPLIT: the bridge's share of the game thread (nested runs are inside the outer one)
+        static int depth = 0;
+        const bool timed = aurora::r3perf::g_on && depth == 0 && pos < s_cmd.size();
+        const u64 t0 = timed ? aurora::r3perf::now_ns() : 0;
+        depth++;
+        while (pos < s_cmd.size()) {
+            const size_t len = cmdLength(&s_cmd[pos], s_cmd.size() - pos);
+            if (!len || pos + len > s_cmd.size()) break;
+            execute(&s_cmd[pos], len, 0);
+            pos += len;
+        }
+        depth--;
+        if (timed) aurora::r3perf::add(aurora::r3perf::GameExecNs, aurora::r3perf::now_ns() - t0);
     }
     s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(pos));
     if (gpMailing()) gpPost(MAIL_CPIRQ);

@@ -1,0 +1,253 @@
+Co-op on two monitors (Red Three, docs/TWO_MONITOR_COOP_DESIGN.md stage 4, out of play): two small additions on top of
+patches 0156 and 0157, which stay as they are.
+1. The F1 menu on both displays: aurora::coop::set_mirror_menu(true) gives the mirror target (the second window) the
+frame's ImGui draw data too, drawn over its picture after the main window's present was submitted, scaled evenly to the
+main window's shape and centered (imgui::render_fitted: the display is widened to the target's shape around the main
+window's, so the backend's viewport is exactly the target's size and its scissors land on the menu). The runtime sets it
+only while the menu is open and the second window shows a player.
+Only when the second window's surface took the main format (the one ImGui's pipeline was made for; it is asked for
+first): in another the menu stays on the main window - a pipeline of the wrong format is a validation error, fatal here.
+2. Out of play the second window shows the picture exactly as the main window shows it: fitted at the shape of the main
+window's own viewport for it (the same picture, the same shape), not at a shape worked out again from the source. Each
+change of what the second window shows (player 2's band, or the picture and the shape it is fitted at) is logged (the
+first 60), so a run's log tells which one each display got.
+Off (set_mirror_menu never called, no mirror target): nothing changes - one atomic load when a mirror target exists.
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index 68e5c6b..eba9560 100755
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -136,6 +136,11 @@ void set_mirror_target(uint64_t id) noexcept;
+ // a mirror target the band is shown nowhere (frame dumps only). Off (the default): patch 0152's rule,
+ // the main window shows the band - VR two-player is unchanged.
+ void set_band_away(bool away) noexcept;
++// Two monitors (patch 0158, stage 4): while set, the frame's ImGui draw data (the F1 menu, its toasts)
++// is drawn on the mirror target too, over its picture: scaled evenly to the main window's shape and
++// centered, as the picture is fitted there. The runtime sets it while the menu is open and the second
++// window shows a player. Off (the default): ImGui on the main window only, as before.
++void set_mirror_menu(bool on) noexcept;
+ // The present budget of patch 0154 (vr::set_window_pacing), for this target alone: its own budget at
+ // its own display's refresh, its own hidden flag and counts. The main window keeps vr::set_window_pacing.
+ void set_target_pacing(uint64_t id, const vr::WindowPacing& pacing) noexcept;
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+index 354a6df..2f40405 100755
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -154,6 +154,7 @@ PresentTargetId g_nextId = 1;
+ std::atomic g_xfbTarget = InvalidPresentTarget;
+ std::atomic g_mirrorTarget = InvalidPresentTarget;  // (Red Three, patch 0156: coop::set_mirror_target)
+ std::atomic_bool g_bandAway = false;                 // (Red Three, patch 0157: coop::set_band_away)
++std::atomic_bool g_mirrorMenu = false;               // (Red Three, patch 0158: coop::set_mirror_menu)
+ 
+ std::shared_ptr<present::TargetState> find_target(PresentTargetId id) {
+   std::lock_guard lock{g_targetsMutex};
+@@ -386,6 +387,7 @@ namespace present {
+ 
+ PresentTargetId mirror_target() noexcept { return g_mirrorTarget.load(std::memory_order_acquire); }
+ bool band_away() noexcept { return g_bandAway.load(std::memory_order_acquire); }
++bool mirror_menu() noexcept { return g_mirrorMenu.load(std::memory_order_acquire); }
+ 
+ bool is_sdl_xfb() noexcept {
+   const auto target = find_target(xfb_target());
+@@ -537,7 +539,9 @@ void submit(const Request& request) {
+   }
+   pass.End();
+ 
+-  if (request.primary && request.imguiDrawData) {
++  // (patch 0158: also a mirror request with the F1 menu - presents run one after the other, the main window's
++  // first; only in the format ImGui's pipeline was made for: another is a validation error, fatal here)
++  if ((request.primary || (request.imguiFitted && snapshot.format == color_format())) && request.imguiDrawData) {
+     const wgpu::RenderPassColorAttachment imguiAttachment{
+         .view = view,
+         .loadOp = wgpu::LoadOp::Load,
+@@ -552,7 +556,11 @@ void submit(const Request& request) {
+     const auto imguiPass = encoder.BeginRenderPass(&imguiPassDesc);
+     imguiPass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
+     imguiPass.SetScissorRect(0, 0, width, height);
+-    imgui::render(imguiPass, request.imguiDrawData);
++    if (request.imguiFitted) {
++      imgui::render_fitted(imguiPass, request.imguiDrawData, width, height);
++    } else {
++      imgui::render(imguiPass, request.imguiDrawData);
++    }
+     imguiPass.End();
+   }
+ 
+@@ -808,6 +816,13 @@ void set_band_away(bool away) noexcept {
+                                            : "the main window's picture in a frame that drew it (patch 0152)");
+ }
+ 
++void set_mirror_menu(bool on) noexcept {
++  if (gfx::g_mirrorMenu.exchange(on, std::memory_order_acq_rel) != on) {
++    CoopLog.info("the F1 menu: {}", on ? "on the second window too (patch 0158: fitted at the main window's shape)"
++                                       : "on the main window only");
++  }
++}
++
+ void set_target_pacing(uint64_t id, const vr::WindowPacing& pacing) noexcept {
+   const auto target = gfx::find_target(id);
+   if (!target) {
+diff --git a/lib/gfx/present_target.hpp b/lib/gfx/present_target.hpp
+index 5b8081c..1b796d5 100755
+--- a/lib/gfx/present_target.hpp
++++ b/lib/gfx/present_target.hpp
+@@ -32,6 +32,9 @@ struct Request {
+   bool rmlOverlay = false;
+   bool primary = false;
+   imgui::DrawData imguiDrawData;
++  // Red Three, two monitors (patch 0158): imguiDrawData (the F1 menu) is drawn on this target too, not
++  // the main window: fitted at the main window's shape (imgui::render_fitted)
++  bool imguiFitted = false;
+ };
+ 
+ TargetSnapshot snapshot(PresentTargetId id, bool primary = false);
+@@ -45,6 +48,8 @@ bool replace_xfb_surface(const AuroraSurfaceDesc& desc);
+ PresentTargetId mirror_target() noexcept;
+ // Red Three, two monitors (patch 0157): player 2's band is not the main window's picture (coop::set_band_away)
+ bool band_away() noexcept;
++// Red Three, two monitors (patch 0158): the mirror target gets the frame's ImGui draw data too (coop::set_mirror_menu)
++bool mirror_menu() noexcept;
+ bool is_sdl_xfb() noexcept;
+ // Rebinds the primary SDL target's surface after it was released or lost.
+ bool ensure_sdl_target();
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index d672282..e21cad1 100755
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -860,6 +860,7 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   const auto mirrorId = present::mirror_target();
+   webgpu::TextureWithSampler mirrorSource;
+   float mirrorScaleX = scaleX, mirrorScaleY = scaleY;
++  bool mirrorBand = false;  // (patch 0158: the second window shows player 2's band this frame)
+   if (mirrorId != InvalidPresentTarget) [[unlikely]] {
+     mirrorSource = source;
+     // (patch 0157: a frame that drew player 2's band, with the band away, gives the mirror target the
+@@ -868,6 +869,7 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+       mirrorSource = g_band;
+       mirrorScaleX = 1.f;
+       mirrorScaleY = 1.f;
++      mirrorBand = true;
+     }
+   }
+   // Red Three (GX_AURORA_SET_PRESENT_ASPECT): a frame wider than the aspect asked for is squeezed
+@@ -892,6 +894,11 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+     request.viewport.left = std::floor(std::clamp(left, 0.f, std::max(0.f, width - request.viewport.width)));
+   }
+   request.primary = true;
++  // (patch 0158: the F1 menu on the second window too, coop::set_mirror_menu)
++  imgui::DrawData mirrorMenu;
++  if (mirrorId != InvalidPresentTarget && present::mirror_menu()) [[unlikely]] {
++    mirrorMenu = drawData;
++  }
+   request.imguiDrawData = std::move(drawData);
+   request.rmlBindGroup = std::move(rmlBindGroup);
+   request.rmlOverlay = rmlOverlay;
+@@ -900,8 +907,43 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   // it is the main window's own target or was already given a present this frame (present_to).
+   if (mirrorId != InvalidPresentTarget && mirrorId != efb.xfb.id && mirrorSource.view) [[unlikely]] {
+     const bool taken = std::ranges::any_of(frame.presents, [&](const auto& r) { return r.target.id == mirrorId; });
++    // (patch 0158, two monitors: out of play the second window shows the picture exactly as the main
++    // window shows it - fitted at the shape of the main window's own viewport for it, not a shape worked
++    // out again from the source; each change of what the second window shows is logged)
++    const auto shownAt = frame.presents.back().viewport;  // (the main window's request, pushed above)
++    float fittedAt = 0.f;
++    if (!mirrorBand && shownAt.width >= 1.f && shownAt.height >= 1.f && mirrorSource.size.width != 0 &&
++        mirrorSource.size.height != 0) {
++      const float shown = shownAt.width / shownAt.height;
++      const float own = static_cast<float>(mirrorSource.size.width) * mirrorScaleX /
++                        (static_cast<float>(mirrorSource.size.height) * mirrorScaleY);
++      if (own > 0.f && std::abs(own / shown - 1.f) > 0.005f) {
++        mirrorScaleX *= shown / own;
++      }
++      fittedAt = shown;
++    }
++    {
++      static int s_lastShows = -1, s_logs = 0;
++      static float s_lastAt = 0.f;
++      const int shows = mirrorBand ? 1 : 0;
++      if ((shows != s_lastShows || std::abs(fittedAt - s_lastAt) > 0.005f) && s_logs < 60) {
++        ++s_logs;
++        if (mirrorBand) {
++          Log.info("two monitors: the second window shows player 2's band ({}x{}, as drawn)", mirrorSource.size.width,
++                   mirrorSource.size.height);
++        } else {
++          Log.info("two monitors: the second window shows the main window's picture (source {}x{}), fitted at the main "
++                   "window's shape {:.4f} (its viewport {:.0f}x{:.0f})",
++                   mirrorSource.size.width, mirrorSource.size.height, fittedAt, shownAt.width, shownAt.height);
++        }
++      }
++      s_lastShows = shows;
++      s_lastAt = fittedAt;
++    }
+     if (auto target = present::snapshot(mirrorId); !taken && target.state) {
+       auto mirror = record_present(std::move(target), std::move(mirrorSource), true, mirrorScaleY, mirrorScaleX);
++      mirror.imguiDrawData = std::move(mirrorMenu);
++      mirror.imguiFitted = static_cast<bool>(mirror.imguiDrawData);
+       g_mirrorPresented = mirror.source.texture;
+       frame.presents.push_back(std::move(mirror));
+     }
+diff --git a/lib/imgui.cpp b/lib/imgui.cpp
+index 3c1cd03..a31ba8f 100755
+--- a/lib/imgui.cpp
++++ b/lib/imgui.cpp
+@@ -271,6 +271,36 @@ void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexc
+   }
+ }
+ 
++// Red Three, co-op on two monitors (patch 0158; imgui.hpp): the main window's display (DisplayPos,
++// DisplaySize) scaled evenly by k to fit width x height and centered - the display is widened (or
++// made taller) to the target's shape around it, so the backend's viewport (DisplaySize x
++// FramebufferScale) is the target's whole size, never more, and its scissors (clip - DisplayPos) x k
++// land where the menu is drawn. The draw lists stay shared (read only).
++void render_fitted(const wgpu::RenderPassEncoder& pass, const DrawData& drawData, uint32_t width,
++                   uint32_t height) noexcept {
++  ZoneScoped;
++  if (g_useSdlRenderer || !drawData.m_impl || width < 16 || height < 16) {
++    return;
++  }
++  ImDrawData data = drawData.m_impl->drawData;
++  if (data.CmdListsCount == 0 || data.DisplaySize.x < 1.f || data.DisplaySize.y < 1.f) {
++    return;
++  }
++  const float k = std::min(static_cast<float>(width) / data.DisplaySize.x, static_cast<float>(height) / data.DisplaySize.y);
++  if (!(k > 0.f)) {
++    return;
++  }
++  const ImVec2 size{static_cast<float>(width) / k, static_cast<float>(height) / k};
++  data.DisplayPos = ImVec2(data.DisplayPos.x - (size.x - data.DisplaySize.x) * 0.5f,
++                           data.DisplayPos.y - (size.y - data.DisplaySize.y) * 0.5f);
++  data.DisplaySize = size;
++  data.FramebufferScale = ImVec2(k, k);
++  std::lock_guard lock{g_rendererMutex};
++  pass.PushDebugGroup("Aurora: Dear Imgui (second window)");
++  ImGui_ImplWGPU_RenderDrawData(&data, pass.Get());
++  pass.PopDebugGroup();
++}
++
+ bool render_to_texture(const wgpu::CommandEncoder& encoder, const DrawData& drawData, wgpu::Texture& target,
+                        uint32_t& width, uint32_t& height) noexcept {
+   ZoneScoped;
+diff --git a/lib/imgui.hpp b/lib/imgui.hpp
+index 7303b20..0bc899b 100755
+--- a/lib/imgui.hpp
++++ b/lib/imgui.hpp
+@@ -34,6 +34,8 @@ private:
+   friend void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexcept;
+   friend bool render_to_texture(const wgpu::CommandEncoder& encoder, const DrawData& drawData,
+                                 wgpu::Texture& target, uint32_t& width, uint32_t& height) noexcept;
++  friend void render_fitted(const wgpu::RenderPassEncoder& pass, const DrawData& drawData, uint32_t width,
++                            uint32_t height) noexcept;
+ };
+ 
+ bool is_initialized() noexcept;
+@@ -52,4 +54,10 @@ void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexc
+ // either way), cleared to transparent first. false: nothing drawn (the SDL renderer, no draw data).
+ bool render_to_texture(const wgpu::CommandEncoder& encoder, const DrawData& drawData, wgpu::Texture& target,
+                        uint32_t& width, uint32_t& height) noexcept;
++// Red Three, co-op on two monitors (patch 0158): the frame's draw data (the F1 menu) drawn into a pass of
++// another present target, width x height pixels, at the main window's shape: scaled evenly and
++// centered, as the picture is fitted there. Call it after the main window's present was submitted:
++// the backend writes its projection with a queue write, so the main window's draw keeps its own.
++void render_fitted(const wgpu::RenderPassEncoder& pass, const DrawData& drawData, uint32_t width,
++                   uint32_t height) noexcept;
+ } // namespace aurora::imgui

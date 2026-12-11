@@ -37,11 +37,13 @@ using settings::kHotasButtonCount;
 using settings::kHotasNone;
 
 std::atomic<int> s_frameDumpPresses{0};  // the stick's frame dump button presses not yet taken
+std::atomic<int> s_recenterPresses{0};   // the stick's VR recenter button presses not yet taken
 constexpr u16 kButtonBits[kHotasButtonCount] = {PAD_BUTTON_A,     PAD_BUTTON_B,    PAD_BUTTON_X,    PAD_BUTTON_Y,
                                                 PAD_TRIGGER_Z,    PAD_TRIGGER_L,   PAD_TRIGGER_R,   PAD_BUTTON_START,
                                                 PAD_BUTTON_UP,    PAD_BUTTON_DOWN, PAD_BUTTON_LEFT, PAD_BUTTON_RIGHT,
                                                 0 /* HbFrameDump: no GameCube button */,
-                                                0, 0, 0, 0 /* HbCUp..HbCRight: the C-stick, below */};
+                                                0, 0, 0, 0 /* HbCUp..HbCRight: the C-stick, below */,
+                                                0 /* HbVrRecenter: no GameCube button */};
 
 // the settings as the menu left them (copied on its thread: configure)
 struct Wanted {
@@ -63,7 +65,7 @@ Wanted fromSettings() {
     Wanted w;
     w.enabled = st.hotas;
     w.device = st.hotasDevice;
-    w.port = std::clamp(st.hotasPort, 1, 2) - 1;  // (player 1 or player 2: the two players' ports)
+    w.port = std::clamp(st.hotasPort, 1, 4) - 1;
     w.pitch = st.hotasPitch;
     w.roll = st.hotasRoll;
     w.yaw = st.hotasYaw;
@@ -508,6 +510,13 @@ void read() {
         if (down && !was) s_frameDumpPresses.fetch_add(1);
         was = down;
     }
+    // the stick's VR recenter button (a playtest: reset the seated position without the keyboard), as above
+    {
+        static bool was = false;
+        const bool down = m.buttons[settings::HbVrRecenter] >= 0 && SDL_GetJoystickButton(s.joy, m.buttons[settings::HbVrRecenter]);
+        if (down && !was) s_recenterPresses.fetch_add(1);
+        was = down;
+    }
     // the hat as the C-stick (hotas_hat=cstick, a playtest: the C-stick on the HOTAS): pushed all the way,
     // diagonals both ways; over a C-stick axis or buttons
     if (w.hatCStick && SDL_GetNumJoystickHats(s.joy) > 0) {
@@ -635,17 +644,19 @@ u32 apply(PADStatus* ports, bool joy) {
     return raw;
 }
 
-bool takeFrameDumpPress() {
-    int n = s_frameDumpPresses.load();
-    while (n > 0 && !s_frameDumpPresses.compare_exchange_weak(n, n - 1)) {}
+static bool takePress(std::atomic<int>& presses) {
+    int n = presses.load();
+    while (n > 0 && !presses.compare_exchange_weak(n, n - 1)) {}
     return n > 0;
 }
+bool takeFrameDumpPress() { return takePress(s_frameDumpPresses); }
+bool takeRecenterPress() { return takePress(s_recenterPresses); }
 
 std::string deviceName() { return s.joy ? s.name : std::string(); }
 
 std::string heldFor(u16 gc) {
     if (!s.joy || !s.have || !s.want.enabled) return {};
-    static const char* const kNames[kHotasButtonCount] = {"A", "B", "X", "Y", "Z", "L", "R", "START", "UP", "DOWN", "LEFT", "RIGHT", "F10", "C-UP", "C-DOWN", "C-LEFT", "C-RIGHT"};
+    static const char* const kNames[kHotasButtonCount] = {"A", "B", "X", "Y", "Z", "L", "R", "START", "UP", "DOWN", "LEFT", "RIGHT", "F10", "C-UP", "C-DOWN", "C-LEFT", "C-RIGHT", "RECENTER"};
     std::string out;
     for (int b = 0; b < kHotasButtonCount; b++)
         if ((gc & kButtonBits[b]) && (s.buttons & kButtonBits[b])) {

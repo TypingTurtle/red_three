@@ -1,0 +1,157 @@
+From 77c83dc924c79a53710e13d289af3af615f42e26 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 18:11:20 -0600
+Subject: [PATCH] VR: AuroraSetStereoPathOverride - R2_STEREO_CHECK picks the
+ stereo path between frames
+
+For the runtime's one-process check of R2_PERF_STEREO (R2_STEREO_CHECK, debugging only): the same
+frame is rendered with the batch, the right eye's uniform from the left's and the merging all off,
+then as R2_PERF_STEREO=1, and the eyes compared. The three switches were read once from the
+environment; now each is the environment's value unless the runtime overrides it (-1 as the
+environment says, the default; 0 all off; 1 as R2_PERF_STEREO=1, each one's own 0 or 1 still
+counting). Set between frames with the FIFO drained. Without the check nothing changes: one relaxed
+atomic load per switch query.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ERVae4pH64wePKXQTKnMSf
+---
+ include/dolphin/gx/GXAurora.h |  8 ++++++++
+ lib/dolphin/gx/GXAurora.cpp   |  6 ++++++
+ lib/gfx/recording.cpp         | 31 ++++++++++++++++++++++++++++---
+ lib/gfx/stereo_batch.hpp      |  8 ++++++++
+ lib/gx/command_processor.cpp  |  3 ++-
+ 5 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 617d494..8e6b046 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -406,6 +406,14 @@ void AuroraGXSync(void);
+  */
+ void AuroraSetDrawsBlocking(bool blocking);
+ 
++/**
++ * Red Three VR, debugging (R2_STEREO_CHECK): which way stereo draws are recorded from the next
++ * command on. -1: as the environment says (R2_PERF_STEREO and its three switches; the default);
++ * 0: the old path (R2_PERF_STEREO_BATCH, _UNIFORM and _MERGE all off); 1: as R2_PERF_STEREO=1 (each
++ * switch's own 0 or 1 still counts). Waits for the FIFO to drain first: call it between frames.
++ */
++void AuroraSetStereoPathOverride(int mode);
++
+ /**
+  * Sets the actual render viewport in native framebuffer coordinates.
+  * Overrides the automatically scaled values set by the logical GXSetViewport.
+diff --git a/lib/dolphin/gx/GXAurora.cpp b/lib/dolphin/gx/GXAurora.cpp
+index 8a924fb..24e3052 100644
+--- a/lib/dolphin/gx/GXAurora.cpp
++++ b/lib/dolphin/gx/GXAurora.cpp
+@@ -8,6 +8,7 @@
+ #include "../../window.hpp"
+ 
+ #include "../../gfx/readback/readback.hpp"
++#include "../../gfx/stereo_batch.hpp"
+ #include "../../gx/fifo.hpp"
+ #include "../../gx/readback.hpp"
+ #include "../../gx/uber.hpp"
+@@ -97,6 +98,11 @@ void AuroraGXSync() {
+   aurora::gx::fifo::drain();
+ }
+ 
++void AuroraSetStereoPathOverride(int mode) {
++  aurora::gx::fifo::drain();
++  aurora::gfx::set_stereo_path_override(mode);
++}
++
+ void AuroraSetDrawsBlocking(bool blocking) {
+   GX_WRITE_AURORA(GX_AURORA_SET_DRAWS_BLOCKING);
+   GX_WRITE_U8(blocking);
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 1c8c2e2..2600b89 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -2,6 +2,8 @@
+ #include "recording.hpp"
+ #include "stereo_batch.hpp"
+ 
++#include <atomic>
++
+ #include "encoding.hpp"
+ #include "frame.hpp"
+ #include "lru_cache.hpp"
+@@ -1747,14 +1749,37 @@ bool stereo_switch(const char* name) noexcept {
+   return all != nullptr && *all == '1';
+ }
+ 
++// R2_STEREO_CHECK (Red Three, debugging): the runtime renders the same frame with the three
++// switches off and on in one process and compares the eyes; AuroraSetStereoPathOverride picks the
++// path between frames. -1: as the environment says (the default, and always without the check).
++static std::atomic<int> sStereoPathOverride{-1};
++
++bool stereo_switch_fast(const char* name) noexcept {
++  if (const char* e = std::getenv(name); e != nullptr && *e != '\0') {
++    return *e == '1';
++  }
++  return true;
++}
++
++bool stereo_pick(bool envOn, bool fastOn) noexcept {
++  const int o = sStereoPathOverride.load(std::memory_order_relaxed);
++  return o < 0 ? envOn : o == 0 ? false : fastOn;
++}
++
++void set_stereo_path_override(int mode) noexcept {
++  sStereoPathOverride.store(mode < 0 ? -1 : mode == 0 ? 0 : 1, std::memory_order_relaxed);
++}
++
+ bool stereo_batch_enabled() noexcept {
+   static const bool on = stereo_switch("R2_PERF_STEREO_BATCH");
+-  return on;
++  static const bool fast = stereo_switch_fast("R2_PERF_STEREO_BATCH");
++  return stereo_pick(on, fast);
+ }
+ 
+ bool stereo_merge_enabled() noexcept {
+-  static const bool on = stereo_batch_enabled() && stereo_switch("R2_PERF_STEREO_MERGE");
+-  return on;
++  static const bool on = stereo_switch("R2_PERF_STEREO_BATCH") && stereo_switch("R2_PERF_STEREO_MERGE");
++  static const bool fast = stereo_switch_fast("R2_PERF_STEREO_BATCH") && stereo_switch_fast("R2_PERF_STEREO_MERGE");
++  return stereo_pick(on, fast);
+ }
+ 
+ gx::DrawData* stereo_last_right_draw() noexcept {
+diff --git a/lib/gfx/stereo_batch.hpp b/lib/gfx/stereo_batch.hpp
+index d210041..3fd1060 100644
+--- a/lib/gfx/stereo_batch.hpp
++++ b/lib/gfx/stereo_batch.hpp
+@@ -15,6 +15,14 @@ namespace aurora::gfx {
+ // together (off by default); each one's own switch (R2_PERF_STEREO_BATCH, _UNIFORM, _MERGE = 0 or
+ // 1) overrides it, for bisecting
+ bool stereo_switch(const char* name) noexcept;
++// The same switch as R2_PERF_STEREO=1 would leave it (its own 0 or 1 if set, otherwise on)
++bool stereo_switch_fast(const char* name) noexcept;
++// R2_STEREO_CHECK (AuroraSetStereoPathOverride): which of a switch's two values is in force now -
++// envOn (stereo_switch: as the environment says), off, or fastOn (stereo_switch_fast)
++bool stereo_pick(bool envOn, bool fastOn) noexcept;
++// -1 as the environment says, 0 all three off (the old path), 1 as R2_PERF_STEREO=1 (only between
++// frames, with the FIFO drained: AuroraSetStereoPathOverride)
++void set_stereo_path_override(int mode) noexcept;
+ bool stereo_batch_enabled() noexcept;
+ // Where push_command puts what follows: -1 the pass (ends a run), 0 a run's left eye (the pass),
+ // 1 a run's right eye (held until the run ends)
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index c0b7e92..c77b6d1 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1143,7 +1143,8 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
+ // R2_PERF_STEREO_UNIFORM=1 (Red Three VR): the right eye's uniform block made from the left eye's
+ static bool stereo_uniform_reuse() noexcept {
+   static const bool on = gfx::stereo_switch("R2_PERF_STEREO_UNIFORM");
+-  return on;
++  static const bool fast = gfx::stereo_switch_fast("R2_PERF_STEREO_UNIFORM");
++  return gfx::stereo_pick(on, fast);
+ }
+ // R2_PERF_STEREO_MERGE: the previous draw went into both eyes (a run of the batch) and left the
+ // state as a draw without stereo would (no forced DirtyUniform); draw_prim decides whether the next
+-- 
+2.43.0
+

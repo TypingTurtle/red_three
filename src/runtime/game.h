@@ -104,18 +104,9 @@ inline constexpr const char* kConfigId = R2_GAME_ADDR_RELEASE;
 // its own game code (GWX), which texture packs and Dolphin's settings files are named by (a
 // Japanese build also takes a USA pack when it has none of its own: kPackFallbackId). Japan is
 // NTSC software like the USA disc: no PAL boot, and its text language comes from the disc
-// (disk.jp in the root), not from a setting.
-// Its updater follows the same GitHub releases as the USA build but takes only this release's own
-// download, by its exact name (update_asset.h: RedThree-<ID>-WindowsPC.zip,
-// RedThree-<ID>-linux.AppImage). A release without that file (a USA-only hotfix, say) is no update
-// for this build: the menu says so and offers the release page, never another release's file.
-// Android keeps no updater for these releases, as before (its update rules are the Android
-// line's: the USA Android build checks and only points to the release page).
-#if defined(__ANDROID__)
-#define R2_GAME_UPDATE_REPO nullptr
-#else
-#define R2_GAME_UPDATE_REPO "TypingTurtle/red_three"
-#endif
+// (disk.jp in the root), not from a setting. No
+// updater: the releases published follow the USA build, which another release must not update
+// itself into.
 inline constexpr Profile kGame = {
     R2_GAME_ID,
 #if defined(R2_GAME_GWXJ13)
@@ -124,7 +115,7 @@ inline constexpr Profile kGame = {
     "GLR",
 #endif
     "Rebel Strike", "Star Wars: Rogue Squadron III - Rebel Strike", "Red Three", "red_three",
-    R2_GAME_UPDATE_REPO, 0,
+    nullptr, 0,
     kAddr.pagerPtr,
     kAddr.vmSlotArrayPtr, kAddr.vmSlotMapPtr, 0, kAddr.vmBase,
     kAddr.salAIBufferBase, kAddr.salLogicIsWaiting, kAddr.salLogicActive,

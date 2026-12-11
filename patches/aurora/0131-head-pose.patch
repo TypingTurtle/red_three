@@ -1,0 +1,103 @@
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 765038c..d600f96 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -221,6 +221,18 @@ extern "C" {
+ /** Sets whether subsequent draws wait for pipeline compilation. Followed by a u8 boolean. */
+ #define GX_AURORA_SET_DRAWS_BLOCKING 0x0042
+ 
++/**
++ * Head pose (Red Three VR groundwork, docs/VR_DESIGN.md): like free look, the scene's 3D draws are
++ * seen from a head that turned and moved, optionally through one eye's own frustum. Followed by:
++ *   12 f32: the rows of a 3x4 matrix M applied to view-space positions after the game's camera
++ *           (p' = M p: the inverse of the eye's pose in the camera's space, translation in the
++ *           game's units)
++ *   4 f32:  the eye's frustum, tangents of its left, right, up and down half-angles (left and down
++ *           negative, as OpenXR's XrFovf; all 0: the game's own projection)
++ * The identity with zero tangents turns it off.
++ */
++#define GX_AURORA_SET_HEAD_POSE 0x0044
++
+ /**
+  * Asynchronous readback of EFB points.
+  *
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index b1c418a..62411f4 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1685,6 +1685,24 @@ void handle_aurora(ByteReader& reader) noexcept {
+       g_gxState.pictureLines = lines;
+       g_gxState.dirty |= DirtyUniform; // (the next draw decides its scales again)
+     }
++  } else if (subCmd == GX_AURORA_SET_HEAD_POSE) {
++    std::array<float, 12> pose{};
++    std::array<float, 4> tan{};
++    for (auto& v : pose) {
++      v = reader.read<f32>();
++    }
++    for (auto& v : tan) {
++      v = reader.read<f32>();
++    }
++    const auto finite = [](float v) { return std::isfinite(v); };
++    if (std::all_of(pose.begin(), pose.end(), finite) && std::all_of(tan.begin(), tan.end(), finite) &&
++        (pose != g_gxState.headPose || tan != g_gxState.eyeTan)) {
++      constexpr std::array<float, 12> identity{1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
++      g_gxState.headPose = pose;
++      g_gxState.eyeTan = tan;
++      g_gxState.headPoseSet = pose != identity || tan != std::array<float, 4>{};
++      g_gxState.dirty |= DirtyUniform;
++    }
+   } else if (subCmd == GX_AURORA_SET_XFB_SCALE_X) {
+     const f32 scale = reader.read<f32>();
+     g_gxState.xfbScaleX = std::isfinite(scale) && scale > 0.f ? scale : 1.f;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 0c80287..5d50686 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -416,6 +416,10 @@ struct GXState {
+   // their projection carries
+   bool fillScreen = false;
+   float freeLookYaw = 0.f, freeLookPitch = 0.f;  // GX_AURORA_SET_FREE_LOOK (radians)
++  // GX_AURORA_SET_HEAD_POSE: rows of the 3x4 view-from-head matrix; the eye's frustum tangents
++  std::array<float, 12> headPose{1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
++  std::array<float, 4> eyeTan{};
++  bool headPoseSet = false;
+   float fillShiftX = 0.f, fillShiftY = 0.f;
+   // AuroraSetWidenedAspects: perspective aspects the game already widened for the target
+   std::array<float, 8> widenedAspects{};
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index 620e69c..1cba001 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -519,6 +519,31 @@ static Mat4x4<float> draw_projection() noexcept {
+     proj.m2 = mul(proj.m2);
+     proj.m3 = mul(proj.m3);
+   }
++  // Head pose (VR groundwork): the same draws seen from an eye that turned and moved with the
++  // head, through the eye's own frustum when one is given (in place of the game's field of view
++  // and of the widescreen scale; the game's depth range stays).
++  if (g_gxState.headPoseSet && g_gxState.projType != GX_ORTHOGRAPHIC && std::abs(g_gxState.proj.m0[2]) < 0.05f &&
++      std::abs(g_gxState.proj.m1[2]) < 0.05f && !copy_source_viewport(g_gxState.logicalViewport)) {
++    const auto& t = g_gxState.eyeTan; // left, right, up, down
++    if (t[1] > t[0] && t[2] > t[3]) {
++      // ndc.x = (2 x / -z - (r + l)) / (r - l), with clip.w = -z
++      proj.m0 = Vec4<float>{2.f / (t[1] - t[0]), 0.f, (t[1] + t[0]) / (t[1] - t[0]), 0.f};
++      proj.m1 = Vec4<float>{0.f, 2.f / (t[2] - t[3]), (t[2] + t[3]) / (t[2] - t[3]), 0.f};
++    }
++    const auto& h = g_gxState.headPose;
++    const Vec4<float> r0{h[0], h[1], h[2], h[3]};
++    const Vec4<float> r1{h[4], h[5], h[6], h[7]};
++    const Vec4<float> r2{h[8], h[9], h[10], h[11]};
++    const Vec4<float> r3{0.f, 0.f, 0.f, 1.f};
++    const auto mul = [&](const Vec4<float>& m) {
++      return r0 * Vec4{m[0], m[0], m[0], m[0]} + r1 * Vec4{m[1], m[1], m[1], m[1]} + r2 * Vec4{m[2], m[2], m[2], m[2]} +
++             r3 * Vec4{m[3], m[3], m[3], m[3]};
++    };
++    proj.m0 = mul(proj.m0);
++    proj.m1 = mul(proj.m1);
++    proj.m2 = mul(proj.m2);
++    proj.m3 = mul(proj.m3);
++  }
+   return proj;
+ }
+ 

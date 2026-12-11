@@ -28,8 +28,6 @@ struct Status {
     std::string error;     // Failed: what went wrong (a sentence)
     u64 got = 0, total = 0;  // Downloading: bytes
     bool canInstall = false;  // this copy can replace itself
-    bool noAsset = false;     // it could, but the release has no file for this build (update_asset.h)
-    bool noSums = false;      // it could, but the release has no SHA256SUMS.txt to check the file
 };
 Status status();
 

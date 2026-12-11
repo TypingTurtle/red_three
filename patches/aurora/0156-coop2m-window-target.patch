@@ -1,0 +1,522 @@
+Co-op on two monitors (Red Three, docs/TWO_MONITOR_COOP_DESIGN.md stage 0): a second OS window with a present target
+of its own. The runtime makes the SDL window; Aurora makes its surface (the wgpu::Instance is internal) through
+aurora::coop::create_window_target and presents to it on the render worker at each frame's end, after the main
+window (frame.cpp packet.presents: one after the other). set_mirror_target (a test): each frame's picture as the main
+window gets it is also presented to that target, resampled and fitted to its size; the main window is unchanged.
+Patch 0154's present budget, hidden flag and counts, which were the main window's only, now live once per target:
+the main window keeps vr::set_window_pacing; another target has coop::set_target_pacing / set_target_hidden /
+take_target_present_stats. coop::mirror_picture gives frameEncode the mirror's picture (dumps).
+Until a target is made and pacing is turned on nothing changes: record_xfb_present reads one atomic (no mirror), and
+each present reads its pacer's flag as 0154 did.
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index fb68a62..40a4392 100755
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -101,4 +101,41 @@ bool take_menu_wanted() noexcept;
+ void set_menu_picture(wgpu::Texture picture, uint32_t width, uint32_t height) noexcept;
+ }
+ 
+-} // namespace aurora::vr
++} // namespace aurora::vr
++
++struct SDL_Window;
++
++namespace aurora::coop {
++// Red Three, co-op on two monitors (docs/TWO_MONITOR_COOP_DESIGN.md, stage 0): a second OS window
++// with a present target of its own, on another display. The runtime makes and owns the SDL window;
++// Aurora makes the window's surface (the wgpu::Instance is Aurora's) and presents to it on the
++// render worker at each frame's end, after the main window. Nothing of it runs until a target is
++// made: no target, no change.
++//
++// A present target for an SDL window (main thread, after aurora_initialize). width x height: the
++// window's pixels (SDL_GetWindowSizeInPixels), scale its display scale. vsync false: mailbox if
++// the surface offers it, else immediate, else FIFO (as the main window with vsync off). Returns 0
++// when the surface cannot be made or does not suit the device (logged). The window must outlive
++// the target: destroy the target first.
++uint64_t create_window_target(SDL_Window* window, uint32_t width, uint32_t height, float scale, bool vsync,
++                              const char* label) noexcept;
++// Waits for the target's last present, then lets the surface go (main thread). Also ends the mirror
++// if it was this target. A size change: aurora::gfx::resize_present_target.
++void destroy_window_target(uint64_t id) noexcept;
++// The mirror (a test, stage 0): from the next frame on, each frame's picture as the main window
++// gets it (the same source, before the main window's own fitting) is also presented to this
++// target, fitted to its size (black bars where the shapes differ); the main window is unchanged.
++// 0: off.
++void set_mirror_target(uint64_t id) noexcept;
++// The present budget of patch 0154 (vr::set_window_pacing), for this target alone: its own budget at
++// its own display's refresh, its own hidden flag and counts. The main window keeps vr::set_window_pacing.
++void set_target_pacing(uint64_t id, const vr::WindowPacing& pacing) noexcept;
++void set_target_hidden(uint64_t id, bool hidden) noexcept;
++vr::WindowPresentStats take_target_present_stats(uint64_t id) noexcept;
++// Inside vr::Hooks::frameEncode: the picture this frame presents to the mirror target, exactly as
++// presented (fitted to the target, without the bars); null on other frames.
++wgpu::Texture mirror_picture() noexcept;
++namespace detail {
++void set_mirror_picture(wgpu::Texture picture) noexcept;
++}
++} // namespace aurora::coop
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index b594ee9..96f3dbb 100755
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -327,18 +327,20 @@ void end_frame() noexcept {
+ #endif
+   gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
+   // VR (vr_hooks.hpp): the picture as the window gets it, for the headset
+-  wgpu::Texture vrPicture, vrWindow;
+-  if (vr::hooks().frameEncode) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
++  wgpu::Texture vrPicture, vrWindow, coopMirror;
++  if (vr::hooks().frameEncode) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
++    coopMirror = gfx::detail::mirror_presented();  // (patch 0156: co-op on two monitors, the mirror's picture)
+     vrPicture = gfx::detail::xfb_present_source().texture;
+     vrWindow = gfx::detail::band_presented();  // (VR two-player: what the window shows)
+     if (!vrWindow) {
+       vrWindow = gfx::vr_screen::window_flat().texture;  // (patch 0153: a screen frame's flat picture)
+     }
+   }
+-  gfx::end_frame([vrPicture, vrWindow, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
++  gfx::end_frame([vrPicture, vrWindow, coopMirror, vrScreen, vrMenu = std::move(vrMenu)](wgpu::CommandEncoder& encoder,
+                                                                     std::vector<gfx::AfterSubmitCallback> callbacks) {
+     const auto& vrHooks = vr::hooks();
+     vr::detail::set_window_picture(vrWindow);
++    coop::detail::set_mirror_picture(coopMirror);
+     vr::detail::set_screen_picture(vrScreen ? gfx::vr_screen::mono() : wgpu::Texture{}, gfx::vr_screen::mono_aspect());
+     {
+       // (render thread) the texture is let go after 120 frames without a request (the menu closed)
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+index 98d355c..c542f6c 100755
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -23,6 +23,98 @@
+ #include <vector>
+ 
+ namespace aurora::gfx {
++namespace r3window {
++// Red Three, VR two-player (stage 5): the window's presents measured and paced (vr_hooks.hpp
++// set_window_pacing). The flags are set from any thread; the budget and its clock are the render
++// worker's (submit); the counts are read by take_window_present_stats under statsMutex.
++// Co-op on two monitors (patch 0156): the same state once per target - the main window's
++// (g_primary, vr::set_window_pacing) and one in each other target (coop::set_target_pacing).
++using Clock = std::chrono::steady_clock;
++constexpr double kCap = 2.0;  // presents the budget holds at most (no credit lost when the game is a little faster)
++
++bool waits(wgpu::PresentMode mode) noexcept {
++  return mode == wgpu::PresentMode::Fifo || mode == wgpu::PresentMode::FifoRelaxed;
++}
++
++struct Pacer {
++  std::atomic_bool on = false;
++  std::atomic_bool hidden = false;
++  std::atomic_bool budgetAlways = false;
++  std::atomic<float> hz = 0.f;
++  std::mutex statsMutex;
++  vr::WindowPresentStats stats;  // (under statsMutex)
++  double credit = kCap;          // (render worker)
++  Clock::time_point creditAt{}, lastPresent{};  // (render worker)
++
++  // (render worker) whether this frame's present goes ahead
++  bool admit(wgpu::PresentMode mode) noexcept {
++    if (hidden.load(std::memory_order_acquire)) {
++      std::lock_guard lock{statsMutex};
++      stats.skippedHidden++;
++      return false;
++    }
++    const float rate = hz.load(std::memory_order_acquire);
++    if (!(rate > 1.f) || !(waits(mode) || budgetAlways.load(std::memory_order_acquire))) {
++      return true;
++    }
++    const auto now = Clock::now();
++    if (creditAt.time_since_epoch().count() != 0) {
++      credit = std::min(kCap, credit + std::chrono::duration<double>(now - creditAt).count() * double(rate));
++    }
++    creditAt = now;
++    if (credit < 1.0) {
++      std::lock_guard lock{statsMutex};
++      stats.skippedBudget++;
++      return false;
++    }
++    credit -= 1.0;
++    return true;
++  }
++
++  vr::WindowPresentStats take() noexcept {
++    std::lock_guard lock{statsMutex};
++    const vr::WindowPresentStats out = stats;
++    stats = vr::WindowPresentStats{};
++    return out;
++  }
++};
++Pacer g_primary;  // the main window's (vr::set_window_pacing)
++
++// (render worker) the outcome of an admitted present, counted when submit returns
++struct Note {
++  Pacer* pacer = nullptr;
++  bool presented = false;
++  wgpu::PresentMode mode = wgpu::PresentMode::Undefined;
++  Clock::time_point t0{};
++  ~Note() {
++    if (!pacer) {
++      return;
++    }
++    auto& p = *pacer;
++    const auto now = Clock::now();
++    std::lock_guard lock{p.statsMutex};
++    if (!presented) {
++      p.stats.unavailable++;
++      return;
++    }
++    const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
++    p.stats.presented++;
++    p.stats.callMsSum += ms;
++    p.stats.callMsMax = std::max(p.stats.callMsMax, ms);
++    if (ms > 2.0) {
++      p.stats.slow++;
++      p.credit = std::min(p.credit, 0.0) - 1.0;  // (it waited: the queue was full; one present more is skipped to drain it)
++    }
++    if (p.lastPresent.time_since_epoch().count() != 0) {
++      p.stats.intervalMsMax =
++          std::max(p.stats.intervalMsMax, std::chrono::duration<double, std::milli>(now - p.lastPresent).count());
++    }
++    p.lastPresent = now;
++    p.stats.presentMode = static_cast<uint32_t>(mode);
++  }
++};
++} // namespace r3window
++
+ namespace present {
+ 
+ struct TargetState {
+@@ -47,6 +139,7 @@ struct TargetState {
+   bool vsync = true;
+   std::atomic_bool sdlManaged = false;
+   std::atomic<PresentTargetStatus> status = PresentTargetStatus::Pending;
++  r3window::Pacer pacer;  // (Red Three, patch 0156: a target other than the main window; the main window's is g_primary)
+ };
+ 
+ } // namespace present
+@@ -59,6 +152,7 @@ std::mutex g_targetsMutex;
+ std::unordered_map<PresentTargetId, std::shared_ptr<present::TargetState>> g_targets;
+ PresentTargetId g_nextId = 1;
+ std::atomic g_xfbTarget = InvalidPresentTarget;
++std::atomic g_mirrorTarget = InvalidPresentTarget;  // (Red Three, patch 0156: coop::set_mirror_target)
+ 
+ std::shared_ptr<present::TargetState> find_target(PresentTargetId id) {
+   std::lock_guard lock{g_targetsMutex};
+@@ -227,6 +321,8 @@ void destroy_present_target(PresentTargetId id) noexcept {
+     target->retired.store(true, std::memory_order_release);
+     auto expected = id;
+     g_xfbTarget.compare_exchange_strong(expected, InvalidPresentTarget);
++    auto mirror = id;
++    g_mirrorTarget.compare_exchange_strong(mirror, InvalidPresentTarget);
+   }
+ 
+   run_bound([&] { release_surface(*target, "destroyed"); });
+@@ -284,86 +380,11 @@ bool set_xfb_target(PresentTargetId id) noexcept {
+ 
+ PresentTargetId xfb_target() noexcept { return g_xfbTarget.load(std::memory_order_acquire); }
+ 
+-namespace r3window {
+-// Red Three, VR two-player (stage 5): the window's presents measured and paced (vr_hooks.hpp
+-// set_window_pacing). The flags are set from any thread; the budget and its clock are the render
+-// worker's (submit); the counts are read by take_window_present_stats under g_statsMutex.
+-using Clock = std::chrono::steady_clock;
+-std::atomic_bool g_on = false;
+-std::atomic_bool g_hidden = false;
+-std::atomic_bool g_budgetAlways = false;
+-std::atomic<float> g_hz = 0.f;
+-std::mutex g_statsMutex;
+-vr::WindowPresentStats g_stats;  // (under g_statsMutex)
+-constexpr double kCap = 2.0;     // presents the budget holds at most (no credit lost when the game is a little faster)
+-double g_credit = kCap;          // (render worker)
+-Clock::time_point g_creditAt{}, g_lastPresent{};  // (render worker)
+-
+-bool waits(wgpu::PresentMode mode) noexcept {
+-  return mode == wgpu::PresentMode::Fifo || mode == wgpu::PresentMode::FifoRelaxed;
+-}
+-
+-// (render worker) whether this frame's window present goes ahead
+-bool admit(wgpu::PresentMode mode) noexcept {
+-  if (g_hidden.load(std::memory_order_acquire)) {
+-    std::lock_guard lock{g_statsMutex};
+-    g_stats.skippedHidden++;
+-    return false;
+-  }
+-  const float hz = g_hz.load(std::memory_order_acquire);
+-  if (!(hz > 1.f) || !(waits(mode) || g_budgetAlways.load(std::memory_order_acquire))) {
+-    return true;
+-  }
+-  const auto now = Clock::now();
+-  if (g_creditAt.time_since_epoch().count() != 0) {
+-    g_credit = std::min(kCap, g_credit + std::chrono::duration<double>(now - g_creditAt).count() * double(hz));
+-  }
+-  g_creditAt = now;
+-  if (g_credit < 1.0) {
+-    std::lock_guard lock{g_statsMutex};
+-    g_stats.skippedBudget++;
+-    return false;
+-  }
+-  g_credit -= 1.0;
+-  return true;
+-}
+-
+-// (render worker) the outcome of an admitted present, counted when submit returns
+-struct Note {
+-  bool on = false;
+-  bool presented = false;
+-  wgpu::PresentMode mode = wgpu::PresentMode::Undefined;
+-  Clock::time_point t0{};
+-  ~Note() {
+-    if (!on) {
+-      return;
+-    }
+-    const auto now = Clock::now();
+-    std::lock_guard lock{g_statsMutex};
+-    if (!presented) {
+-      g_stats.unavailable++;
+-      return;
+-    }
+-    const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+-    g_stats.presented++;
+-    g_stats.callMsSum += ms;
+-    g_stats.callMsMax = std::max(g_stats.callMsMax, ms);
+-    if (ms > 2.0) {
+-      g_stats.slow++;
+-      g_credit = std::min(g_credit, 0.0) - 1.0;  // (it waited: the queue was full; one present more is skipped to drain it)
+-    }
+-    if (g_lastPresent.time_since_epoch().count() != 0) {
+-      g_stats.intervalMsMax =
+-          std::max(g_stats.intervalMsMax, std::chrono::duration<double, std::milli>(now - g_lastPresent).count());
+-    }
+-    g_lastPresent = now;
+-    g_stats.presentMode = static_cast<uint32_t>(mode);
+-  }
+-};
+-} // namespace r3window
+ 
+ namespace present {
+ 
++PresentTargetId mirror_target() noexcept { return g_mirrorTarget.load(std::memory_order_acquire); }
++
+ bool is_sdl_xfb() noexcept {
+   const auto target = find_target(xfb_target());
+   return target && !target->retired.load(std::memory_order_acquire) &&
+@@ -402,12 +423,14 @@ void submit(const Request& request) {
+     return;
+   }
+   // Red Three, VR two-player (stage 5): the window's present paced and measured (r3window above)
++  // (patch 0156: each target its own pacing - the main window's g_primary, another target's its own)
+   r3window::Note r3note;
+-  if (request.primary && r3window::g_on.load(std::memory_order_acquire)) [[unlikely]] {
+-    if (!r3window::admit(snapshot.presentMode)) {
++  if (auto* pacer = request.primary ? &r3window::g_primary : &snapshot.state->pacer;
++      pacer->on.load(std::memory_order_acquire)) [[unlikely]] {
++    if (!pacer->admit(snapshot.presentMode)) {
+       return;
+     }
+-    r3note.on = true;
++    r3note.pacer = pacer;
+     r3note.mode = snapshot.presentMode;
+   }
+ 
+@@ -444,7 +467,7 @@ void submit(const Request& request) {
+   }
+ 
+   wgpu::SurfaceTexture surfaceTexture;
+-  if (r3note.on) {
++  if (r3note.pacer) {
+     r3note.t0 = r3window::Clock::now();
+   }
+   {
+@@ -720,21 +743,92 @@ bool ensure_sdl_target() {
+ 
+ namespace aurora::vr {
+ void set_window_pacing(const WindowPacing& pacing) noexcept {
+-  using namespace gfx::r3window;
+-  g_hz.store(pacing.refreshHz, std::memory_order_release);
+-  g_budgetAlways.store(pacing.budgetAlways, std::memory_order_release);
++  auto& p = gfx::r3window::g_primary;
++  p.hz.store(pacing.refreshHz, std::memory_order_release);
++  p.budgetAlways.store(pacing.budgetAlways, std::memory_order_release);
+   if (pacing.on && pacing.vsync) {
+     gfx::present::set_vsync(true);  // (tests: the present mode that can wait)
+   }
+-  g_on.store(pacing.on, std::memory_order_release);
++  p.on.store(pacing.on, std::memory_order_release);
+ }
+ 
+-void set_window_hidden(bool hidden) noexcept { gfx::r3window::g_hidden.store(hidden, std::memory_order_release); }
++void set_window_hidden(bool hidden) noexcept { gfx::r3window::g_primary.hidden.store(hidden, std::memory_order_release); }
+ 
+-WindowPresentStats take_window_present_stats() noexcept {
+-  std::lock_guard lock{gfx::r3window::g_statsMutex};
+-  const WindowPresentStats out = gfx::r3window::g_stats;
+-  gfx::r3window::g_stats = WindowPresentStats{};
+-  return out;
+-}
++WindowPresentStats take_window_present_stats() noexcept { return gfx::r3window::g_primary.take(); }
+ } // namespace aurora::vr
++
++namespace aurora::coop {
++// Red Three, co-op on two monitors (patch 0156; vr_hooks.hpp)
++namespace {
++constexpr Module CoopLog{"aurora::coop"};
++wgpu::Texture g_mirrorPicture;  // (render worker: inside frameEncode)
++} // namespace
++
++uint64_t create_window_target(SDL_Window* window, uint32_t width, uint32_t height, float scale, bool vsync,
++                              const char* label) noexcept {
++  if (!window || !webgpu::g_instance || !webgpu::g_adapter || !webgpu::g_device) {
++    CoopLog.warn("create_window_target: no window or no device yet");
++    return gfx::InvalidPresentTarget;
++  }
++  auto surface = webgpu::create_window_surface(webgpu::g_instance, window, label);
++  if (!surface) {
++    CoopLog.warn("create_window_target: no surface for the window");
++    return gfx::InvalidPresentTarget;
++  }
++  const auto id = gfx::create_present_target({
++      .label = label ? label : "Second window",
++      .surface = std::move(surface),
++      .width = width,
++      .height = height,
++      .scale = scale,
++      .preferredFormat = gfx::color_format(),
++      .vsync = vsync,
++  });
++  if (id == gfx::InvalidPresentTarget) {
++    CoopLog.warn("create_window_target: the surface does not suit the device");
++  } else {
++    CoopLog.info("{}: present target {} ({}x{}, vsync {})", label ? label : "Second window", id, width, height, vsync);
++  }
++  return id;
++}
++
++void destroy_window_target(uint64_t id) noexcept {
++  if (id != gfx::InvalidPresentTarget) {
++    gfx::destroy_present_target(id);  // (also ends the mirror if it was this one)
++  }
++}
++
++void set_mirror_target(uint64_t id) noexcept { gfx::g_mirrorTarget.store(id, std::memory_order_release); }
++
++void set_target_pacing(uint64_t id, const vr::WindowPacing& pacing) noexcept {
++  const auto target = gfx::find_target(id);
++  if (!target) {
++    return;
++  }
++  auto& p = target->pacer;
++  p.hz.store(pacing.refreshHz, std::memory_order_release);
++  p.budgetAlways.store(pacing.budgetAlways, std::memory_order_release);
++  if (pacing.on && pacing.vsync) {  // (tests: the present mode that can wait)
++    std::lock_guard lock{target->configMutex};
++    if (!target->vsync) {
++      target->vsync = true;
++      ++target->revision;
++    }
++  }
++  p.on.store(pacing.on, std::memory_order_release);
++}
++
++void set_target_hidden(uint64_t id, bool hidden) noexcept {
++  if (const auto target = gfx::find_target(id)) {
++    target->pacer.hidden.store(hidden, std::memory_order_release);
++  }
++}
++
++vr::WindowPresentStats take_target_present_stats(uint64_t id) noexcept {
++  const auto target = gfx::find_target(id);
++  return target ? target->pacer.take() : vr::WindowPresentStats{};
++}
++
++wgpu::Texture mirror_picture() noexcept { return g_mirrorPicture; }
++void detail::set_mirror_picture(wgpu::Texture picture) noexcept { g_mirrorPicture = std::move(picture); }
++} // namespace aurora::coop
+diff --git a/lib/gfx/present_target.hpp b/lib/gfx/present_target.hpp
+index ee960cb..79f4179 100755
+--- a/lib/gfx/present_target.hpp
++++ b/lib/gfx/present_target.hpp
+@@ -41,6 +41,8 @@ void set_vsync(bool enabled) noexcept;
+ bool bind_xfb_surface(wgpu::Surface&& surface, const AuroraSurfaceDesc& desc);
+ bool replace_xfb_surface(const AuroraSurfaceDesc& desc);
+ 
++// Red Three, co-op on two monitors (patch 0156): the target the frame's picture is mirrored to (0: none)
++PresentTargetId mirror_target() noexcept;
+ bool is_sdl_xfb() noexcept;
+ // Rebinds the primary SDL target's surface after it was released or lost.
+ bool ensure_sdl_target();
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 4c283a1..3ed14a5 100755
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -636,6 +636,8 @@ bool g_xfbCopied = false; // this frame (Red Three VR: vr_screen.cpp)
+ // copied it (the window presents it instead of the XFB, which keeps the eyes for the headset)
+ webgpu::TextureWithSampler g_band;
+ bool g_bandDrawn = false, g_bandCopied = false;
++// Red Three, co-op on two monitors (patch 0156): the picture this frame presents to the mirror target
++wgpu::Texture g_mirrorPresented;
+ 
+ const webgpu::TextureWithSampler& acquire_band(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+   if (!g_band.texture || g_band.size.width != width || g_band.size.height != height || g_band.format != format) {
+@@ -780,6 +782,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
+   g_xfbCopied = false;
+   g_bandDrawn = false;
+   g_bandCopied = false;
++  g_mirrorPresented = {};
+ 
+   current_render_passes().emplace_back();
+   auto& pass = current_render_passes()[0];
+@@ -796,6 +799,8 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
+ 
+ bool xfb_copied_this_frame() noexcept { return g_xfbCopied; }
+ 
++wgpu::Texture mirror_presented() noexcept { return g_mirrorPresented; }
++
+ wgpu::Texture band_presented() noexcept { return g_bandCopied && g_band.view ? g_band.texture : wgpu::Texture{}; }
+ 
+ bool note_band_drawn() noexcept {
+@@ -847,6 +852,14 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+     // size and sampling as the XFB, so the VI widening and the present aspect stay as they are)
+     source = std::move(flat);
+   }
++  // Red Three, co-op on two monitors (patch 0156, coop::set_mirror_target): the mirror gets the same
++  // picture, fitted to its own window (the 48:9 squeeze below is the main window's own)
++  const auto mirrorId = present::mirror_target();
++  webgpu::TextureWithSampler mirrorSource;
++  const float mirrorScaleX = scaleX, mirrorScaleY = scaleY;
++  if (mirrorId != InvalidPresentTarget) [[unlikely]] {
++    mirrorSource = source;
++  }
+   // Red Three (GX_AURORA_SET_PRESENT_ASPECT): a frame wider than the aspect asked for is squeezed
+   // to it, and the present viewport centers it with black at the sides. Only in a window wider
+   // than the given aspect (a movie at 16:9 in the middle third of a 48:9 triple-screen window).
+@@ -873,6 +886,16 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   request.rmlBindGroup = std::move(rmlBindGroup);
+   request.rmlOverlay = rmlOverlay;
+   frame.presents.push_back(std::move(request));
++  // (patch 0156) the mirror: presented after the main window, resampled to its own size. Not when
++  // it is the main window's own target or was already given a present this frame (present_to).
++  if (mirrorId != InvalidPresentTarget && mirrorId != efb.xfb.id && mirrorSource.view) [[unlikely]] {
++    const bool taken = std::ranges::any_of(frame.presents, [&](const auto& r) { return r.target.id == mirrorId; });
++    if (auto target = present::snapshot(mirrorId); !taken && target.state) {
++      auto mirror = record_present(std::move(target), std::move(mirrorSource), true, mirrorScaleY, mirrorScaleX);
++      g_mirrorPresented = mirror.source.texture;
++      frame.presents.push_back(std::move(mirror));
++    }
++  }
+ }
+ 
+ RecordedFrame end_recording() {
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+index 00872bf..2527d5f 100755
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -27,6 +27,8 @@ bool xfb_copied_this_frame() noexcept;
+ bool note_band_drawn() noexcept;
+ // the band's texture when this frame presents it (null otherwise)
+ wgpu::Texture band_presented() noexcept;
++// Red Three, co-op on two monitors (patch 0156): the picture presented to the mirror target this frame
++wgpu::Texture mirror_presented() noexcept;
+ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay);
+ RecordedFrame end_recording();
+ void shutdown_recording();

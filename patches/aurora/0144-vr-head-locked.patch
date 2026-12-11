@@ -1,0 +1,82 @@
+From a660c867234ec15cb20d9aa972475c32bbde7a08 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 19:46:21 -0600
+Subject: [PATCH] VR: 3D draws without the head's pose
+ (GX_AURORA_SET_VR_HEAD_LOCKED), for a 3D outline around a head-locked overlay
+
+---
+ include/dolphin/gx/GXAurora.h | 9 +++++++++
+ lib/gx/command_processor.cpp  | 6 ++++++
+ lib/gx/gx.hpp                 | 1 +
+ lib/gx/shader_info.cpp        | 6 +++++-
+ 4 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index e978643..617d494 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -247,6 +247,15 @@ extern "C" {
+  */
+ #define GX_AURORA_SET_VR_EYE_ONLY 0x004B
+ 
++/**
++ * VR layers, play: 3D draws that follow are seen through the eye's frustum alone, without the
++ * head's turn or the eye's offset (the game's own camera, head-locked and at no parallax): a 3D
++ * piece that must stay around a head-locked overlay placed by direction (the targeting computer's
++ * outline around its view). Used with GX_AURORA_SET_VR_EYE_ONLY. Followed by:
++ *   u8 0 off (draws as before), 1 on
++ */
++#define GX_AURORA_SET_VR_HEAD_LOCKED 0x004C
++
+ /**
+  * Asynchronous readback of EFB points.
+  *
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 0a59249..0c21d96 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1914,6 +1914,12 @@ void handle_aurora(ByteReader& reader) noexcept {
+       }
+       s.dirty |= DirtyUniform;
+     }
++  } else if (subCmd == GX_AURORA_SET_VR_HEAD_LOCKED) {
++    const bool on = reader.read<u8>() != 0;
++    if (on != g_gxState.vrHeadLocked) {
++      g_gxState.vrHeadLocked = on;
++      g_gxState.dirty |= DirtyUniform;
++    }
+   } else if (subCmd == GX_AURORA_SET_VR_EYE_ONLY) {
+     const u8 eye = reader.read<u8>();
+     if (eye != g_gxState.vrEyeOnly && eye <= 2) {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 5e23364..4faedce 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -441,6 +441,7 @@ struct GXState {
+   float vrPanelYaw = 0.f, vrPanelPitch = 0.f; // the HUD panel's turn (it follows the head; radians)
+   bool vrHud3D = false;
+   u8 vrEyeOnly = 0; // GX_AURORA_SET_VR_EYE_ONLY: 1 the left eye, 2 the right eye (0: off)
++  bool vrHeadLocked = false; // GX_AURORA_SET_VR_HEAD_LOCKED: 3D without the head's pose (the eye's frustum only)
+   u8 vrLayer = 0;
+   // on the VR screen: this draw fills the picture from a copy of a frame drawn for two eyes (the
+   // pause screen's background, copied as play stopped): only its left eye is shown, over the whole
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index 94c9eb5..8007352 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -616,7 +616,11 @@ static Mat4x4<float> draw_projection() noexcept {
+       proj.m0 = Vec4<float>{2.f / (t[1] - t[0]), 0.f, (t[1] + t[0]) / (t[1] - t[0]), 0.f};
+       proj.m1 = Vec4<float>{0.f, 2.f / (t[2] - t[3]), (t[2] + t[3]) / (t[2] - t[3]), 0.f};
+     }
+-    const auto& h = eye >= 0 ? g_gxState.stereoPose[eye] : g_gxState.headPose;
++    // GX_AURORA_SET_VR_HEAD_LOCKED: the eye's frustum alone (no turn, no offset: head-locked)
++    static constexpr std::array<float, 12> kIdentityPose{1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
++    const auto& h = eye >= 0 && g_gxState.vrHeadLocked ? kIdentityPose
++                    : eye >= 0                         ? g_gxState.stereoPose[eye]
++                                                       : g_gxState.headPose;
+     const Vec4<float> r0{h[0], h[1], h[2], h[3]};
+     const Vec4<float> r1{h[4], h[5], h[6], h[7]};
+     const Vec4<float> r2{h[8], h[9], h[10], h[11]};
+-- 
+2.43.0
+

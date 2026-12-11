@@ -88,6 +88,9 @@ extern volatile bool g_pending;  // a request waits (checked by safepoint)
 void service(Ctx& c);            // safepoint: carry out the request
 
 constexpr int kSlots = 8;
+// The stereo check's own slot (R2_STEREO_CHECK, gx_bridge.cpp): not in the menu, no messages on
+// screen (they would be in the pictures it compares)
+constexpr int kCheckSlot = 0;
 std::string slotPath(int slot);
 // "11-09 14:32" when the slot holds a state, "" when empty
 std::string slotInfo(int slot);

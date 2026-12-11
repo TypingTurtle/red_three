@@ -1,0 +1,105 @@
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 64a95b0..0e8407c 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1327,6 +1327,92 @@ static bool vr_fills_picture(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vt
+   return minX <= -0.95f && maxX >= 0.95f && minY <= -0.95f && maxY >= 0.95f;
+ }
+ 
++// (Red Three, VR, a log) Draws that read a copy of the scene drawn for two eyes in a way stereo does
++// not handle: an orthographic one that does not fill the picture (drawn once at the game's place in
++// the side-by-side picture: it straddles the eyes or sits in one, as the targeting computer did in
++// session 3) and a 3D one (each eye reads the copy where the game's camera puts a point: both eyes'
++// halves, squeezed); and a big orthographic piece not from a copy that does not fill the picture (a
++// flash, a fade or a vignette drawn in pieces), which the VR layers put on the HUD panel or the sight
++// plane instead of over the eye. Candidates for screen effects that look wrong in the headset (Sam's
++// fifth session, item 17). Logged in play, the first 16 distinct ones, with their extent and the
++// copy's size; R2_VR_FX_LOG=0 turns it off. (The targeting computer's view, drawn into each eye, is
++// not logged.)
++static void vr_copy_effect_log(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
++  static const bool on = [] {
++    const char* e = std::getenv("R2_VR_FX_LOG");
++    return e == nullptr || *e != '0';
++  }();
++  static int logged = 0;
++  const auto& s = g_gxState;
++  if (!on || logged >= 16 || !s.stereo || s.vrMode != VrModePlay || s.vrEyeOnly != 0 ||
++      s.logicalViewport.width < 400.f || s.logicalViewport.height < 200.f) {
++    return;
++  }
++  u32 copyW = 0, copyH = 0;
++  bool copy = false;
++  for (u32 i = 0; i < s.numTevStages && i < s.tevStages.size() && !copy; ++i) {
++    const auto map = s.tevStages[i].texMapId;
++    if (map == GX_TEXMAP_NULL || static_cast<u32>(map) >= s.loadedTextures.size()) {
++      continue;
++    }
++    if (const auto it = s.copyTextures.find(s.loadedTextures[map].data); it != s.copyTextures.end() && it->second.stereo) {
++      copy = true, copyW = it->second.width, copyH = it->second.height;
++    }
++  }
++  const bool ortho = s.projType == GX_ORTHOGRAPHIC;
++  if (!copy && (!ortho || s.vrLayer == VrLayerEye)) {
++    return;
++  }
++  float minX = 0.f, maxX = 0.f, minY = 0.f, maxY = 0.f;
++  if (ortho) {
++    if (vr_fills_picture(fmt, verts, vtxCount, vtxSize)) {
++      return;  // over the whole picture: lands on itself (a copy, each half on its eye) or over each eye
++    }
++    const PosLayout layout = pos_layout(fmt);
++    const auto& proj = s.proj;
++    minX = minY = 1e30f, maxX = maxY = -1e30f;
++    for (u32 i = 0; i < vtxCount; ++i) {
++      Vec4<float> mv;
++      if (!vertex_mv_pos(layout, verts + i * vtxSize, mv)) {
++        return;
++      }
++      const float x = proj.m0[0] * mv[0] + proj.m0[1] * mv[1] + proj.m0[2] * mv[2] + proj.m0[3];
++      const float y = proj.m1[0] * mv[0] + proj.m1[1] * mv[1] + proj.m1[2] * mv[2] + proj.m1[3];
++      const float nx = x * s.projXScale + s.projXAdd, ny = y * s.projYScale + s.projYAdd;
++      minX = std::min(minX, nx), maxX = std::max(maxX, nx);
++      minY = std::min(minY, ny), maxY = std::max(maxY, ny);
++    }
++    // not from a copy: only a big piece (a quarter of the picture or more: a flash, a fade or a
++    // vignette drawn in pieces) that went to the HUD panel or the sight plane instead of over the eye
++    if (!copy && (maxX - minX) * (maxY - minY) < 1.f) {
++      return;
++    }
++  }
++  // one line per kind: 2D by its extent (tenths), 3D by the copy's size
++  static std::array<uint64_t, 16> seen{};
++  const auto q = [](float v) { return static_cast<uint64_t>(static_cast<int>(std::lround(v * 10.f)) + 512) & 0x3FF; };
++  const uint64_t key = ortho ? (copy ? 1ull << 63 : 1ull << 62) | q(minX) << 30 | q(maxX) << 20 | q(minY) << 10 | q(maxY)
++                        : static_cast<uint64_t>(copyW) << 16 | copyH;
++  if (std::find(seen.begin(), seen.begin() + logged, key) != seen.begin() + logged) {
++    return;
++  }
++  seen[logged++] = key;
++  if (!copy) {
++    Log.info("VR effects: a big 2D piece on the {} (not over the eye): x {:.2f}..{:.2f} y {:.2f}..{:.2f}, {} "
++             "vertices, {} TEV stages{}",
++             s.vrLayer == VrLayerPanel ? "HUD panel" : "sight plane", minX, maxX, minY, maxY, vtxCount, s.numTevStages,
++             logged == 16 ? " (last report)" : "");
++  } else if (ortho) {
++    Log.info("VR effects: 2D from a copy of the stereo scene ({}x{}) not filling the picture, drawn once across "
++             "both eyes: x {:.2f}..{:.2f} y {:.2f}..{:.2f}, {} vertices{}",
++             copyW, copyH, minX, maxX, minY, maxY, vtxCount, logged == 16 ? " (last report)" : "");
++  } else {
++    Log.info("VR effects: 3D draw reads a copy of the stereo scene ({}x{}): each eye reads it where the game's "
++             "camera puts the point (layer {}){}",
++             copyW, copyH, s.vrLayer, logged == 16 ? " (last report)" : "");
++  }
++}
++
+ // On the VR screen (mono): an orthographic draw filling the picture from a copy of a frame drawn
+ // for two eyes (vrLeftEyeCopy)
+ static bool vr_left_eye_copy(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
+@@ -1589,6 +1675,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+       g_gxState.vrLayer = layer;
+       g_gxState.dirty |= DirtyUniform;
+     }
++    vr_copy_effect_log(fmt, verts, vtxCount, vtxSize);
+     // R2_VR_SIGHT_TOP=1 (Red Three, a test): the aim reticles (projected 2D, not the markings the
+     // game draws on targets) are drawn in front of everything on the sight plane, not at their own
+     // depth (Sam's fifth session: reticles cut off by what is in front). The markings on targets,

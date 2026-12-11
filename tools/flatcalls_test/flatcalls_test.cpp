@@ -27,6 +27,9 @@ struct Fatal {};
 static Ctx s_ctx;
 
 // --- what cpu.cpp refers to (the test calls none of it but logf, fatal, interpret) ----------
+bool g_detLoops = false;  // (the deterministic clock: never on here)
+void detAdvanceOn(u64) {}
+bool deterministic() { return false; }
 void logf(const char* tag, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

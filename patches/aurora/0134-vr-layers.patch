@@ -1,0 +1,969 @@
+diff --git a/cmake/aurora_gx.cmake b/cmake/aurora_gx.cmake
+index 89cd5b1..a97041b 100644
+--- a/cmake/aurora_gx.cmake
++++ b/cmake/aurora_gx.cmake
+@@ -11,6 +11,7 @@ add_library(aurora_gx STATIC
+         lib/gfx/readback/gpu.cpp
+         lib/gfx/readback/readback.cpp
+         lib/gfx/recording.cpp
++        lib/gfx/vr_screen.cpp
+         lib/gfx/render_worker.cpp
+         lib/gfx/resource_cache.cpp
+         lib/gfx/dds_io.cpp
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index 404bce7..af25a11 100644
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -14,6 +14,8 @@ struct Hooks {
+   // Windows (D3D12): the adapter the headset is on (OpenXR's XrGraphicsRequirementsD3D12KHR::adapterLuid,
+   // LowPart then HighPart, 8 bytes). The adapter request asks for that one.
+   bool pinAdapter = false;
++  // Stereo draws most draws twice: room for twice the uniforms a frame (fixed at initialization)
++  bool largeFrames = false;
+   std::array<uint8_t, 8> adapterLuid{};
+   // Device features asked for when the adapter has them (shared texture memory and fences).
+   std::vector<wgpu::FeatureName> wantFeatures;
+@@ -32,5 +34,15 @@ wgpu::Device device() noexcept;
+ wgpu::BackendType backend() noexcept;
+ // whether a feature of wantFeatures was enabled on the device
+ bool feature_enabled(wgpu::FeatureName feature) noexcept;
++// Inside frameEncode: on a frame shown on the VR screen (GX_AURORA_SET_VR_LAYERS 2: cutscenes,
++// menus), the picture as the game composed it, before it was drawn onto the screen in each eye
++// (the picture frameEncode gets); null on other frames.
++wgpu::Texture screen_picture() noexcept;
++// its shape as the window shows it (width over height; the texture's own size may differ)
++float screen_aspect() noexcept;
++
++namespace detail {
++void set_screen_picture(wgpu::Texture picture, float aspect) noexcept;
++}
+ 
+ } // namespace aurora::vr
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 9127461..117d07c 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -242,6 +242,32 @@ extern "C" {
+  */
+ #define GX_AURORA_SET_STEREO 0x0045
+ 
++/**
++ * VR layers (Red Three VR), with GX_AURORA_SET_STEREO on. Positions are in the game's view space as
++ * the seated head sees it looking ahead (x right, y up, -z ahead; the game's units), i.e. fixed to
++ * the seat. Followed by:
++ *   u8 mode:   0 off (every draw as GX_AURORA_SET_STEREO alone draws it)
++ *              1 play: 2D is placed on layers in each eye (below)
++ *              2 screen: nothing is drawn twice; the composed picture (the XFB) is shown on a flat
++ *                screen in each eye at the end of the frame
++ *   3 f32:     the HUD panel's centre; 1 f32: its half width (half height: the picture's shape)
++ *   1 f32:     the sight plane's distance (2D the game places where its camera puts a point - aim
++ *              reticles, sprites - at the game's own field of view that far ahead)
++ *   3 f32:     the screen's centre; 1 f32: its half width (half height: the picture's shape)
++ *   1 f32:     the picture's shape as shown (width / height; 0: the render target's)
++ * In play, orthographic draws that are the HUD (GX_AURORA_SET_HUD_2D 1-4) or other 2D (5) go on the
++ * HUD panel; full-screen ones (fades, flashes) stay over the whole eye; the rest (reticles, sprites,
++ * screen space) go on the sight plane. Each eye sees the layer through its own pose and frustum.
++ */
++#define GX_AURORA_SET_VR_LAYERS 0x0049
++
++/**
++ * VR layers: perspective draws that follow belong to the HUD (its radar, its figure) and go on the
++ * HUD panel with it. Followed by:
++ *   u8 1 on, 0 off
++ */
++#define GX_AURORA_SET_VR_HUD_3D 0x004A
++
+ /**
+  * Asynchronous readback of EFB points.
+  *
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index 7939f20..64818fe 100644
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -17,6 +17,7 @@
+ #include "webgpu/gpu_prof.hpp"
+ #include <webgpu/webgpu_cpp.h>
+ #include <aurora/vr_hooks.hpp>
++#include "gfx/vr_screen.hpp"
+ #endif
+ 
+ #ifdef AURORA_ENABLE_RMLUI
+@@ -298,6 +299,8 @@ void end_frame() noexcept {
+   gx::fifo::drain();
+   gx::fifo::end_frame();
+   gx::texture::end_frame();
++  // Red Three VR: cutscenes and menus on a screen in each eye (GX_AURORA_SET_VR_LAYERS)
++  const bool vrScreen = gfx::vr_screen::record();
+   gfx::finish();
+   imgui::DrawData drawData;
+   if (g_imguiFrame) {
+@@ -320,11 +323,12 @@ void end_frame() noexcept {
+   gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
+   // VR (vr_hooks.hpp): the picture as the window gets it, for the headset
+   wgpu::Texture vrPicture;
+-  if (vr::hooks().frameEncode && efb.xfb.state) {
++  if (vr::hooks().frameEncode) {  // (also headless, for tests: R2_VR_VIEW_DUMP)
+     vrPicture = gfx::detail::xfb_present_source().texture;
+   }
+-  gfx::end_frame([vrPicture](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
++  gfx::end_frame([vrPicture, vrScreen](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
+     const auto& vrHooks = vr::hooks();
++    vr::detail::set_screen_picture(vrScreen ? gfx::vr_screen::mono() : wgpu::Texture{}, gfx::vr_screen::mono_aspect());
+     if (vrHooks.frameEncode) {  // (also without a picture: the headset's frame still ends)
+       vrHooks.frameEncode(g_device, encoder, vrPicture, vrPicture ? vrPicture.GetWidth() : 0,
+                           vrPicture ? vrPicture.GetHeight() : 0);
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 708c6e9..89dc495 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -271,6 +271,8 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+                          static_cast<u32>(src.width) * 20 >= logical_fb_size().x * 9;
+   }
+   current.tapScale = wide > 1.f && fromCopy ? 1.f / wide : 1.f;
++  // Red Three VR: a copy of the scene drawn for two eyes holds both, side by side
++  current.stereo = g_gxState.stereo && g_gxState.vrMode != VrModeScreen && src.width >= 400;
+ 
+   const auto clearColor = clear && g_gxState.colorUpdate;
+   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+diff --git a/lib/gfx/encoding.cpp b/lib/gfx/encoding.cpp
+index 99365a3..21d2430 100644
+--- a/lib/gfx/encoding.cpp
++++ b/lib/gfx/encoding.cpp
+@@ -367,9 +367,10 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
+ 
+ constexpr uint64_t VertexStagingOffset = 0;
+ constexpr uint64_t UniformStagingOffset = VertexStagingOffset + VertexBufferSize;
+-constexpr uint64_t IndexStagingOffset = UniformStagingOffset + UniformBufferSize;
+-constexpr uint64_t StorageStagingOffset = IndexStagingOffset + IndexBufferSize;
+-constexpr uint64_t TextureUploadStagingOffset = StorageStagingOffset + StorageBufferSize;
++// (the uniforms' size is fixed at initialization: uniform_buffer_size)
++inline uint64_t IndexStagingOffset() noexcept { return UniformStagingOffset + uniform_buffer_size(); }
++inline uint64_t StorageStagingOffset() noexcept { return IndexStagingOffset() + IndexBufferSize; }
++inline uint64_t TextureUploadStagingOffset() noexcept { return StorageStagingOffset() + StorageBufferSize; }
+ 
+ constexpr uint32_t align_down_copy_offset(uint32_t value) noexcept { return value & ~3u; }
+ 
+@@ -407,8 +408,8 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
+   copy_staging_buffer_range(cmd, frame, frame.copied.verts, highWater.verts, VertexStagingOffset, res.vertexBuffer);
+   copy_staging_buffer_range(cmd, frame, frame.copied.uniforms, highWater.uniforms, UniformStagingOffset,
+                             res.uniformBuffer);
+-  copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset, res.indexBuffer);
+-  copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
++  copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset(), res.indexBuffer);
++  copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset(),
+                             res.storageBuffer);
+ 
+   if constexpr (UseTextureBuffer) {
+@@ -417,7 +418,7 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
+       const wgpu::TexelCopyBufferInfo buf{
+           .layout =
+               wgpu::TexelCopyBufferLayout{
+-                  .offset = item.buffer ? item.layout.offset : item.layout.offset + TextureUploadStagingOffset,
++                  .offset = item.buffer ? item.layout.offset : item.layout.offset + TextureUploadStagingOffset(),
+                   .bytesPerRow = AURORA_ALIGN(item.layout.bytesPerRow, 256),
+                   .rowsPerImage = item.layout.rowsPerImage,
+               },
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+index 82e25ea..a115f22 100644
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -9,6 +9,7 @@
+ #include "tex_palette_conv.hpp"
+ #include "texture_replacement.hpp"
+ #include "../gx/gx.hpp"
++#include <aurora/vr_hooks.hpp>
+ #ifdef AURORA_ENABLE_RMLUI
+ #include "../rmlui/pipeline.hpp"
+ #endif
+@@ -221,7 +222,7 @@ void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
+   }
+ 
+   g_stagingBuffers[slot].MapAsync(
+-      wgpu::MapMode::Write, 0, StagingBufferSize, wgpu::CallbackMode::AllowSpontaneous,
++      wgpu::MapMode::Write, 0, staging_buffer_size(), wgpu::CallbackMode::AllowSpontaneous,
+       [slot, releaseSlotOnCompletion](wgpu::MapAsyncStatus status, wgpu::StringView message) {
+         if (status == wgpu::MapAsyncStatus::CallbackCancelled || status == wgpu::MapAsyncStatus::Aborted) {
+           Log.warn("Buffer mapping {}: {}", magic_enum::enum_name(status), message);
+@@ -417,7 +418,7 @@ void initialize() {
+     };
+     out = g_device.CreateBuffer(&descriptor);
+   };
+-  createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
++  createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, uniform_buffer_size(),
+                "Shared Uniform Buffer");
+   createBuffer(g_resources.vertexBuffer,
+                wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst, VertexBufferSize,
+@@ -428,7 +429,7 @@ void initialize() {
+                "Shared Storage Buffer");
+   for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
+     const auto label = fmt::format("Staging Buffer {}", i);
+-    createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, StagingBufferSize,
++    createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, staging_buffer_size(),
+                  label.c_str());
+   }
+   for (auto& state : g_mappingStates) {
+@@ -649,7 +650,7 @@ bool begin_frame() {
+     bufferOffset += size;
+   };
+   mapBuffer(frame.verts, VertexBufferSize);
+-  mapBuffer(frame.uniforms, UniformBufferSize);
++  mapBuffer(frame.uniforms, uniform_buffer_size());
+   mapBuffer(frame.indices, IndexBufferSize);
+   mapBuffer(frame.storage, StorageBufferSize);
+   if constexpr (UseTextureBuffer) {
+@@ -751,3 +752,10 @@ float calculate_fps() noexcept {
+ 
+ const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
+ float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
++
++namespace aurora::gfx {
++uint64_t uniform_buffer_size() noexcept {
++  static const uint64_t size = UniformBufferSize * (vr::hooks().largeFrames ? 2 : 1);
++  return size;
++}
++} // namespace aurora::gfx
+diff --git a/lib/gfx/frame.hpp b/lib/gfx/frame.hpp
+index 9e1152c..0da09f9 100644
+--- a/lib/gfx/frame.hpp
++++ b/lib/gfx/frame.hpp
+@@ -9,8 +9,10 @@ namespace aurora::gfx::detail {
+ 
+ inline constexpr size_t FrameSlotCount = 2;
+ inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
+-inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
+-                                              StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
++inline uint64_t staging_buffer_size() noexcept {
++  return uniform_buffer_size() + VertexBufferSize + IndexBufferSize + StorageBufferSize +
++         (UseTextureBuffer ? TextureUploadSize : 0);
++}
+ 
+ const wgpu::Buffer& staging_buffer(size_t slot);
+ 
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index e2f1c10..e24cdec 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -589,13 +589,19 @@ struct PresentPool {
+ std::array<PresentPool, FrameSlotCount> g_presentPools;
+ 
+ webgpu::TextureWithSampler g_xfb;
++bool g_xfbCopied = false; // this frame (Red Three VR: vr_screen.cpp)
+ 
+ const webgpu::TextureWithSampler& acquire_xfb(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+-  if (!g_xfb.texture || g_xfb.size.width != width || g_xfb.size.height != height || g_xfb.format != format) {
++  // Red Three VR: once VR layers were asked for, the XFB can be drawn into (the screen for
++  // cutscenes and menus is drawn over it: vr_screen.cpp)
++  const auto usage = wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc |
++                     (gx::g_gxState.vrLayersUsed ? wgpu::TextureUsage::RenderAttachment : wgpu::TextureUsage::None);
++  if (!g_xfb.texture || g_xfb.size.width != width || g_xfb.size.height != height || g_xfb.format != format ||
++      g_xfb.texture.GetUsage() != usage) {
+     const wgpu::Extent3D size{width, height, 1};
+     const wgpu::TextureDescriptor desc{
+         .label = "XFB",
+-        .usage = wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc,
++        .usage = usage,
+         .dimension = wgpu::TextureDimension::e2D,
+         .size = size,
+         .format = format,
+@@ -700,6 +706,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
+   g_recorder.drawCallCount = 0;
+   g_recorder.mergedDrawCallCount = 0;
+   g_recorder.suspendedEfbPass.reset();
++  g_xfbCopied = false;
+ 
+   current_render_passes().emplace_back();
+   auto& pass = current_render_passes()[0];
+@@ -714,6 +721,8 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
+   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
+ }
+ 
++bool xfb_copied_this_frame() noexcept { return g_xfbCopied; }
++
+ webgpu::TextureWithSampler xfb_present_source() {
+   return g_xfb.view ? g_xfb : current_frame_packet().efb.present_source();
+ }
+@@ -1175,6 +1184,7 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+   if (right > left && bottom > top) {
+     const auto height = xfbHeight != 0 ? xfbHeight : static_cast<uint32_t>(bottom - top);
+     prevPass.xfbDst = acquire_xfb(static_cast<uint32_t>(right - left), height, color.format).texture;
++    g_xfbCopied = true;
+     prevPass.xfbRect = {.x = left, .y = top, .width = right - left, .height = bottom - top};
+     prevPass.xfbDstY = static_cast<uint32_t>(dstY);
+   }
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+index 1bec820..b7da7bb 100644
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -19,6 +19,8 @@ struct RecordedFrame {
+ void begin_recording(FramePacket& packet, size_t frameSlot);
+ void prepare_recording();
+ webgpu::TextureWithSampler xfb_present_source();
++// Red Three VR: whether the game copied a picture into the XFB this frame (vr_screen.cpp)
++bool xfb_copied_this_frame() noexcept;
+ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay);
+ RecordedFrame end_recording();
+ void shutdown_recording();
+diff --git a/lib/gfx/resources.hpp b/lib/gfx/resources.hpp
+index df3e4d2..564cc21 100644
+--- a/lib/gfx/resources.hpp
++++ b/lib/gfx/resources.hpp
+@@ -12,6 +12,11 @@ inline constexpr uint64_t VertexBufferSize = 10485760;   // 10 MiB
+ inline constexpr uint64_t IndexBufferSize = 5242880;     // 5 MiB
+ inline constexpr uint64_t StorageBufferSize = 20971520; // 20 MiB
+ inline constexpr uint64_t TextureUploadSize = 25165824; // 24 MiB
++// Red Three VR: stereo draws most draws twice, each with its uniforms: with vr_hooks.hpp's
++// largeFrames (set before aurora_initialize) the uniform buffer is twice UniformBufferSize (a
++// busy frame - Guns of Dubrillion's asteroids, ~8,000 draws - dropped its last ~800 draws, the
++// HUD among them). Fixed at initialization.
++uint64_t uniform_buffer_size() noexcept;
+ 
+ namespace detail {
+ struct Resources {
+diff --git a/lib/gfx/vr_screen.cpp b/lib/gfx/vr_screen.cpp
+new file mode 100644
+index 0000000..a886f06
+--- /dev/null
++++ b/lib/gfx/vr_screen.cpp
+@@ -0,0 +1,269 @@
++// Red Three VR: the screen cutscenes and menus are shown on (GX_AURORA_SET_VR_LAYERS, mode 2).
++//
++// In screen mode the game's frame is drawn once (not side by side): its picture, as the game copies
++// it into the XFB, is what a flat screen in front of the seat shows. At the end of the frame the
++// picture is copied aside (mono(): a headset shows it as a layer of its own) and the XFB is redrawn
++// as the two eyes see that screen - each eye's half through its pose and frustum, so the screen has
++// the parallax of its distance. The window and the headset's eye images then show it as they show
++// any stereo frame.
++#include "vr_screen.hpp"
++
++#include "../gx/gx.hpp"
++#include "../internal.hpp"
++#include "../webgpu/gpu.hpp"
++#include "recording.hpp"
++
++#include <aurora/gfx.hpp>
++
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++
++namespace aurora::gfx::vr_screen {
++namespace {
++Module Log("aurora::vr_screen");
++
++constexpr std::string_view kShader = R"(
++struct Corners {
++  pos: array<vec4f, 4>,
++};
++@group(0) @binding(0) var<uniform> corners: Corners;
++@group(0) @binding(1) var picture: texture_2d<f32>;
++@group(0) @binding(2) var pictureSampler: sampler;
++
++struct VertexOut {
++  @builtin(position) pos: vec4f,
++  @location(0) uv: vec2f,
++};
++
++@vertex
++fn vs_main(@builtin(vertex_index) i: u32) -> VertexOut {
++  // a strip: top left, top right, bottom left, bottom right
++  var uv = array<vec2f, 4>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(1.0, 1.0));
++  var out: VertexOut;
++  out.pos = corners.pos[i];
++  out.uv = uv[i];
++  return out;
++}
++
++@fragment
++fn fs_main(in: VertexOut) -> @location(0) vec4f {
++  return vec4f(textureSample(picture, pictureSampler, in.uv).rgb, 1.0);
++}
++)";
++
++struct Payload {
++  Range eye[2];
++  uint32_t slot;
++  float aspect;
++};
++
++constexpr size_t kSlots = 8;
++std::array<wgpu::Texture, kSlots> g_xfbs; // (game thread writes the next slot, the render thread reads older ones)
++uint32_t g_nextSlot = 0;
++EncoderTaskId g_task = InvalidEncoderTask;
++
++// render thread
++wgpu::RenderPipeline g_pipeline;
++wgpu::BindGroupLayout g_layout;
++wgpu::TextureFormat g_pipelineFormat = wgpu::TextureFormat::Undefined;
++wgpu::Sampler g_sampler;
++wgpu::Texture g_mono;
++wgpu::TextureView g_monoView;
++float g_monoAspect = 0.f;
++
++bool make_pipeline(const wgpu::Device& device, wgpu::TextureFormat format) {
++  if (g_pipeline && g_pipelineFormat == format) {
++    return true;
++  }
++  wgpu::ShaderSourceWGSL source{};
++  source.code = kShader;
++  const wgpu::ShaderModuleDescriptor moduleDesc{.nextInChain = &source, .label = "VR screen module"};
++  const auto module = device.CreateShaderModule(&moduleDesc);
++  const std::array entries{
++      wgpu::BindGroupLayoutEntry{
++          .binding = 0,
++          .visibility = wgpu::ShaderStage::Vertex,
++          .buffer = wgpu::BufferBindingLayout{.type = wgpu::BufferBindingType::Uniform, .minBindingSize = 64},
++      },
++      wgpu::BindGroupLayoutEntry{
++          .binding = 1,
++          .visibility = wgpu::ShaderStage::Fragment,
++          .texture =
++              wgpu::TextureBindingLayout{
++                  .sampleType = wgpu::TextureSampleType::Float,
++                  .viewDimension = wgpu::TextureViewDimension::e2D,
++              },
++      },
++      wgpu::BindGroupLayoutEntry{
++          .binding = 2,
++          .visibility = wgpu::ShaderStage::Fragment,
++          .sampler = wgpu::SamplerBindingLayout{.type = wgpu::SamplerBindingType::Filtering},
++      },
++  };
++  const wgpu::BindGroupLayoutDescriptor layoutDesc{.entryCount = entries.size(), .entries = entries.data()};
++  g_layout = device.CreateBindGroupLayout(&layoutDesc);
++  const wgpu::PipelineLayoutDescriptor pipelineLayoutDesc{.bindGroupLayoutCount = 1, .bindGroupLayouts = &g_layout};
++  const auto pipelineLayout = device.CreatePipelineLayout(&pipelineLayoutDesc);
++  const std::array targets{wgpu::ColorTargetState{.format = format, .writeMask = wgpu::ColorWriteMask::All}};
++  const wgpu::FragmentState fragment{
++      .module = module, .entryPoint = "fs_main", .targetCount = targets.size(), .targets = targets.data()};
++  const wgpu::RenderPipelineDescriptor desc{
++      .label = "VR screen pipeline",
++      .layout = pipelineLayout,
++      .vertex = wgpu::VertexState{.module = module, .entryPoint = "vs_main"},
++      .primitive = wgpu::PrimitiveState{.topology = wgpu::PrimitiveTopology::TriangleStrip},
++      .multisample = wgpu::MultisampleState{.count = 1, .mask = UINT32_MAX},
++      .fragment = &fragment,
++  };
++  g_pipeline = device.CreateRenderPipeline(&desc);
++  g_pipelineFormat = format;
++  if (!g_sampler) {
++    const wgpu::SamplerDescriptor samplerDesc{
++        .label = "VR screen sampler",
++        .addressModeU = wgpu::AddressMode::ClampToEdge,
++        .addressModeV = wgpu::AddressMode::ClampToEdge,
++        .magFilter = wgpu::FilterMode::Linear,
++        .minFilter = wgpu::FilterMode::Linear,
++    };
++    g_sampler = device.CreateSampler(&samplerDesc);
++  }
++  return g_pipeline != nullptr;
++}
++
++void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, const void* payloadPtr, size_t size,
++            void*) {
++  if (size != sizeof(Payload)) {
++    return;
++  }
++  Payload p;
++  std::memcpy(&p, payloadPtr, sizeof p);
++  const wgpu::Texture xfb = g_xfbs[p.slot % kSlots];
++  if (!xfb || !(xfb.GetUsage() & wgpu::TextureUsage::RenderAttachment) || !(xfb.GetUsage() & wgpu::TextureUsage::CopySrc)) {
++    return;
++  }
++  const uint32_t w = xfb.GetWidth(), h = xfb.GetHeight();
++  const auto format = xfb.GetFormat();
++  if (!g_mono || g_mono.GetWidth() != w || g_mono.GetHeight() != h || g_mono.GetFormat() != format) {
++    const wgpu::TextureDescriptor desc{
++        .label = "VR screen picture",
++        .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::CopySrc,
++        .dimension = wgpu::TextureDimension::e2D,
++        .size = {w, h, 1},
++        .format = format,
++        .mipLevelCount = 1,
++        .sampleCount = 1,
++    };
++    g_mono = ctx.device.CreateTexture(&desc);
++    g_monoView = g_mono.CreateView();
++  }
++  if (!make_pipeline(ctx.device, format)) {
++    return;
++  }
++  g_monoAspect = p.aspect;
++  const wgpu::TexelCopyTextureInfo src{.texture = xfb};
++  const wgpu::TexelCopyTextureInfo dst{.texture = g_mono};
++  const wgpu::Extent3D extent{w, h, 1};
++  cmd.CopyTextureToTexture(&src, &dst, &extent);
++
++  const auto xfbView = xfb.CreateView();
++  const std::array attachments{wgpu::RenderPassColorAttachment{
++      .view = xfbView,
++      .loadOp = wgpu::LoadOp::Clear,
++      .storeOp = wgpu::StoreOp::Store,
++      .clearValue = {0.0, 0.0, 0.0, 1.0},
++  }};
++  const wgpu::RenderPassDescriptor passDesc{
++      .label = "VR screen pass", .colorAttachmentCount = attachments.size(), .colorAttachments = attachments.data()};
++  const auto pass = cmd.BeginRenderPass(&passDesc);
++  pass.SetPipeline(g_pipeline);
++  pass.SetViewport(0.f, 0.f, static_cast<float>(w), static_cast<float>(h), 0.f, 1.f);
++  for (int e = 0; e < 2; ++e) {
++    const std::array bindings{
++        wgpu::BindGroupEntry{.binding = 0, .buffer = ctx.uniformBuffer, .offset = p.eye[e].offset, .size = 64},
++        wgpu::BindGroupEntry{.binding = 1, .textureView = g_monoView},
++        wgpu::BindGroupEntry{.binding = 2, .sampler = g_sampler},
++    };
++    const wgpu::BindGroupDescriptor bindDesc{.layout = g_layout, .entryCount = bindings.size(), .entries = bindings.data()};
++    const auto bindGroup = ctx.device.CreateBindGroup(&bindDesc);
++    const uint32_t x0 = e == 0 ? 0 : w / 2, x1 = e == 0 ? w / 2 : w;
++    pass.SetScissorRect(x0, 0, x1 - x0, h);
++    pass.SetBindGroup(0, bindGroup, 0, nullptr);
++    pass.Draw(4);
++  }
++  pass.End();
++}
++
++std::atomic<bool> g_logged{false};
++} // namespace
++
++bool record() noexcept {
++  const auto& s = gx::g_gxState;
++  if (!s.stereo || s.vrMode != gx::VrModeScreen || !detail::xfb_copied_this_frame()) {
++    return false;
++  }
++  const auto source = detail::xfb_present_source();
++  // the picture's shape as shown (GX_AURORA_SET_VR_LAYERS), else the render target's
++  const auto target = get_render_target_size();
++  if (!source.texture || target.x == 0 || target.y == 0) {
++    return false;
++  }
++  if (g_task == InvalidEncoderTask) {
++    g_task = register_encoder_task_type(EncoderTaskDescriptor{.label = "VR screen", .callback = encode});
++    if (g_task == InvalidEncoderTask) {
++      return false;
++    }
++  }
++  // The screen: a rectangle facing the seat, the picture's shape as the window shows it
++  // (the render target's own shape is not always it: letterboxed cinematics are drawn into a
++  // shorter one, which the presentation stretches)
++  const float aspect = s.vrPictureAspect > 0.f ? s.vrPictureAspect
++                                               : static_cast<float>(target.x) / static_cast<float>(target.y);
++  const float hx = s.vrScreenHalfWidth, hy = hx / aspect;
++  const auto& c = s.vrScreenCenter;
++  const float tx = s.vrGameTanX > 0.f ? s.vrGameTanX : 0.7f, ty = s.vrGameTanY > 0.f ? s.vrGameTanY : 0.4f;
++  Payload p{};
++  for (int e = 0; e < 2; ++e) {
++    const auto& m = s.stereoPose[e];
++    auto t = s.stereoTan[e];
++    if (!(t[1] > t[0] && t[2] > t[3])) {
++      t = {-tx, tx, ty, -ty};
++    }
++    std::array<float, 16> corners{};
++    for (int k = 0; k < 4; ++k) {
++      const float px = c[0] + (k & 1 ? hx : -hx), py = c[1] + (k & 2 ? -hy : hy), pz = c[2];
++      const float ex = m[0] * px + m[1] * py + m[2] * pz + m[3];
++      const float ey = m[4] * px + m[5] * py + m[6] * pz + m[7];
++      const float ez = m[8] * px + m[9] * py + m[10] * pz + m[11];
++      const float w = -ez;
++      const float x = 2.f / (t[1] - t[0]) * ex + (t[1] + t[0]) / (t[1] - t[0]) * ez;
++      const float y = 2.f / (t[2] - t[3]) * ey + (t[2] + t[3]) / (t[2] - t[3]) * ez;
++      // into the eye's half of the picture; depth halfway (clips what is behind the eye)
++      corners[k * 4 + 0] = 0.5f * x + (e == 0 ? -0.5f : 0.5f) * w;
++      corners[k * 4 + 1] = y;
++      corners[k * 4 + 2] = 0.5f * w;
++      corners[k * 4 + 3] = w;
++    }
++    p.eye[e] = push_uniform(reinterpret_cast<const uint8_t*>(corners.data()), sizeof corners);
++    if (p.eye[e].size == 0) {
++      return false;
++    }
++  }
++  p.slot = g_nextSlot++ % kSlots;
++  p.aspect = aspect;
++  g_xfbs[p.slot] = source.texture;
++  if (!push_encoder_task(g_task, &p, sizeof p)) {
++    return false;
++  }
++  if (!g_logged.exchange(true)) {
++    Log.info("VR screen: the picture ({}x{}) shown on a screen {:.2f} wide at {:.2f}, {:.2f}, {:.2f}",
++             source.size.width, source.size.height, 2.f * hx, c[0], c[1], c[2]);
++  }
++  return true;
++}
++
++wgpu::Texture mono() noexcept { return g_mono; }
++float mono_aspect() noexcept { return g_monoAspect; }
++
++} // namespace aurora::gfx::vr_screen
+diff --git a/lib/gfx/vr_screen.hpp b/lib/gfx/vr_screen.hpp
+new file mode 100644
+index 0000000..cc0e738
+--- /dev/null
++++ b/lib/gfx/vr_screen.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++// Red Three VR: the screen cutscenes and menus are shown on (GX_AURORA_SET_VR_LAYERS, mode 2).
++
++#include <webgpu/webgpu_cpp.h>
++
++namespace aurora::gfx::vr_screen {
++
++// Game thread, at the end of a frame (before the frame's passes are finished): in screen mode, and
++// when the game composed a picture this frame, records the screen's drawing: the picture (the XFB)
++// is kept as it is (mono) and the XFB is redrawn as each eye sees a flat screen showing it, side by
++// side. true: recorded.
++bool record() noexcept;
++
++// Render thread, on a frame record() recorded: the picture as the game composed it (the screen's
++// contents), for a headset's own layer.
++wgpu::Texture mono() noexcept;
++float mono_aspect() noexcept; // its shape as the window shows it
++
++} // namespace aurora::gfx::vr_screen
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 8adb18c..2279f74 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1345,6 +1345,78 @@ static void push_gx_draw_one(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::
+   });
+ }
+ 
++// VR layers (GX_AURORA_SET_VR_LAYERS, play): where a draw goes in each eye. 3D stays the eye's
++// view of the scene but for the HUD's own (GX_AURORA_SET_VR_HUD_3D: on the panel with the HUD).
++// 2D covering the whole picture (fades, flashes) stays over the whole eye; the HUD and other laid-out
++// 2D (text) go on the HUD panel; what the game placed where its camera puts a point (aim reticles,
++// screen-position and projected sprites, screen-space 2D) goes on the sight plane, which spans the
++// game's own field of view, so it stays over what it marks.
++// An orthographic draw covering the whole picture (its extent as the widescreen scales leave it)
++static bool vr_fills_picture(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
++  const auto& s = g_gxState;
++  const auto& proj = s.proj;
++  const PosLayout layout = pos_layout(fmt);
++  float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
++  for (u32 i = 0; i < vtxCount; ++i) {
++    Vec4<float> mv;
++    if (!vertex_mv_pos(layout, verts + i * vtxSize, mv)) {
++      return false;
++    }
++    const float x = proj.m0[0] * mv[0] + proj.m0[1] * mv[1] + proj.m0[2] * mv[2] + proj.m0[3];
++    const float y = proj.m1[0] * mv[0] + proj.m1[1] * mv[1] + proj.m1[2] * mv[2] + proj.m1[3];
++    const float nx = x * s.projXScale + s.projXAdd, ny = y * s.projYScale + s.projYAdd;
++    minX = std::min(minX, nx), maxX = std::max(maxX, nx);
++    minY = std::min(minY, ny), maxY = std::max(maxY, ny);
++  }
++  return minX <= -0.95f && maxX >= 0.95f && minY <= -0.95f && maxY >= 0.95f;
++}
++
++// On the VR screen (mono): an orthographic draw filling the picture from a copy of a frame drawn
++// for two eyes (vrLeftEyeCopy)
++static bool vr_left_eye_copy(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
++  const auto& s = g_gxState;
++  if (!s.stereo || s.vrMode != VrModeScreen || s.projType != GX_ORTHOGRAPHIC) {
++    return false;
++  }
++  bool stereoCopy = false;
++  for (u32 i = 0; i < s.numTevStages && i < s.tevStages.size(); ++i) {
++    const auto map = s.tevStages[i].texMapId;
++    if (map == GX_TEXMAP_NULL || static_cast<u32>(map) >= s.loadedTextures.size()) {
++      continue;
++    }
++    if (const auto it = s.copyTextures.find(s.loadedTextures[map].data); it != s.copyTextures.end() && it->second.stereo) {
++      stereoCopy = true;
++    }
++  }
++  return stereoCopy && vr_fills_picture(fmt, verts, vtxCount, vtxSize);
++}
++
++static u8 vr_layer(GXPrimitive prim, GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
++  const auto& s = g_gxState;
++  if (!s.stereo || s.vrMode != VrModePlay) {
++    return VrLayerEye;
++  }
++  if (s.projType != GX_ORTHOGRAPHIC) {
++    return s.vrHud3D ? VrLayerPanel : VrLayerEye;
++  }
++  const PosLayout layout = pos_layout(fmt);
++  if (vr_fills_picture(fmt, verts, vtxCount, vtxSize)) {
++    return VrLayerEye;
++  }
++  if (s.screenSpace2D) {
++    return VrLayerSight;
++  }
++  if (s.hud2D) {
++    return VrLayerPanel;
++  }
++  float ox, oy;
++  if (is_screen_sprite(prim, vtxCount) || sProjected2D.on ||
++      (s.projectedSprites && projected_sprite_origin(layout, ox, oy))) {
++    return VrLayerSight;
++  }
++  return s.notHud ? VrLayerPanel : VrLayerSight;
++}
++
+ // Stereo (GX_AURORA_SET_STEREO): a draw into the scene's viewport (not a small render-to-texture
+ // one) goes in twice, squeezed into the left and then the right half of the target, with the eye's
+ // pose in its projection (shader_info.cpp, draw_projection).
+@@ -1353,6 +1425,11 @@ static bool stereo_draw() noexcept {
+   if (!s.stereo || s.logicalViewport.width < 400.f || s.logicalViewport.height < 200.f) {
+     return false;
+   }
++  // VR screen (GX_AURORA_SET_VR_LAYERS 2): the game's own picture, put on a screen in each eye at
++  // the end of the frame (gfx/vr_screen.cpp)
++  if (s.vrMode == VrModeScreen) {
++    return false;
++  }
+   // A 2D draw that samples an EFB copy draws back what the game copied of the scene, which already
+   // holds both eyes side by side: drawn once over the whole picture it lands on itself (each half
+   // on its eye). Split, each eye would get both halves squeezed.
+@@ -1362,7 +1439,12 @@ static bool stereo_draw() noexcept {
+       if (map == GX_TEXMAP_NULL || static_cast<u32>(map) >= s.loadedTextures.size()) {
+         continue;
+       }
+-      if (s.copyTextures.contains(s.loadedTextures[map].data)) {
++      if (const auto it = s.copyTextures.find(s.loadedTextures[map].data); it != s.copyTextures.end()) {
++        // (VR layers: a piece of the HUD drawn from a small render-to-texture copy - the radar's
++        // - is not the scene: drawn in each eye, on the HUD panel)
++        if (s.vrMode == VrModePlay && s.hud2D && it->second.width < 400) {
++          continue;
++        }
+         return false;
+       }
+     }
+@@ -1370,8 +1452,31 @@ static bool stereo_draw() noexcept {
+   return true;
+ }
+ 
++// R2_VR_DRAW_LOG=<n> (Red Three, tests): the first n 2D (or HUD 3D) draws made while the VR layers
++// are in play, with what stereo and the layers made of them
++static void vr_draw_log(bool split) noexcept {
++  static const long budget = [] {
++    const char* e = std::getenv("R2_VR_DRAW_LOG");
++    return e && *e ? std::atol(e) : 0L;
++  }();
++  static long logged = 0;
++  const auto& s = g_gxState;
++  if (logged >= budget || s.vrMode != VrModePlay || (s.projType != GX_ORTHOGRAPHIC && !s.vrHud3D)) {
++    return;
++  }
++  ++logged;
++  const auto& p = s.proj;
++  Log.info("VR draw: {} {} vp {}x{} at {},{} (render {}x{}) split {} layer {} hud2D {} notHud {} hud3D {} "
++           "proj {:.3f} {:.3f} {:.3f} {:.3f} / {:.3f} {:.3f} {:.3f} {:.3f} game tan {:.3f} {:.3f}",
++           logged, s.projType == GX_ORTHOGRAPHIC ? "ortho" : "persp", s.logicalViewport.width,
++           s.logicalViewport.height, s.logicalViewport.left, s.logicalViewport.top, s.renderViewport.width,
++           s.renderViewport.height, split, s.vrLayer, s.hud2D, s.notHud, s.vrHud3D, p.m0[0], p.m0[1], p.m0[2], p.m0[3],
++           p.m2[0], p.m2[1], p.m2[2], p.m2[3], s.vrGameTanX, s.vrGameTanY);
++}
++
+ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
+                          u32 numIndices) noexcept {
++  vr_draw_log(stereo_draw());
+   if (!stereo_draw()) {
+     push_gx_draw_one(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+     return;
+@@ -1463,6 +1568,21 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+     }
+   }
+ 
++  if (g_gxState.vrMode == VrModePlay) {
++    const u8 layer = vr_layer(static_cast<GXPrimitive>(prim), fmt, verts, vtxCount, vtxSize);
++    if (layer != g_gxState.vrLayer) {
++      g_gxState.vrLayer = layer;
++      g_gxState.dirty |= DirtyUniform;
++    }
++  }
++  if (g_gxState.vrMode == VrModeScreen || g_gxState.vrLeftEyeCopy) {
++    const bool leftEye = vr_left_eye_copy(fmt, verts, vtxCount, vtxSize);
++    if (leftEye != g_gxState.vrLeftEyeCopy) {
++      g_gxState.vrLeftEyeCopy = leftEye;
++      g_gxState.dirty |= DirtyUniform;
++    }
++  }
++
+   const bool triangles =
+       prim == GX_QUADS || prim == GX_TRIANGLES || prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN;
+   if (g_gxState.zFreeze) {
+@@ -1759,6 +1879,33 @@ void handle_aurora(ByteReader& reader) noexcept {
+       g_gxState.headPoseSet = pose != identity || tan != std::array<float, 4>{};
+       g_gxState.dirty |= DirtyUniform;
+     }
++  } else if (subCmd == GX_AURORA_SET_VR_LAYERS) {
++    const u8 mode = reader.read<u8>();
++    std::array<float, 10> v{};
++    for (auto& f : v) {
++      f = reader.read<f32>();
++    }
++    if (std::all_of(v.begin(), v.end(), [](float f) { return std::isfinite(f); }) && mode <= VrModeScreen) {
++      auto& s = g_gxState;
++      s.vrMode = mode;
++      s.vrLayersUsed = s.vrLayersUsed || mode != 0;
++      s.vrPanelCenter = {v[0], v[1], v[2]};
++      s.vrPanelHalfWidth = std::max(v[3], 0.f);
++      s.vrSightDistance = std::max(v[4], 0.f);
++      s.vrScreenCenter = {v[5], v[6], v[7]};
++      s.vrScreenHalfWidth = std::max(v[8], 0.f);
++      s.vrPictureAspect = v[9] > 0.1f && v[9] < 10.f ? v[9] : 0.f;
++      if (mode != VrModePlay) {
++        s.vrLayer = VrLayerEye;
++      }
++      s.dirty |= DirtyUniform;
++    }
++  } else if (subCmd == GX_AURORA_SET_VR_HUD_3D) {
++    const bool on = reader.read<u8>() != 0;
++    if (on != g_gxState.vrHud3D) {
++      g_gxState.vrHud3D = on;
++      g_gxState.dirty |= DirtyUniform;
++    }
+   } else if (subCmd == GX_AURORA_SET_STEREO) {
+     const bool on = reader.read<u32>() != 0;
+     std::array<std::array<float, 12>, 2> pose{};
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index e309d8e..44b1f44 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -307,6 +307,12 @@ inline bool operator==(const AttrArray& lhs, const AttrArray& rhs) {
+ }
+ inline bool operator!=(const AttrArray& lhs, const AttrArray& rhs) { return !(lhs == rhs); }
+ 
++// VR layers (GX_AURORA_SET_VR_LAYERS): where a draw goes in each eye
++constexpr u8 VrLayerEye = 0;   // as stereo draws it (3D through the eye; 2D over the whole eye)
++constexpr u8 VrLayerPanel = 1; // on the HUD panel
++constexpr u8 VrLayerSight = 2; // on the sight plane (the game's field of view, far ahead)
++constexpr u8 VrModePlay = 1, VrModeScreen = 2;
++
+ struct GXState {
+   struct CopyTextureKey {
+     const void* dest = nullptr;
+@@ -337,6 +343,8 @@ struct GXState {
+     // wider than the console's, 1 / f: what its users' sideways tap offsets are scaled by
+     bool wideSource = false;
+     float tapScale = 1.f;
++    // Red Three VR: copied from a picture drawn for two eyes side by side (GX_AURORA_SET_STEREO)
++    bool stereo = false;
+ 
+     operator bool() const noexcept { return handle.operator bool(); }
+   };
+@@ -425,6 +433,25 @@ struct GXState {
+   std::array<std::array<float, 12>, 2> stereoPose{};
+   std::array<std::array<float, 4>, 2> stereoTan{};
+   int currentEye = -1;
++  // GX_AURORA_SET_VR_LAYERS: where 2D goes in each eye (0 off, 1 play, 2 screen), the layers'
++  // places (seat space, the game's units), and the layer of the draw being made (VrLayer)
++  u8 vrMode = 0;
++  bool vrLayersUsed = false; // (set once: the XFB can then be drawn into)
++  std::array<float, 3> vrPanelCenter{};
++  float vrPanelHalfWidth = 0.f;
++  float vrSightDistance = 0.f;
++  std::array<float, 3> vrScreenCenter{};
++  float vrScreenHalfWidth = 0.f;
++  float vrPictureAspect = 0.f; // (0: the render target's)
++  bool vrHud3D = false;
++  u8 vrLayer = 0;
++  // on the VR screen: this draw fills the picture from a copy of a frame drawn for two eyes (the
++  // pause screen's background, copied as play stopped): only its left eye is shown, over the whole
++  // picture (shader_info.cpp, draw_projection)
++  bool vrLeftEyeCopy = false;
++  // the game's own field of view (tangents) as its scene projection had it last, widescreen
++  // scales included: what an orthographic draw's NDC means
++  float vrGameTanX = 0.f, vrGameTanY = 0.f;
+   float fillShiftX = 0.f, fillShiftY = 0.f;
+   // AuroraSetWidenedAspects: perspective aspects the game already widened for the target
+   std::array<float, 8> widenedAspects{};
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index a26790f..e867edf 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -491,6 +491,54 @@ void validate_shader_config(const ShaderConfig& config, const ShaderInfo& info,
+   }
+ }
+ 
++// VR layers (GX_AURORA_SET_VR_LAYERS): a draw on the HUD panel or the sight plane, as the eye sees
++// it. The draw's clip space (x, y over w: -1..1 across the game's picture) is laid onto the layer
++// - a rectangle facing the seat, at its centre c with half extents hx, hy - in the seated head's
++// view space: p = (hx x + cx w, hy y + cy w, cz w, w); then through the eye's pose and frustum. The
++// draw's own depth is kept, scaled by the layer's distance from the eye: at a pixel every draw on
++// the layer gets the same factor, so their order stays.
++static Mat4x4<float> vr_layer_projection(const Mat4x4<float>& proj, int eye) noexcept {
++  const auto& s = g_gxState;
++  const float tx = s.vrGameTanX > 0.f ? s.vrGameTanX : 0.7f; // (before the scene's first draw)
++  const float ty = s.vrGameTanY > 0.f ? s.vrGameTanY : 0.4f;
++  float cx = 0.f, cy = 0.f, cz = 0.f, hx = 0.f, hy = 0.f;
++  if (s.vrLayer == VrLayerPanel) {
++    cx = s.vrPanelCenter[0], cy = s.vrPanelCenter[1], cz = s.vrPanelCenter[2];
++    hx = s.vrPanelHalfWidth;
++    hy = hx * ty / tx; // the picture's shape
++  } else {
++    const float d = s.vrSightDistance;
++    cz = -d;
++    hx = d * tx, hy = d * ty; // the game's own field of view
++  }
++  const auto& h = s.stereoPose[eye];
++  // eye-space rows over the draw's clip coordinates
++  std::array<Vec4<float>, 3> e;
++  for (int i = 0; i < 3; ++i) {
++    const float a = h[i * 4 + 0] * hx, b = h[i * 4 + 1] * hy;
++    const float c = h[i * 4 + 0] * cx + h[i * 4 + 1] * cy + h[i * 4 + 2] * cz + h[i * 4 + 3];
++    e[i] = proj.m0 * Vec4{a, a, a, a} + proj.m1 * Vec4{b, b, b, b} + proj.m3 * Vec4{c, c, c, c};
++  }
++  auto t = s.stereoTan[eye]; // left, right, up, down
++  if (!(t[1] > t[0] && t[2] > t[3])) {
++    t = {-tx, tx, ty, -ty}; // (no frustum given: the game's own)
++  }
++  const float sx = 2.f / (t[1] - t[0]), ox = (t[1] + t[0]) / (t[1] - t[0]);
++  const float sy = 2.f / (t[2] - t[3]), oy = (t[2] + t[3]) / (t[2] - t[3]);
++  float dist = -(h[8] * cx + h[9] * cy + h[10] * cz + h[11]);
++  if (!(dist > 1e-4f)) {
++    dist = 1e-4f;
++  }
++  Mat4x4<float> out;
++  out.m0 = e[0] * Vec4{sx, sx, sx, sx} + e[2] * Vec4{ox, ox, ox, ox};
++  out.m1 = e[1] * Vec4{sy, sy, sy, sy} + e[2] * Vec4{oy, oy, oy, oy};
++  // (a hair inside: 2D often lies exactly on the near plane, which rounding would then clip)
++  const float zs = dist * 0.9999f;
++  out.m2 = proj.m2 * Vec4{zs, zs, zs, zs};
++  out.m3 = e[2] * Vec4{-1.f, -1.f, -1.f, -1.f};
++  return out;
++}
++
+ static Mat4x4<float> draw_projection() noexcept {
+   auto proj = g_gxState.proj;
+   if constexpr (UseReversedZ) {
+@@ -499,6 +547,22 @@ static Mat4x4<float> draw_projection() noexcept {
+     proj.m2 = proj.m2 + proj.m3;
+   }
+   apply_widescreen_scale(proj);
++  // VR screen: a picture-filling draw from a copy of a frame drawn for two eyes shows the left eye's
++  // half over the whole picture: x' = 2 x + 1 (its right half falls outside)
++  if (g_gxState.vrLeftEyeCopy && g_gxState.vrMode == VrModeScreen) {
++    proj.m0 = proj.m0 * Vec4{2.f, 2.f, 2.f, 2.f} + proj.m3;
++  }
++  if (const int eye = g_gxState.currentEye; eye >= 0 && g_gxState.vrMode == VrModePlay) {
++    if (g_gxState.vrLayer != VrLayerEye) {
++      return vr_layer_projection(proj, eye);
++    }
++    // the game's field of view: what a 2D draw's NDC on the layers means
++    if (g_gxState.projType != GX_ORTHOGRAPHIC && std::abs(proj.m0[2]) < 0.05f && std::abs(proj.m1[2]) < 0.05f &&
++        proj.m0[0] > 0.f && proj.m1[1] > 0.f && !copy_source_viewport(g_gxState.logicalViewport)) {
++      g_gxState.vrGameTanX = 1.f / proj.m0[0];
++      g_gxState.vrGameTanY = 1.f / proj.m1[1];
++    }
++  }
+   // Free look: the scene's camera turned by the head (view space: p' = Rx(-pitch) Ry(yaw) p)
+   if ((g_gxState.freeLookYaw != 0.f || g_gxState.freeLookPitch != 0.f) && g_gxState.projType != GX_ORTHOGRAPHIC &&
+       std::abs(g_gxState.proj.m0[2]) < 0.05f && std::abs(g_gxState.proj.m1[2]) < 0.05f &&
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index 4f35322..e6c7da6 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -1143,4 +1143,12 @@ bool feature_enabled(wgpu::FeatureName feature) noexcept {
+   const auto& f = webgpu::g_vrFeatures;
+   return std::find(f.begin(), f.end(), feature) != f.end();
+ }
++static wgpu::Texture g_vrScreenPicture; // (render thread)
++static float g_vrScreenAspect = 0.f;
++wgpu::Texture screen_picture() noexcept { return g_vrScreenPicture; }
++float screen_aspect() noexcept { return g_vrScreenAspect; }
++void detail::set_screen_picture(wgpu::Texture picture, float aspect) noexcept {
++  g_vrScreenPicture = std::move(picture);
++  g_vrScreenAspect = aspect;
++}
+ } // namespace aurora::vr

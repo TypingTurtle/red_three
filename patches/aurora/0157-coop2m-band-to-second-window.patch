@@ -1,0 +1,112 @@
+Co-op on two monitors (Red Three, docs/TWO_MONITOR_COOP_DESIGN.md stages 2 and 3): player 2's band goes to the second
+window, not the main one. Patch 0152 made a frame that drew player 2's band (patch 0151) present the band in the main
+window instead of the XFB (VR two-player: the eyes go to the headset, the window shows player 2). With two monitors the
+main window must keep player 1's picture - the XFB, as without a band - and the band belongs to the second window's
+present target (patch 0156's mirror target). aurora::coop::set_band_away(true): the main window presents the XFB on every
+frame; a frame that drew the band presents the band to the mirror target as it is (drawn at that window's size, or a
+share of it: scaled up, no VI widening, no letterbox stretch) instead of the picture; a frame without the band still
+mirrors the picture, fitted (menus, pauses, cutscenes: both displays show the same picture). Without a mirror target the
+band is shown nowhere (frame dumps only: the headless test of stage 2). Off - the default, never called by VR two-player
+- nothing changes: one atomic load in record_xfb_present.
+A follow-up to 0156 (which may already be applied): it changes none of 0156's lines' meaning, only adds to them.
+
+diff --git a/include/aurora/vr_hooks.hpp b/include/aurora/vr_hooks.hpp
+index 521e5b0..68e5c6b 100755
+--- a/include/aurora/vr_hooks.hpp
++++ b/include/aurora/vr_hooks.hpp
+@@ -127,6 +127,15 @@ void destroy_window_target(uint64_t id) noexcept;
+ // target, fitted to its size (black bars where the shapes differ); the main window is unchanged.
+ // 0: off.
+ void set_mirror_target(uint64_t id) noexcept;
++// Two monitors (patch 0157, stage 3): player 2's band (vr2p's AuroraSetViewBand / view owner 2,
++// patch 0151) is not the main window's picture. While set, the main window presents the XFB (the
++// game's picture: player 1's) on every frame, as without a band; a frame that drew the band presents
++// the band to the mirror target (set_mirror_target) instead of the picture, as it is: drawn at that
++// window's size or a share of it (scaled up to it, black bars only where its shape differs), no VI
++// widening, no letterbox stretch. A frame without the band still mirrors the picture, fitted. Without
++// a mirror target the band is shown nowhere (frame dumps only). Off (the default): patch 0152's rule,
++// the main window shows the band - VR two-player is unchanged.
++void set_band_away(bool away) noexcept;
+ // The present budget of patch 0154 (vr::set_window_pacing), for this target alone: its own budget at
+ // its own display's refresh, its own hidden flag and counts. The main window keeps vr::set_window_pacing.
+ void set_target_pacing(uint64_t id, const vr::WindowPacing& pacing) noexcept;
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+index c542f6c..354a6df 100755
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -153,6 +153,7 @@ std::unordered_map<PresentTargetId, std::shared_ptr<present::TargetState>> g_tar
+ PresentTargetId g_nextId = 1;
+ std::atomic g_xfbTarget = InvalidPresentTarget;
+ std::atomic g_mirrorTarget = InvalidPresentTarget;  // (Red Three, patch 0156: coop::set_mirror_target)
++std::atomic_bool g_bandAway = false;                 // (Red Three, patch 0157: coop::set_band_away)
+ 
+ std::shared_ptr<present::TargetState> find_target(PresentTargetId id) {
+   std::lock_guard lock{g_targetsMutex};
+@@ -384,6 +385,7 @@ PresentTargetId xfb_target() noexcept { return g_xfbTarget.load(std::memory_orde
+ namespace present {
+ 
+ PresentTargetId mirror_target() noexcept { return g_mirrorTarget.load(std::memory_order_acquire); }
++bool band_away() noexcept { return g_bandAway.load(std::memory_order_acquire); }
+ 
+ bool is_sdl_xfb() noexcept {
+   const auto target = find_target(xfb_target());
+@@ -800,6 +802,12 @@ void destroy_window_target(uint64_t id) noexcept {
+ 
+ void set_mirror_target(uint64_t id) noexcept { gfx::g_mirrorTarget.store(id, std::memory_order_release); }
+ 
++void set_band_away(bool away) noexcept {
++  gfx::g_bandAway.store(away, std::memory_order_release);
++  CoopLog.info("player 2's band: {}", away ? "not the main window's picture (patch 0157: the mirror target's in a frame that drew it)"
++                                           : "the main window's picture in a frame that drew it (patch 0152)");
++}
++
+ void set_target_pacing(uint64_t id, const vr::WindowPacing& pacing) noexcept {
+   const auto target = gfx::find_target(id);
+   if (!target) {
+diff --git a/lib/gfx/present_target.hpp b/lib/gfx/present_target.hpp
+index 79f4179..5b8081c 100755
+--- a/lib/gfx/present_target.hpp
++++ b/lib/gfx/present_target.hpp
+@@ -43,6 +43,8 @@ bool replace_xfb_surface(const AuroraSurfaceDesc& desc);
+ 
+ // Red Three, co-op on two monitors (patch 0156): the target the frame's picture is mirrored to (0: none)
+ PresentTargetId mirror_target() noexcept;
++// Red Three, two monitors (patch 0157): player 2's band is not the main window's picture (coop::set_band_away)
++bool band_away() noexcept;
+ bool is_sdl_xfb() noexcept;
+ // Rebinds the primary SDL target's surface after it was released or lost.
+ bool ensure_sdl_target();
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 782d008..d672282 100755
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -841,7 +841,10 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   // Red Three, VR two-player: a frame that drew player 2's band shows the band, as it is (it is the
+   // window's shape and drawn for it: no VI widening, no letterbox stretch, no present aspect); the
+   // XFB, both eyes, stays the headset's (frameEncode gets xfb_present_source)
+-  const bool band = g_bandCopied && g_band.view;
++  // (patch 0157, two monitors: with the band away the main window keeps the XFB - player 1's picture -
++  // and the band goes to the mirror target below)
++  const bool bandAway = present::band_away();
++  const bool band = g_bandCopied && g_band.view && !bandAway;
+   if (band) {
+     source = g_band;
+     scaleX = 1.f;
+@@ -856,9 +859,16 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   // picture, fitted to its own window (the 48:9 squeeze below is the main window's own)
+   const auto mirrorId = present::mirror_target();
+   webgpu::TextureWithSampler mirrorSource;
+-  const float mirrorScaleX = scaleX, mirrorScaleY = scaleY;
++  float mirrorScaleX = scaleX, mirrorScaleY = scaleY;
+   if (mirrorId != InvalidPresentTarget) [[unlikely]] {
+     mirrorSource = source;
++    // (patch 0157: a frame that drew player 2's band, with the band away, gives the mirror target the
++    // band as it is - drawn for that window: no VI widening, no letterbox stretch)
++    if (bandAway && g_bandCopied && g_band.view) {
++      mirrorSource = g_band;
++      mirrorScaleX = 1.f;
++      mirrorScaleY = 1.f;
++    }
+   }
+   // Red Three (GX_AURORA_SET_PRESENT_ASPECT): a frame wider than the aspect asked for is squeezed
+   // to it, and the present viewport centers it with black at the sides. Only in a window wider

@@ -46,6 +46,20 @@ static_assert(kUsa.sdaRefreshHz == 0x7F78u && rt::game::kAddrGLRP64.sdaRefreshHz
 // kTatooineTimeVerified).
 static_assert(kUsa.sdaTimeOfDay == 0x7C90u && rt::game::kAddrGLRP64.sdaTimeOfDay == 0x7C90u &&
               rt::game::kAddrGWXJ13.sdaTimeOfDay == 0x7C90u);
+// Added for any_craft (no literal before it): r13-31880, the mission BuildHangar (0x7F334490)
+// stored at 0x7F334534. Europe and Japan: the same offset assumed, not checked in their code, so
+// only the USA build reads it (settings.h kAnyCraftVerified).
+// Added for same_craft (no literal before it): r13-32660, the level object (0x7F4B63C8 reads it;
+// the co-op notes' "level object r13-0x7F94"). Europe and Japan as above (kAnyCraftVerified).
+static_assert(kUsa.sdaLevelObject == 0x7F94u && rt::game::kAddrGLRP64.sdaLevelObject == 0x7F94u &&
+              rt::game::kAddrGWXJ13.sdaLevelObject == 0x7F94u);
+// Added for same_craft (no literal before it): r13-31908, the level number the level factory
+// 0x7F31ACE8 stores (0x7F31AE88 and three more), before the new level's pointers are stored.
+// Europe and Japan as above (kAnyCraftVerified).
+static_assert(kUsa.sdaLevelNumber == 0x7CA4u && rt::game::kAddrGLRP64.sdaLevelNumber == 0x7CA4u &&
+              rt::game::kAddrGWXJ13.sdaLevelNumber == 0x7CA4u);
+static_assert(kUsa.sdaHangarMission == 0x7C78u && rt::game::kAddrGLRP64.sdaHangarMission == 0x7C78u &&
+              rt::game::kAddrGWXJ13.sdaHangarMission == 0x7C78u);
 
 // hle_game_glre64.cpp as written at e0019af: The GPU ring and the matrix streams' stores.
 static_assert(kUsa.streamFlushLr == 0x7F3A95DCu);
@@ -105,22 +119,44 @@ static_assert(kUsa.turretAim5Fn == 0x7F46FDF8u);
 static_assert(kUsa.ringLendFn == 0x8000A7A4u);
 static_assert(kUsa.viewMapRowsFn == 0x7F20C4CCu);
 
-// hle_game_glre64.cpp of the flight stick line (hotas-only d143717) as written there.
+// hle_game_glre64.cpp of the VR / flight stick line (hotas-menu-nav 171e054) as written there.
+static_assert(kUsa.sdaGameClock == 0x7B00u && kUsa.sdaBase - kUsa.sdaGameClock == 0x800A0DA0u);
+static_assert(kUsa.sdaBase - kUsa.sdaRefreshHz == 0x800A0928u && kUsa.sdaBase - kUsa.sdaRefreshPeriod == 0x800A092Cu);
+static_assert(kUsa.sdaBase - kUsa.sdaPlayers == 0x800A88A0u - 0x790Cu);
+static_assert(kUsa.videoPeriodConst == 0x7F6879C4u);
+static_assert(kUsa.terrainRowsAngle == 0x7F687CA8u);
+static_assert(kUsa.sdaBase - kUsa.sdaTerrain == 0x800A88A0u - 0x6B0Cu && kUsa.sdaBase - kUsa.sdaTerrainViews == 0x800A88A0u - 0x6B10u);
+// (the level number the VR camera log reads is sceneRowValue's word, 0x7F66C9F0, pinned above)
+static_assert(kUsa.viewports == 0x7F837F1Cu && kUsa.viewportCount == 0x7F837F7Du);
 static_assert(kUsa.padRecords == 0x7F812BC8u);
 static_assert(kUsa.worldUp == 0x7F814E30u);
 static_assert(kUsa.playerObjects == 0x7F845158u);
 static_assert(kUsa.fighterPitchFloor == 0x7F7711C8u);
 static_assert(kUsa.fighterLimitsRet == 0x7F441020u);
+static_assert(kUsa.targetingMarks == 0x7F5B4AB4u && kUsa.targetingMarksEnd == 0x7F5B51C8u);
+static_assert(kUsa.cmdCrossIcons == 0x7F5B670Cu && kUsa.cmdCrossDraw == 0x7F5B6A1Cu && kUsa.cmdCrossDrawEnd == 0x7F5B705Cu &&
+              kUsa.sdaBase - kUsa.sdaCmdCross == 0x800A88A0u - 0x66D0u);
+// (the D-pad's three: Europe and Japan inferred from the shift of TargetingHud and sceneCameraRet
+// around them, game_addr.h - this pins that they were written that way)
+constexpr bool crossShift(const rt::game::Addrs& a) {
+    const uint32_t d = a.targetingHud - kUsa.targetingHud;
+    return a.sceneCameraRet - kUsa.sceneCameraRet == d && a.cmdCrossIcons - kUsa.cmdCrossIcons == d &&
+           a.cmdCrossDraw - kUsa.cmdCrossDraw == d && a.cmdCrossDrawEnd - kUsa.cmdCrossDrawEnd == d &&
+           a.sdaCmdCross == kUsa.sdaCmdCross;
+}
+static_assert(crossShift(rt::game::kAddrGLRP64) && crossShift(rt::game::kAddrGWXJ13), "game_addr.h: a D-pad address off its shift");
 static_assert(kUsa.fighterRatesFn == 0x7F43F5ECu && kUsa.fighterLimitsFn == 0x7F440FE4u && kUsa.fighterRotateFn == 0x7F441AB4u);
 static_assert(kUsa.fighterSpeed1Fn == 0x7F4478ECu && kUsa.fighterSpeed2Fn == 0x7F44C3E0u && kUsa.fighterSpeed3Fn == 0x7F451B5Cu &&
               kUsa.fighterSpeed4Fn == 0x7F46448Cu && kUsa.fighterSpeed5Fn == 0x7F46A494u && kUsa.fighterSpeed6Fn == 0x7F48CC0Cu);
-// The limiter's return address keeps its offset in every release (the function's instructions
-// are the USA ones).
-constexpr bool sameStickOffsets(const rt::game::Addrs& a) {
-    return a.fighterLimitsRet - a.fighterLimitsFn == kUsa.fighterLimitsRet - kUsa.fighterLimitsFn;
+// The return address and the target loops keep their offsets in every release (the functions'
+// instructions are the USA ones).
+constexpr bool sameVrOffsets(const rt::game::Addrs& a) {
+    return a.fighterLimitsRet - a.fighterLimitsFn == kUsa.fighterLimitsRet - kUsa.fighterLimitsFn &&
+           a.targetingMarks - a.targetingHud == kUsa.targetingMarks - kUsa.targetingHud &&
+           a.targetingMarksEnd - a.targetingHud == kUsa.targetingMarksEnd - kUsa.targetingHud;
 }
-static_assert(sameStickOffsets(rt::game::kAddrGLRP64) && sameStickOffsets(rt::game::kAddrGWXJ13),
-              "game_addr.h: the flight stick's limiter return address does not keep its USA offset");
+static_assert(sameVrOffsets(rt::game::kAddrGLRP64) && sameVrOffsets(rt::game::kAddrGWXJ13),
+              "game_addr.h: a VR line return address or loop bound does not keep its USA offset");
 
 // Japan (GWXJ13): the functions these return addresses sit in have the USA's instructions (read
 // from both discs), so each address keeps its offset from the function's start or from its
@@ -151,12 +187,16 @@ static_assert(kJp.sdaBase == kUsa.sdaBase && kJp.sdaGpuRing == kUsa.sdaGpuRing &
               kJp.sdaFifoReady == kUsa.sdaFifoReady && kJp.pagerPtr == kUsa.pagerPtr &&
               kJp.salAIBufferBase == kUsa.salAIBufferBase && kJp.heapMallocState == kUsa.heapMallocState &&
               kJp.hudTransform == kUsa.hudTransform);
+// The terrain's small-data slots: the same in Europe and Japan (TerrainSetup at 0x7F35CE74 and
+// 0x7F35CF5C there reads r13-0x6B0C and stores r13-0x6B10 as the USA one does).
+static_assert(kJp.sdaTerrain == kUsa.sdaTerrain && kJp.sdaTerrainViews == kUsa.sdaTerrainViews &&
+              rt::game::kAddrGLRP64.sdaTerrain == kUsa.sdaTerrain && rt::game::kAddrGLRP64.sdaTerrainViews == kUsa.sdaTerrainViews);
 
 // An entry added to the table without a check above fails here: count the entries.
 #define R2_GAME_ADDR_COUNT(name, glre64, glrp64, gwxj13, why) +1
 constexpr int kEntries = 0 R2_GAME_ADDRS(R2_GAME_ADDR_COUNT);
 #undef R2_GAME_ADDR_COUNT
-static_assert(kEntries == 83, "a new game_addr.h entry needs its check in game_addr_check.cpp");
+static_assert(kEntries == 101, "a new game_addr.h entry needs its check in game_addr_check.cpp");
 
 #if !defined(R2_GAME_ID) || defined(R2_GAME_GLRE64)
 // A USA build reads the USA column.

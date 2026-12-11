@@ -89,6 +89,16 @@ void timeBaseInit();
 u32 guestClockSeconds();  // the game's clock now: seconds since 2000-01-01 00:00 (local time)
 u32 rtcSeconds();         // what the EXI real-time clock reads (hw.cpp)
 extern u64 g_warpTb;  // total idle skip (events.cpp)
+// Deterministic guest clock (events.cpp; experimental netplay): the guest's time moves only with
+// the guest (detAdvance where it reads time or polls hardware; idle jumps to the next event)
+void setDeterministic(bool on);
+bool deterministic();
+void detAdvanceOn(u64 ticks);
+extern bool g_detLoops;  // (set with the deterministic clock, events.cpp)
+// Inline so the default build's MMIO and time base reads pay one load and branch, no call
+inline void detAdvance(u64 ticks) {
+    if (g_detLoops) [[unlikely]] detAdvanceOn(ticks);
+}
 u64 tbHostNow();  // the host's clock in time base units (tbNow less any idle skip, events.cpp)                       // guest time base (40.5 MHz)
 u64 timerThreadCpuUs();  // events.cpp: CPU time the event timer thread has used, in us (0: not known)
 void schedule(int id, u64 atTb);   // (re)arm event id at time base value
@@ -155,8 +165,12 @@ double secondsSinceMovieRead();   // hw.cpp: guest seconds since the disc last r
 void hwInit();
 void viFrameHook();  // called once per guest frame (XFB handoff)
 bool viIsFramebuffer(u32 addr);  // hw.cpp: has the VI been told to scan out this XFB?
-void viSetRate(int fps);   // hw.cpp: retrace rate (60 = 59.94 Hz NTSC, or 90/120/144)
+void viSetRate(double fps);  // hw.cpp: retrace rate (60 = 59.94 Hz NTSC, or 90/120/144; R2_GAME_HZ=hmd/2 37.5)
 double viRate();           // current retrace rate in Hz
+// hw.cpp (R2_GAME_HZ=hmd: vr/openxr.cpp locks the retrace to the headset's frames): the next
+// retrace that much later (negative: earlier), in ns; added up until it comes, at most 1/32 of a
+// period a retrace
+void viTrim(int64_t ns);
 u32 viRetraceCount();      // retraces so far
 bool benchUncap();         // events.cpp: R2_BENCH_UNCAP=<retrace> (test only), retraces on demand from then on
 extern u64 g_benchViWanted;  // events.cpp/hw.cpp: the held retrace's due time
@@ -172,7 +186,27 @@ bool cinematicSkip();                         // hle_game.cpp: a cinematic is be
 std::string aiClockText();  // hw.cpp: perf lines - how late audio blocks came, blocks skipped (since the last call)
 bool aiCatchUpPending();  // hw.cpp: an audio (AI) block is due and MusyX may take it (threads.cpp safepoint)
 bool aiCatchUpStep();     // hw.cpp: start that block now if MusyX is ready for it
+bool cinematicShown();                        // hle_game.cpp: a cinematic or movie is on screen (VR screen)
+bool movieShown();                            // hle_game.cpp: of those, a movie (pre-rendered: always on the VR screen)
+bool hudPanelsOn();                           // hle_game.cpp: the HUD's panels are on (a mission, in play or paused)
+bool missionTimerOn();                        // hle_game.cpp: the mission timer is wanted (mission_timer or R2_MISSION_TIMER=1)
+bool missionTimerShown(float* seconds);       // hle_game.cpp: the mission timer is shown now, with the game's mission clock (s)
+float vrChaseScale();                         // hle_game.cpp: VR: the world scale's factor this frame (R2_VR_CHASE_SCALE in the chase view; else 1)
+// VR: what the culling did with the scene's camera in its last update (hle_game_glre64.cpp; game
+// thread: gx_bridge.cpp copies it in the frame's main job and formats it only for F10's dump)
+struct VrCullDiag {
+    u32 camera = 0, held = 0, alt = 0, calls = 0;
+    bool head = false, checked = false, fresh = false, turned = false, reach = false;
+    float tanX0 = 0.f, tanY0 = 0.f, volX = 0.f, volY = 0.f, farDist = 0.f, farK = 1.f, yaw = 0.f, pitch = 0.f, lead = 0.f, margin = 0.f;
+    s32 rows = 0, room = 0;
+    float rowsFactor = 0.f;
+};
+VrCullDiag vrCullDiagNow();
+std::string vrCullNote(const VrCullDiag& d);
+u32 cameraCuts();                             // hle_game.cpp: VR: player 1's camera's cuts so far (R2_VR_CUTSCENE_CAM; game thread: gx_bridge.cpp reads it in the frame's main job)
 float cinematicHoldProgress();                // hle_game.cpp: 0-1 while B is held to skip one (0: not held)
+int p1AssistSwitch(int which);                 // hle_game_glre64.cpp: player 1's auto roll (0) / auto level (1), the game's own switch: 1 on, 0 off, -1 not available (F1 CONTROLS rows)
+void setP1AssistSwitch(int which, bool on);    // hle_game_glre64.cpp: set it (applied on the game's thread at its next frame)
 bool moviePlaying();                          // hle_game_glre64.cpp: a movie is streaming
 bool skyDitherHooked();                       // hle_game_glre64.cpp: game_dither works in this release (DitherStage hooked)
 extern u16 g_injectButtons;                   // input.cpp: pressed on port 1 for the game (the cinematic skip)
@@ -224,6 +258,8 @@ int recorded(int item);
 void record(int item, bool on);
 }  // namespace unlocks
 
+void vr2pBeforeSave();  // hle_game_glre64.cpp: R2_VR_2P=window: player 2's field of view put back before a save state
+
 namespace gfx {
 bool menuOpen();  // gfx/menu.cpp: the settings menu has the controls (the game sees idle pads)
 bool launcherShowing();  // gfx/menu.cpp: the launcher is up (the game has not started)
@@ -236,6 +272,27 @@ void setHudAnchoring(bool on);  // gfx/menu.cpp: widescreen HUD pieces at the sc
 u32 lastFrameDraws();  // gfx/gx_bridge.cpp: draws in the last presented frame (a movie: one or two)
 void notePictureLines(u32 lines);  // gfx/gx_bridge.cpp: the lines of the picture a camera was just built for (Aurora's letterbox factor; game thread)
 float movieCenterAbove();  // gfx/gx_bridge.cpp: a movie is shown at 16:9 in windows wider than this (0: none)
+bool vrInPlay();       // gfx/gx_bridge.cpp: both eyes are drawn and the frame is play (the VR layers' play, not the VR screen)
+bool vrOnScreen();     // gfx/gx_bridge.cpp: VR is on and the frame goes on the VR screen (the game's own picture: menus, movies, pause)
+bool vr2pWindowPlay(); // gfx/gx_bridge.cpp: R2_VR_2P=window and the last frame was co-op play's split screen (player 2's camera gets the window's shape)
+bool vr2pAtlasOn();    // gfx/gx_bridge.cpp: R2_VR_2P=1 (or, unset, the setting vr_two_player) with VR or the stereo test (VR two-player stage 2; decided once at start)
+void vr2pWindowPixels(int w, int h);  // gfx/gx_bridge.cpp: the window's pixels (menu.cpp, each frame): stage 2's band for player 2
+float vr2pBandAspect();  // gfx/gx_bridge.cpp: stage 2: player 2's band's shape (width / height; 0: none yet)
+bool vr2pBorderless();         // gfx/gx_bridge.cpp: stage 5: R2_VR_2P=1 and the window starts borderless (not R2_VR_2P_WINDOWED=1 / R2_WINDOW)
+bool vr2pBorderlessHeld();     // ... and F11 has not switched it since (applyDisplaySettings keeps it borderless)
+void vr2pBorderlessRelease();  // F11: the window mode is the player's from now on
+void vr2pPacingBegin(s64 ns);  // gfx/gx_bridge.cpp: stage 5 (main thread): the frame start's wait (aurora_begin_frame)
+void vr2pPacingFrame(s64 endNs);  // ... each frame's end: the window's state and display to Aurora, both cadences every 30 s
+// >>> coop2m stage 1
+int coop2mPlayerAlone();  // gfx/gx_bridge.cpp: two-monitor co-op stage 1's test: R2_COOP_2M=p1 -> 1, =p2 -> 2 (that player alone fills the window); stage 2: =1 -> 3 (both, player 2 in the band); else 0
+// <<< coop2m stage 1
+// >>> vr2m (VR + two monitors: notes vr2m_stages.md)
+bool vr2mWanted();         // gfx/gx_bridge.cpp: VR two-player on AND vr_two_player_two_monitors=1 (R2_VR_2M=1/0 overrides) - decided once at start
+bool vr2mFromCoop();       // gfx/gx_bridge.cpp: VR two-player was turned on by "Two players: two monitors" with VR on (Dec 10)
+bool coopAsksVr2pOn();     // gfx/gx_bridge.cpp: "Two players: two monitors" (or R2_COOP_2M=1) with VR on - decided once at start
+float vr2pWindowCapNow();  // gfx/gx_bridge.cpp: the window's presents cap (Hz) while it bites (the game over it), else 0
+// <<< vr2m
+bool cmdCrossWanted();  // gfx/gx_bridge.cpp: hle marks the command cross's pieces (two HUD players; off only with R2_CROSS_OFF=1)
 u32 widenedAspects(float* out, u32& count);  // gfx/menu.cpp: the list (at most 8) and its generation
 u32 widenedAspectsGen();
 void noteWidenedAspect(float aspect, bool deferred = false);  // gfx/menu.cpp: a projection aspect a camera was widened to (deferred: Aurora gets it at the next frame boundary; for game-thread hooks mid-frame)
@@ -272,6 +329,36 @@ struct TriggerView {
     float clickAt[2];
 };
 int portTriggers(TriggerView& v, int port = 0);  // port 0 or 1 (player 1 or 2)
+// R2_COOP_SPEED_LOG=1 (log only; hle_game_glre64.cpp coopSpeedLine): ports 1 and 2 at each stage
+// of poll() since the last coopInputTake, lowest..highest of each value, so a second's line can say
+// whether one player's controller reached the other player's port, and at which stage.
+struct CoopStage {  // one port at one stage
+    // stick X, Y, C-stick X, Y (-128..127; the device stage: SDL's own sign, Y down), triggers L, R (0..255)
+    int lo[6] = {1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30};
+    int hi[6] = {-(1 << 30), -(1 << 30), -(1 << 30), -(1 << 30), -(1 << 30), -(1 << 30)};
+    u32 orButtons = 0, andButtons = ~0u;  // the buttons word, OR and AND over the period
+    u32 n = 0;                            // readings
+    void add(const int v[6], u32 buttons) {
+        for (int i = 0; i < 6; i++) lo[i] = v[i] < lo[i] ? v[i] : lo[i], hi[i] = v[i] > hi[i] ? v[i] : hi[i];
+        orButtons |= buttons, andButtons &= buttons, n++;
+    }
+    int span(int i) const { return n ? hi[i] - lo[i] : 0; }
+    bool buttonsMoved() const { return n && orButtons != andButtons; }
+};
+struct CoopInputPeriod {
+    CoopStage dev[2];    // the port's own controller read from SDL directly (not through Aurora's port routing)
+    CoopStage keys[2];   // the keyboard, on the port that has its bindings: [0] keys down, buttons word = which (a hash)
+    CoopStage aurora[2]; // the port as Aurora's PADRead gave it (controller and keyboard), before the flight stick
+    CoopStage stick[2];  // the flight stick's part: the port after hotas::apply, on readings where it changed it
+    CoopStage extra[2];  // the port after gyro aiming, touch controls, the skip's taps or a test script, where they changed it
+    CoopStage si[2];     // what the SI poll answers the game (padState: after shaping, menu idling, mutes)
+    u32 polls = 0, devPolls = 0;  // polls; polls with the controllers read (the controller lock held)
+    u32 samePolls = 0;            // polls in which ports 1 and 2 resolved to the same controller
+    u32 menuPolls = 0, mutedPolls = 0, idlePolls[2] = {};  // the menu open; a hotkey muting; the port idled after the menu
+    bool devFromAurora[2] = {};   // the port's controller is not an SDL gamepad (an adapter or none): dev = Aurora's port
+    int stickPort = -1;           // the port the flight stick plays as (0-based; -1: none). Its part on the other port is a bleed.
+};
+void coopInputTake(CoopInputPeriod& out);  // the period so far; a new one starts
 // The game thread may call SDL's controller API while this is held. Not held: the input thread
 // is updating the controllers, maybe a device scan of seconds - use the previous state instead.
 class JoystickAccess {

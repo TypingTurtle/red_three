@@ -13,6 +13,7 @@
 // corner brackets and scanlines, Star Wars crawl gold for titles, the radar's amber for
 // highlights, Bahnschrift (Windows' DIN-style face) for type.
 #include "gx_bridge.h"
+#include "coop2m_window.h"  // (co-op on two monitors: its rows, stage 5)
 
 #include <unordered_map>
 
@@ -52,13 +53,18 @@
 #include "../mods.h"
 #include "../achievements.h"
 #include "../cpu_speed.h"
+#include "../ds5_triggers.h"
 #include "../update.h"
 #include "../gyro.h"
 #include "../runtime.h"
 #include "../hw/gx_fifo.h"
 #include "../game.h"
 #include "../savestate.h"
+#include "../vr/openxr.h"
 #include "../settings.h"
+#if __has_include("../netplay.h")
+#include "../netplay.h"
+#endif
 
 // the header's game (the launcher and the in-game menu)
 #define kSeries "ROGUE SQUADRON III"
@@ -207,6 +213,9 @@ bool s_focus = false;  // just opened: focus the window
 // The launcher: this menu before the game boots (gx_bridge.cpp runLauncher), with the game's
 // start on its first row; B / Esc / F1 / Back do not close it. s_launch: start was chosen.
 bool s_launcher = false, s_launch = false;
+// the panel's corners as drawMenu last drew it, with its glow and corner brackets (the ImGui display's
+// pixels): the part of the ImGui overlay the headset shows (VR: vr::xr::menuFrame)
+ImVec2 s_panelShownA, s_panelShownB;
 u64 s_fpsFrames = 0, s_fpsTb = 0;
 float s_fps = 0.f;
 // automated runs: nobody's controller drives the menu (or opens it over a scripted test)
@@ -227,9 +236,11 @@ int s_section = 0;
 int s_rowSel[SectionCount] = {};    // each page's selected row
 int s_rowCount[SectionCount] = {};  // the rows each page had when it was last drawn
 bool s_stickConnected = false;      // a joystick that is not a gamepad is connected (hotasProfilePoll)
-// The FLIGHT STICK tab only where it can matter: "Use a flight stick" on or a flight stick
-// connected; otherwise the tabs (and the LB / RB order) are the release's. The page showing stays.
-bool sectionShown(int i) { return i != FlightStick || i == s_section || settings::get().hotas || s_stickConnected; }
+// The FLIGHT STICK tab only where it can matter: the setting on, a flight stick connected, or VR
+// asked for (R2_VR, settings vr=1); otherwise the tabs are the release's. The page showing stays.
+bool sectionShown(int i) {
+    return i != FlightStick || i == s_section || settings::get().hotas || s_stickConnected || vr::xr::wanted();
+}
 // the next tab shown from i in direction dir (+1 / -1)
 int nextSection(int i, int dir) {
     for (int n = 0; n < SectionCount; n++) {
@@ -933,6 +944,22 @@ void switchEditPlayer() {
     logf("menu", "controls: showing player %d's", s_editPlayer + 1);
 }
 
+const char* p2AssistLabel(settings::P2Assist a) {
+    switch (a) {
+    case settings::P2Assist::On: return "On";
+    case settings::P2Assist::Off: return "Off";
+    default: return "Same as player 1";
+    }
+}
+
+const char* triggerFeelLabel(settings::TriggerFeel f) {
+    switch (f) {
+    case settings::TriggerFeel::Low: return "Low";
+    case settings::TriggerFeel::High: return "High";
+    default: return "Medium";
+    }
+}
+
 const char* stickCurveLabel(settings::StickCurve c) {
     switch (c) {
     case settings::StickCurve::Linear: return "Linear";
@@ -1085,7 +1112,7 @@ void triggerMeter() {
 }
 
 // a bar from lo to hi percent (steps of `step` from the controller / keys, any value by mouse)
-bool percentRow(const char* text, int& v, const char* help, int lo = 0, int hi = 100, int step = 5) {
+bool percentRow(const char* text, int& v, const char* help, int lo = 0, int hi = 100, int step = 5, const char* fmt = "%d%%") {
     const bool sel = rowBegin(text, help);
     const float w = 380.f * s_ui, h = ImGui::GetFrameHeight();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1115,7 +1142,7 @@ bool percentRow(const char* text, int& v, const char* help, int lo = 0, int hi =
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text, sel ? vec(kGold) : vec(kText));
-    ImGui::Text("%d%%", nv);
+    ImGui::Text(fmt, nv);
     ImGui::PopStyleColor();
     if (nv == v) return false;
     v = nv;
@@ -1200,6 +1227,7 @@ void pageBrowse(settings::Settings& s);
 
 // --- updates (update.cpp): a newer release, its download and install, the restart into it ---
 void infoRow(const char* text, const std::string& value, const char* help, ImU32 col);  // (below)
+bool netplayActive();  // (below)
 void openUrl(const std::string& url) {
     if (!SDL_OpenURL(url.c_str())) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
     else logf("menu", "opened %s", url.c_str());
@@ -1250,12 +1278,8 @@ void updateSection() {
                           kAmber))
                 update::install();
         } else if (buttonRow("Update", "OPEN THE DOWNLOAD PAGE",
-                             u.noAsset  ? "The new release has no download for this build's disc release: see its "
-                                          "release page."
-                             : u.noSums ? "The new release has no checksum list (SHA256SUMS.txt), so this copy cannot "
-                                          "check the download: get the new version from its release page."
-                                        : "This copy cannot replace itself (built from source, or not the release download): "
-                                          "get the new version from its release page.",
+                             "This copy cannot replace itself (built from source, or not the release download): "
+                             "get the new version from its release page.",
                              kAmber)) {
             openUrl(u.pageUrl);
         }
@@ -1305,6 +1329,142 @@ void updatePoll() {
     if (autoRestart && !done && update::status().phase == update::Phase::Ready) {
         done = true;
         restartIntoUpdate();
+    }
+}
+
+// Co-op on two monitors (docs/TWO_MONITOR_COOP_DESIGN.md, stage 5; experimental): the mode's rows on
+// the SCREEN part of the Display page, shown only when the PC has a second display (or this session
+// runs the mode). The mode, the swap, player 2's display and resolution are decided once at start
+// (gx_bridge.cpp coop2mMode, coop2m_window.cpp placeMain / chooseDisplay, gx_bridge.cpp
+// coop2mBandPixels): a change is saved and marked NEXT START, and the session keeps running as it
+// started - never half of the mode. The field of view applies at once (hle_game_glre64.cpp reads it
+// at each camera update). An R2_COOP_2M* variable set for the run decides instead of the row (the
+// row's description says so). Swap is next start because it moves both windows to the other
+// display and makes the picture, player 2's band and the render target anew: that has not run
+// mid-session yet.
+static void coopTwoMonitorsRows() {
+    settings::Settings& st = settings::get();
+    static const bool startOn = coop2mPlayerAlone() == 3 || coopAsksVr2pOn();  // (Dec 10: with VR on, VR two-player's way)
+    static const bool startSwap = st.coopTwoMonitorsSwap;
+    static const int startDisplay = st.coopTwoMonitorsDisplay, startRes = st.coopTwoMonitorsRes;
+    const int state = coop2m::sessionState();
+    if (coop2m::displayCount() < 2 && state == 0) return;
+    const auto envNote = [](const char* name) {
+        static std::string t;
+        const char* e = getenv(name);
+        t = e && *e ? std::string(" ") + name + "=" + e + " is set for this run and decides instead of this row." : std::string();
+        return t;
+    };
+    {
+        static std::string help;
+        help = std::string("EXPERIMENTAL. On: in two-player missions (co-op and versus) each player gets a whole display of "
+                           "their own instead of half of the split screen - player 1 this window, player 2 a second "
+                           "borderless window on another display. Menus, the ship select, the pause screen and movies show "
+                           "on both, and this menu too. With VR on, player 1 plays in the headset (this window shows player 1's view) "
+                           "and player 2 on the second display. With one display or the 48:9 aspect it stays off. ") +
+               (state == 1   ? "Now: on. "
+                : state == 2 ? "Now: resting - no second display; the split screen until one is plugged in. "
+                             : "") +
+               (st.coopTwoMonitors != startOn ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_COOP_2M");
+        const char* text = "Two players: two monitors";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int cur = st.coopTwoMonitors ? 1 : 0;
+        const char* shown = cur ? (startOn ? "ON" : "ON (NEXT START)") : (startOn ? "OFF (NEXT START)" : "OFF");
+        const int next = choiceStep(cur, 2, selector(text, shown, cur > 0, cur < 1, sel), sel);
+        if (next != cur) {
+            st.coopTwoMonitors = next == 1;
+            s_changed = true;
+        }
+    }
+    if (!st.coopTwoMonitors && !startOn) return;
+    {
+        static std::string help;
+        help = std::string("On: player 1 - and this menu - on the other display, player 2 on this one. ") +
+               (st.coopTwoMonitorsSwap != startSwap ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_COOP_2M_SWAP");
+        const char* text = "Swap the players' monitors";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int cur = st.coopTwoMonitorsSwap ? 1 : 0;
+        const bool later = st.coopTwoMonitorsSwap != startSwap;
+        const char* shown = cur ? (later ? "ON (NEXT START)" : "ON") : (later ? "OFF (NEXT START)" : "OFF");
+        const int next = choiceStep(cur, 2, selector(text, shown, cur > 0, cur < 1, sel), sel);
+        if (next != cur) {
+            st.coopTwoMonitorsSwap = next == 1;
+            s_changed = true;
+        }
+    }
+    {
+        int n = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&n);
+        const int cur = std::clamp(st.coopTwoMonitorsDisplay, 0, 16);
+        char shown[160];
+        if (cur == 0) {
+            snprintf(shown, sizeof shown, "AUTOMATIC");
+        } else if (ids && cur <= n) {
+            const char* name = SDL_GetDisplayName(ids[cur - 1]);
+            snprintf(shown, sizeof shown, "DISPLAY %d: %s", cur, name ? name : "?");
+        } else {
+            snprintf(shown, sizeof shown, "DISPLAY %d (NOT CONNECTED)", cur);
+        }
+        SDL_free(ids);
+        if (cur != startDisplay) strncat(shown, " (NEXT START)", sizeof shown - strlen(shown) - 1);
+        static std::string help;
+        help = std::string("The display player 2's window opens on. Automatic: the first display that is not the game "
+                           "window's. A display that is the game window's own or not connected leaves it automatic. ") +
+               (cur != startDisplay ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_COOP_2M_DISPLAY");
+        const char* text = "Player 2's monitor";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int last = std::max(n, cur);  // (a display chosen earlier and now unplugged stays reachable)
+        const int next = choiceStep(cur, last + 1, selector(text, shown, cur > 0, cur < last, sel), sel);
+        if (next != cur) {
+            st.coopTwoMonitorsDisplay = next;
+            s_changed = true;
+        }
+    }
+    {
+        // the factor on the split screen's vertical field of view: 1.33 is one-player play's look
+        static const int kFov[] = {100, 110, 120, 133, 145, 160};
+        constexpr int nFov = int(std::size(kFov));
+        int cur = 0;
+        for (int i = 0; i < nFov; i++)
+            if (std::abs(kFov[i] - st.coopTwoMonitorsFov) < std::abs(kFov[cur] - st.coopTwoMonitorsFov)) cur = i;
+        char shown[64];
+        snprintf(shown, sizeof shown, "%d%%%s", st.coopTwoMonitorsFov,
+                 st.coopTwoMonitorsFov == 133 ? " (ONE-PLAYER LOOK)" : st.coopTwoMonitorsFov == 100 ? " (SPLIT SCREEN'S)" : "");
+        static std::string help;
+        help = std::string("How much each player sees, in percent of the split screen's own view. 133% looks like one-player "
+                           "play (the default); 100% is the split screen's tighter, zoomed-in view. Applies at once.") +
+               envNote("R2_COOP_2M_FOV");
+        const char* text = "Field of view (both players)";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int next = choiceStep(cur, nFov, selector(text, shown, cur > 0, cur < nFov - 1, sel), sel);
+        if (next != cur) {  // (a value typed into settings.ini between the steps snaps to the nearest one)
+            st.coopTwoMonitorsFov = kFov[next];
+            s_changed = true;
+        }
+    }
+    {
+        static const int kRes[] = {25, 50, 75, 100};
+        constexpr int nRes = int(std::size(kRes));
+        int cur = 0;
+        for (int i = 0; i < nRes; i++)
+            if (std::abs(kRes[i] - st.coopTwoMonitorsRes) < std::abs(kRes[cur] - st.coopTwoMonitorsRes)) cur = i;
+        char shown[64];
+        snprintf(shown, sizeof shown, "%d%%%s", st.coopTwoMonitorsRes, st.coopTwoMonitorsRes != startRes ? " (NEXT START)" : "");
+        static std::string help;
+        help = std::string("Player 2's picture in percent of their display's pixels, stretched to it. Lower is lighter on the "
+                           "graphics card (and its memory) and softer to look at. ") +
+               (st.coopTwoMonitorsRes != startRes ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_COOP_2M_RES");
+        const char* text = "Player 2's resolution";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int next = choiceStep(cur, nRes, selector(text, shown, cur > 0, cur < nRes - 1, sel), sel);
+        if (next != cur) {
+            st.coopTwoMonitorsRes = kRes[next];
+            s_changed = true;
+        }
     }
 }
 
@@ -1370,7 +1530,10 @@ void pageDisplay(settings::Settings& s) {
         quitToDesktop();
     }
     heading("SCREEN");
-    if (toggleRow("Fullscreen", s.fullscreen, "Also F11 or Alt+Enter.")) s_changed = s_display = true;
+    if (toggleRow("Fullscreen", s.fullscreen, "Also F11 or Alt+Enter.")) {
+        vr2pBorderlessRelease();  // (VR two-player: the borderless start is the player's to change, as with F11)
+        s_changed = s_display = true;
+    }
     if (enumRow("Internal resolution", s.resolution, settings::resolutionName,
                 "What the game renders at. Window size follows the window; 4K renders 2160 lines whatever the window size."))
         s_changed = s_display = true;
@@ -1426,7 +1589,29 @@ void pageDisplay(settings::Settings& s) {
             s_changed = s_display = true;
         }
     }
+    coopTwoMonitorsRows();  // (co-op on two monitors: shown with a second display)
+    {
+        // (coop_partner_cross: gfx/gx_bridge.cpp, the command cross; applies at once)
+        static const char* const kShown[] = {"GREEN", "NORMAL", "HIDDEN"};
+        const char* text = "Partner's command cross";
+        const bool sel = rowBegin(text,
+                                  "Co-op: when your partner gives a wingman command, their command cross (the D-pad cross) "
+                                  "also shows in your picture. Green: tinted green there, so you can tell it is theirs. "
+                                  "Normal: as the game draws it. Hidden: only in their own picture. Your own cross never "
+                                  "changes. Two monitors, VR two-player and the split screen's other half.");
+        const int cur = std::clamp(s.coopPartnerCross, 0, 2);
+        const int next = choiceStep(cur, 3, selector(text, kShown[cur], cur > 0, cur < 2, sel), sel);
+        if (next != cur) {
+            s.coopPartnerCross = next;
+            s_changed = true;
+        }
+    }
     if (toggleRow("HUD at screen edges", s.hudEdges, "Widescreen: the flight HUD sits at the edges of the screen."))
+        s_changed = true;
+    if (settings::kMissionTimerVerified &&  // (the USA release only: settings.h)
+        toggleRow("Mission timer", s.missionTimer,
+                  "A small timer in the top-left corner during a mission: the game's own mission clock, the completion "
+                  "time on the results screen. It stops in pause and cutscenes as the game's does."))
         s_changed = true;
     if (toggleRow("Draw the whole wide view", s.wideCulling,
                   "Widescreen: the game draws everything in the wider view (off: objects at the sides of the screen "
@@ -1439,13 +1624,20 @@ void pageDisplay(settings::Settings& s) {
     if (toggleRow("Fill menu backgrounds", s.tileMenus,
                   "Widescreen: the menus' panel backgrounds repeat into the sides of the screen."))
         s_changed = true;
-    // (issues #19, #28; hle_DitherStage: only in releases whose hooks.txt has it)
-    if (skyDitherHooked() &&
-        toggleRow("Sky dither pattern", s.gameDither,
-                  "The game adds a dither pattern to the sky, made for the GameCube's 640x480. At higher "
-                  "resolutions and on wide screens it shows as a grid of dots or a checker. Off: a smooth sky. "
-                  "A change shows when the game next sets up the sky."))
-        s_changed = true;
+    // (issues #19, #28; hle_DitherStage: only in releases whose hooks.txt has it). In a netplay session
+    // both machines draw the host's choice, fixed at the handshake (the stage is written to the memory
+    // both hash), so the row only shows it there, as the hangar rows on the Cheats page do.
+    if (skyDitherHooked()) {
+        const char* kSkyDitherHelp =
+            "The game adds a dither pattern to the sky, made for the GameCube's 640x480. At higher "
+            "resolutions and on wide screens it shows as a grid of dots or a checker. Off: a smooth sky. "
+            "A change shows when the game next sets up the sky.";
+        if (netplayActive())
+            infoRow("Sky dither pattern", s.gameDither ? "ON (netplay: the host's)" : "OFF (netplay: the host's)",
+                    kSkyDitherHelp, kDim);
+        else if (toggleRow("Sky dither pattern", s.gameDither, kSkyDitherHelp))
+            s_changed = true;
+    }
     heading("PERFORMANCE");
     if (std::size(settings::kFpsChoices) > 1 &&
         fpsRow("Frame rate", s.fps, "Above 60 the game runs more frames per second at its normal speed."))
@@ -1556,11 +1748,43 @@ void fitLabelColumn(int n, const char* (*label)(int)) {
     s_valueX = std::max(s_valueX, std::min(want, room));
 }
 
+// a netplay session is on (netplay.cpp; a tree without netplay has none)
+bool netplayActive() {
+#if __has_include("../netplay.h")
+    return netplay::active();
+#else
+    return false;
+#endif
+}
+
 void pageCheats(settings::Settings& s) {
     // a little more air between the rows than the other pages: a long list of switches
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.f * s_ui, 16.f * s_ui));
     struct PopSpacing { ~PopSpacing() { ImGui::PopStyleVar(); } } popSpacing;
     if (unlocks::count() > 0) fitLabelColumn(unlocks::count(), unlocks::name);
+    // any_craft (hle_game_glre64.cpp anyCraftFrame; the USA release only: settings::kAnyCraftVerified),
+    // above the passcodes in the launcher and in the game alike.
+    // In a netplay session both machines run the host's values, fixed at the handshake (the hangar
+    // code latches them), so the rows only show them there: a change could not take effect.
+    const bool netLocked = netplayActive();
+    const char* kAnyCraftHelp =
+        "Every craft the hangar has a bay for can be flown in any mission that lets you choose your craft, "
+        "passcode craft included. A mission may not be completable in an unsuitable craft (no tow cable, "
+        "bombs or room to land); missions with no hangar, or a fixed craft, stay as they are. Switched off in "
+        "a hangar, the added craft stay until the next one. Experimental.";
+    const char* kSameCraftHelp =
+        "In a co-op hangar both players may choose the same craft (two X-wings, two Falcons): a craft "
+        "one player has taken stays open to the other. Single-player hangars are not changed. "
+        "Experimental.";
+    if (settings::kAnyCraftVerified && netLocked) {
+        infoRow("Any craft in the hangar", s.anyCraft ? "ON (netplay: the host's)" : "OFF (netplay: the host's)",
+                kAnyCraftHelp, kDim);
+        infoRow("Both players, same craft", s.sameCraft ? "ON (netplay: the host's)" : "OFF (netplay: the host's)",
+                kSameCraftHelp, kDim);
+    } else if (settings::kAnyCraftVerified) {
+        if (toggleRow("Any craft in the hangar", s.anyCraft, kAnyCraftHelp)) s_changed = true;
+        if (toggleRow("Both players, same craft", s.sameCraft, kSameCraftHelp)) s_changed = true;
+    }
     if (s_launcher && unlocks::recorded(0) >= 0) {
         // before the game has started: the record in the settings, put into the game's save
         // when it loads (as if the codes had been entered in Options > Passcodes)
@@ -2489,6 +2713,167 @@ void pageMods(settings::Settings& s) {
     status();
 }
 
+// VR two-player (docs/VR_TWO_PLAYER_DESIGN.md, stage 6): the mode's rows on the VR part of the page,
+// shown only with VR on. The mode itself, player 2's window and display and the picture's resolution
+// are decided once at start (gx_bridge.cpp vr2pAtlas, vr2pBorderless, vr2pPlaceWindow,
+// vr2pWindowPixels): a change is saved and marked NEXT START, and this session keeps running as it
+// started - never half of the mode. Player 2's field of view applies at once (hle_game_glre64.cpp
+// reads it at each camera update). An R2_VR_2P* variable set for the run decides instead of the row
+// (the row's description says so).
+void vrTwoPlayerRows() {
+    settings::Settings& st = settings::get();
+    // (what this session started with: the first draw of the menu comes after the start's decisions)
+    static const bool startOn = vr2pAtlasOn();
+    static const bool startWindowed = st.vrTwoPlayerWindowed;
+    static const int startDisplay = st.vrTwoPlayerDisplay, startRes = st.vrTwoPlayerRes;
+    const auto envNote = [](const char* name) {
+        static std::string t;
+        const char* e = getenv(name);
+        t = e && *e ? std::string(" ") + name + "=" + e + " is set for this run and decides instead of this row." : std::string();
+        return t;
+    };
+    {
+        static std::string help;
+        help = std::string("On: in the game's co-op missions player 1 plays in the headset and player 2 on the monitor, each "
+                           "with their own whole view and HUD instead of the split screen. The VR settings above (head "
+                           "tracking, eye height, the HUD panel) are player 1's only; both players hear the same sound. "
+                           "Menus, the ship select, the pause screen and movies are shown to both. The monitor no longer "
+                           "shows the headset's view in co-op play. ") +
+               (st.vrTwoPlayer != startOn ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_VR_2P");
+        const char* text = "Two players: headset + monitor";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int cur = st.vrTwoPlayer ? 1 : 0;
+        const char* shown = cur ? (startOn ? "ON" : "ON (NEXT START)")
+                                : vr2mFromCoop() ? "ON (TWO MONITORS)"  // (Dec 10: on from "Two players: two monitors")
+                                : (startOn ? "OFF (NEXT START)" : "OFF");
+        const int next = choiceStep(cur, 2, selector(text, shown, cur > 0, cur < 1, sel), sel);
+        if (next != cur) {
+            st.vrTwoPlayer = next == 1;
+            s_changed = true;
+        }
+    }
+    if (!st.vrTwoPlayer && !startOn) return;
+    {
+        static std::string help;
+        help = std::string("Borderless: player 2's picture fills the display chosen below. Window: a plain window that can be "
+                           "moved and sized (the picture follows its size). F11 switches either way at any time. ") +
+               (st.vrTwoPlayerWindowed != startWindowed ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_VR_2P_WINDOWED");
+        const char* text = "Player 2's window";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int cur = st.vrTwoPlayerWindowed ? 1 : 0;
+        const bool later = st.vrTwoPlayerWindowed != startWindowed;
+        const char* shown = cur ? (later ? "WINDOW (NEXT START)" : "WINDOW") : (later ? "BORDERLESS (NEXT START)" : "BORDERLESS");
+        const int next = choiceStep(cur, 2, selector(text, shown, cur > 0, cur < 1, sel), sel);
+        if (next != cur) {
+            st.vrTwoPlayerWindowed = next == 1;
+            s_changed = true;
+        }
+    }
+    {
+        int n = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&n);
+        const int cur = std::clamp(st.vrTwoPlayerDisplay, 0, 16);
+        char shown[160];
+        if (cur == 0) {
+            snprintf(shown, sizeof shown, "MAIN DISPLAY");
+        } else if (ids && cur <= n) {
+            const char* name = SDL_GetDisplayName(ids[cur - 1]);
+            snprintf(shown, sizeof shown, "DISPLAY %d: %s", cur, name ? name : "?");
+        } else {
+            snprintf(shown, sizeof shown, "DISPLAY %d (NOT CONNECTED)", cur);
+        }
+        SDL_free(ids);
+        if (cur != startDisplay) strncat(shown, " (NEXT START)", sizeof shown - strlen(shown) - 1);
+        static std::string help;
+        help = std::string("The display player 2's window opens on: the main display, or another one as the system numbers "
+                           "them (with a single display there is only the main one). A display that is not connected at the "
+                           "start leaves the window on the main display. ") +
+               (cur != startDisplay ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.");
+        const char* text = "Player 2's display";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int last = std::max(n, cur);  // (a display chosen earlier and now unplugged stays reachable)
+        const int next = choiceStep(cur, last + 1, selector(text, shown, cur > 0, cur < last, sel), sel);
+        if (next != cur) {
+            st.vrTwoPlayerDisplay = next;
+            s_changed = true;
+        }
+    }
+    {
+        // >>> vr2m: VR + two monitors (gx_bridge.cpp vr2mWanted; next start, as the rows above)
+        static const bool startTwo = vr2mWanted();
+        const int state = coop2m::vr2mState();
+        static std::string help;
+        help = std::string("EXPERIMENTAL. On, with a second display: player 2 plays on a borderless window of their own on "
+                           "the display chosen above (MAIN DISPLAY: the first one that is not this window's), and this window "
+                           "shows a copy of player 1's left eye for people watching (the whole eye, black bars at the sides). "
+                           "Menus, the pause screen and movies show on both. With one display: as when off - player 2 in this "
+                           "window. ") +
+               (state == 1   ? "Now: on. "
+                : state == 2 ? "Now: resting - no second display; player 2 in this window until one is plugged in. "
+                             : "") +
+               (st.vrTwoPlayerTwoMonitors != startTwo ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_VR_2M");
+        const char* text = "Player 2 on a second monitor";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int cur = st.vrTwoPlayerTwoMonitors ? 1 : 0;
+        const bool fromCoop = !cur && coopAsksVr2pOn() && startTwo;  // (Dec 10: on from "Two players: two monitors")
+        const bool later = st.vrTwoPlayerTwoMonitors != startTwo && !fromCoop;
+        const char* shown = fromCoop ? "ON (TWO MONITORS)"
+                                     : cur ? (later ? "ON (NEXT START)" : "ON") : (later ? "OFF (NEXT START)" : "OFF");
+        const int next = choiceStep(cur, 2, selector(text, shown, cur > 0, cur < 1, sel), sel);
+        if (next != cur) {
+            st.vrTwoPlayerTwoMonitors = next == 1;
+            s_changed = true;
+        }
+        // <<< vr2m
+    }
+    {
+        // the factor on the split screen's vertical field of view: 1.33 is one-player play's look
+        static const int kFov[] = {100, 110, 120, 133, 145, 160};
+        constexpr int nFov = int(std::size(kFov));
+        int cur = 0;
+        for (int i = 0; i < nFov; i++)
+            if (std::abs(kFov[i] - st.vrTwoPlayerFov) < std::abs(kFov[cur] - st.vrTwoPlayerFov)) cur = i;
+        char shown[64];
+        snprintf(shown, sizeof shown, "%d%%%s", st.vrTwoPlayerFov,
+                 st.vrTwoPlayerFov == 133 ? " (ONE-PLAYER LOOK)" : st.vrTwoPlayerFov == 100 ? " (SPLIT SCREEN'S)" : "");
+        static std::string help;
+        help = std::string("How much player 2 sees, in percent of the split screen's own view. 133% looks like one-player "
+                           "play (the default); 100% is the split screen's tighter, zoomed-in view. Applies at once.") +
+               envNote("R2_VR_2P_FOV");
+        const char* text = "Player 2's field of view";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int next = choiceStep(cur, nFov, selector(text, shown, cur > 0, cur < nFov - 1, sel), sel);
+        if (next != cur) {  // (a value typed into settings.ini between the steps snaps to the nearest one)
+            st.vrTwoPlayerFov = kFov[next];
+            s_changed = true;
+        }
+    }
+    {
+        static const int kRes[] = {25, 50, 75, 100};
+        constexpr int nRes = int(std::size(kRes));
+        int cur = 0;
+        for (int i = 0; i < nRes; i++)
+            if (std::abs(kRes[i] - st.vrTwoPlayerRes) < std::abs(kRes[cur] - st.vrTwoPlayerRes)) cur = i;
+        char shown[64];
+        snprintf(shown, sizeof shown, "%d%%%s", st.vrTwoPlayerRes, st.vrTwoPlayerRes != startRes ? " (NEXT START)" : "");
+        static std::string help;
+        help = std::string("Player 2's picture in percent of the window's pixels, stretched to the window. Lower is lighter on "
+                           "the graphics card (and its memory) and softer to look at. ") +
+               (st.vrTwoPlayerRes != startRes ? "TAKES EFFECT AT THE NEXT START." : "Takes effect at the next start.") +
+               envNote("R2_VR_2P_RES");
+        const char* text = "Player 2's resolution";
+        const bool sel = rowBegin(text, help.c_str(), true);
+        const int next = choiceStep(cur, nRes, selector(text, shown, cur > 0, cur < nRes - 1, sel), sel);
+        if (next != cur) {
+            st.vrTwoPlayerRes = kRes[next];
+            s_changed = true;
+        }
+    }
+}
+
 void stickyBand(bool begin);
 void pageControls() {
     stickyBand(true);
@@ -2593,6 +2978,41 @@ void pageControls() {
                   "from RB to the right stick click. Changes the controller's bindings below."))
         s_changed = true;
     triggerMeter();
+    if (p2) {  // (player 1's are the game's own: its Settings page in the pause menu, and the rows below)
+        heading("FLIGHT ASSISTS");
+        if (enumRow("Auto roll", st.p2AutoRoll, p2AssistLabel,
+                    "Player 2's auto roll in two-player play: the wings roll back level once the stick is let go after a bank. Same as player 1: player 1's (the rows on player 1's page, "
+                    "which the game's own Settings page shows). On / Off: player 2's own, whatever player 1 has. The "
+                    "game's own rows can no longer change them. Fighters; applies at once."))
+            s_changed = true;
+        if (enumRow("Auto level", st.p2AutoLevel, p2AssistLabel,
+                    "Player 2's auto level in two-player play: the game's AUTO LEVEL switch. "
+                    "Same as player 1: player 1's (the rows on player 1's page). On / Off: player 2's own, whatever player "
+                    "1 has. The game's own rows can no longer change them. Fighters; applies at once."))
+            s_changed = true;
+    } else if (!s_launcher && p1AssistSwitch(0) >= 0) {
+        // player 1's: the game's own two switches (hle_game_glre64.cpp p1AssistFrame; the USA build only,
+        // hidden elsewhere and in the launcher). Kept in the game's save, not in settings.ini.
+        heading("FLIGHT ASSISTS");
+        const char* kRollHelp =
+            "Player 1's auto roll: the wings roll back level once the stick is let go after a bank. The game's own switch, kept in the game's save and written to the memory card at "
+            "the game's next save. The game's Settings page (pause menu, Options) shows it but can no longer change it. "
+            "In one-player play it is the only one. Player 2's are on player 2's page. Fighters; applies at once.";
+        const char* kLevelHelp =
+            "Player 1's auto level: the game's AUTO LEVEL switch, kept "
+            "in the game's save; the game's Settings page shows it but can no longer change it. "
+            "Player 2's are on player 2's page. Fighters; applies at once.";
+        if (netplayActive()) {
+            infoRow("Auto roll", p1AssistSwitch(0) == 1 ? "ON (netplay: in the game's pause menu)" : "OFF (netplay: in the game's pause menu)",
+                    kRollHelp, kDim);
+            infoRow("Auto level", p1AssistSwitch(1) == 1 ? "ON (netplay: in the game's pause menu)" : "OFF (netplay: in the game's pause menu)",
+                    kLevelHelp, kDim);
+        } else {
+            bool roll = p1AssistSwitch(0) == 1, level = p1AssistSwitch(1) == 1;
+            if (toggleRow("Auto roll", roll, kRollHelp)) setP1AssistSwitch(0, roll);
+            if (toggleRow("Auto level", level, kLevelHelp)) setP1AssistSwitch(1, level);
+        }
+    }
     if (!p2) {
         st.stickDeadzone = feel.stickDeadzone;
         st.cStickDeadzone = feel.cStickDeadzone;
@@ -2713,6 +3133,20 @@ void pageControls() {
                        25, 150, 5))
             s_changed = true;
     }
+    // (only while a player's controller is a DualSense: without one, the rows below keep their places)
+    if (ds5::anyConnected()) {
+        heading("DUALSENSE");
+        if (toggleRow("Adaptive triggers", st.adaptiveTriggers,
+                      "A DualSense's L2 / R2 in flight: the throttle (R2) resists lightly, then firmer where the GameCube "
+                      "trigger clicks (full boost); the brake (L2) has that firmer point alone; a trigger you bound fire "
+                      "to shakes while firing. Off in menus, the pause screen and cutscenes. Each player's DualSense "
+                      "follows that player. Only ever sent to a DualSense; Steam Input shows it as an Xbox controller, "
+                      "and then nothing happens."))
+            s_changed = true;
+        if (enumRow("Trigger feel strength", st.adaptiveTriggerStrength, triggerFeelLabel,
+                    "How firm the adaptive triggers are. Medium: the default."))
+            s_changed = true;
+    }
     heading("ON-SCREEN BUTTONS");
     {
         const bool sel = rowBegin("Button prompts", "The buttons the game shows in its prompts (the button each GameCube "
@@ -2768,8 +3202,11 @@ void pageControls() {
     if (buttonRow("Reset hotkeys", "RESET", "Puts back the original hotkeys of the device shown."))
         hotkeys::resetDefaults(s_hotkeyPad);
     static const char* const kHotkeyNames[settings::HkCount] = {"Save state", "Load state", "Next slot", "Previous slot",
-                                                                "Texture packs on / off", "Frame dump (as F10)"};
+                                                                "Texture packs on / off", "Frame dump (as F10)",
+                                                                "VR: reset seated position"};
     for (int a = 0; a < settings::HkCount; a++) {
+        // (the VR recenter only with VR asked for: its binding stays saved, hotkeys.cpp live)
+        if (a == settings::HkVrRecenter && !vr::xr::wanted()) continue;
         ImGui::PushID(100 + a);
         const bool capturing = hotkeys::captureAction() == a || s_pendingHotkey == a;
         const std::string text = capturing ? std::string("HOLD, THEN LET GO...")
@@ -2787,6 +3224,46 @@ void pageControls() {
         if (pressed && idle) s_pendingHotkey = a;  // listens once the click / A / Enter is released
         if (idle && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (sel && s_in.clear))) hotkeys::clear(a, s_hotkeyPad);
         ImGui::PopID();
+    }
+    if (vr::xr::wanted()) {  // (experimental: the headset's seat)
+        heading("VR");
+        if (percentRow("Eye height", settings::get().vrEyeHeight,
+                       "Raises (or lowers) your view in the cockpit from where the seated position was last reset "
+                       "(the \"VR: reset seated position\" hotkey above; it is also reset by itself when the headset "
+                       "first gets the game's focus). The HUD and the cutscene screen stay where they are.",
+                       -50, 50, 1, "%+d cm"))
+            s_changed = true;
+        if (toggleRow("HUD follows your head", settings::get().vrHudFollow,
+                      "On: the HUD panel (radar, shields, weapons) stays where it is while you look around a little, "
+                      "and once you look more than 20 degrees away from it, it glides back in front of you. Off: it "
+                      "stays in front of the seat, like part of the cockpit."))
+            s_changed = true;
+        if (percentRow("HUD size", settings::get().vrHudSize,
+                       "The HUD panel's width. At the default distance (150 cm), 160 cm wide fills about 56 degrees "
+                       "of your view.",
+                       50, 400, 10, "%d cm wide"))
+            s_changed = true;
+        if (percentRow("HUD distance", settings::get().vrHudDist,
+                       "How far in front of your eyes the HUD panel floats. Closer also makes it look bigger; if it "
+                       "seems to sit behind the cockpit's dashboard while drawn over it, try it closer.",
+                       50, 500, 10, "%d cm"))
+            s_changed = true;
+        {  // In-engine cutscenes: 3D / flat screen
+            bool& v = settings::get().vrCutscenes3D;
+            const char* text = "In-engine cutscenes";
+            const bool sel = rowBegin(text,
+                                      "3D: the game's own cutscenes in a mission - deaths, the mission's end, scripted "
+                                      "camera moves - are drawn around you in 3D, and you can look around in them. "
+                                      "Flat screen: they are shown on the big screen in front of you, like the movies. "
+                                      "Movies, menus, briefings and the pause screen are always on the screen.");
+            const int cur = v ? 0 : 1;
+            const int next = choiceStep(cur, 2, selector(text, v ? "3D" : "FLAT SCREEN", cur > 0, cur < 1, sel), sel);
+            if (next != cur) {
+                v = next == 0;
+                s_changed = true;
+            }
+        }
+        vrTwoPlayerRows();
     }
     stickyBand(false);
 }
@@ -3342,12 +3819,12 @@ void pageFlightStick(settings::Settings& s) {
                 v.name.empty() ? kDim : kText);
     }
     {
-        const bool sel = rowBegin("Plays as", "The player the stick flies for: player 1 (port 1) or player 2 (port 2). That "
-                                              "player's controller still works alongside it (the menus, on foot).");
+        const bool sel = rowBegin("Plays as", "The GameCube port the stick plays on: player 1 is port 1. A controller on the same "
+                                              "port still works (for the menus, say).");
         char buf[16];
-        const int cur = std::clamp(s.hotasPort, 1, 2) - 1;
-        snprintf(buf, sizeof buf, "PLAYER %d", cur + 1);
-        const int next = choiceStep(cur, 2, selector("hotasport", buf, cur > 0, cur < 1, sel), sel);
+        snprintf(buf, sizeof buf, "PORT %d", s.hotasPort);
+        const int cur = s.hotasPort - 1;
+        const int next = choiceStep(cur, 4, selector("hotasport", buf, cur > 0, cur < 3, sel), sel);
         if (next != cur) {
             s.hotasPort = next + 1;
             s_changed = true;
@@ -3504,7 +3981,8 @@ void pageFlightStick(settings::Settings& s) {
     static const char* const kButtonText[settings::kHotasButtonCount] = {"A", "B", "X", "Y", "Z", "L (full brake)", "R (full boost)",
                                                                          "START", "D-pad up", "D-pad down", "D-pad left", "D-pad right",
                                                                          "F10 (frame dump)",
-                                                                         "C-stick up", "C-stick down", "C-stick left", "C-stick right"};
+                                                                         "C-stick up", "C-stick down", "C-stick left", "C-stick right",
+                                                                         "VR: reset seated position"};
     for (int b = 0; b < settings::kHotasButtonCount; b++) {
         ImGui::PushID(200 + b);
         if (hotasNumberRow(kButtonText[b], s.hotasButtons[b], true, v.buttonFor[b], v.buttons, "BUTTON", 0.f, false, b,
@@ -3648,6 +4126,11 @@ bool drawMenu(settings::Settings& s, float t) {
     const float w = std::min(disp.x * 0.86f, disp.y * 1.45f), h = disp.y * 0.86f;
     const ImVec2 a((disp.x - w) * 0.5f, (disp.y - h) * 0.5f), b(a.x + w, a.y + h);
     panel(bg, a, b, 34.f * s_ui, kPanelTop, kPanelBottom, alpha(kGold, 200), 1.5f * s_ui);
+    {
+        const float m = 16.f * s_ui;  // (the edge's glow and the brackets reach past the panel)
+        s_panelShownA = ImVec2(std::max(0.f, a.x - m), std::max(0.f, a.y - m));
+        s_panelShownB = ImVec2(std::min(disp.x, b.x + m), std::min(disp.y, b.y + m));
+    }
     brackets(bg, a, b, 46.f * s_ui, kAmber, 2.f * s_ui);
     for (float y = a.y + 2.f; y < b.y; y += 4.f * s_ui)
         bg->AddLine(ImVec2(a.x + 2.f, y), ImVec2(b.x - 2.f, y), IM_COL32(120, 190, 255, 9), 1.f);
@@ -3679,9 +4162,7 @@ bool drawMenu(settings::Settings& s, float t) {
              kDim, status, 2.f * s_ui);
     {
         const update::Status us = update::status();
-        // (a newer release without this build's file, e.g. a USA-only fix, is not an update for this
-        // copy: the UPDATE section names it, the header keeps the version)
-        const bool news = (us.phase == update::Phase::Available && !us.noAsset) || us.phase == update::Phase::Ready;
+        const bool news = us.phase == update::Phase::Available || us.phase == update::Phase::Ready;
         const std::string ver = news ? "UPDATE " + us.latest + " AVAILABLE" : std::string("VERSION ") + update::version();
         const float vpx = 14.f * s_ui;
         drawText(bg, s_font, vpx, ImVec2(lamp.x - 22.f * s_ui - textWidth(s_font, vpx, ver.c_str(), 2.f * s_ui), lamp.y + 12.f * s_ui),
@@ -4129,6 +4610,21 @@ void noteWidenedAspect(float aspect, bool deferred) {
     }
     if (!deferred) gpResume();
     if (known) return;
+    // (VR widens the culling with the head every frame: the tester's third session logged 28,000 of these
+    // lines. At most 4 a second then, with how many were left out.)
+    static auto windowAt = std::chrono::steady_clock::now();
+    static int inWindow = 0, skipped = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - windowAt > std::chrono::seconds(1)) windowAt = now, inWindow = 0;
+    if (++inWindow > 4) {
+        skipped++;
+        return;
+    }
+    if (skipped) {
+        logf("wide", "widened camera aspect %.4f%s (%d more not logged)", aspect, deferred ? " (from the next frame)" : "", skipped);
+        skipped = 0;
+        return;
+    }
     logf("wide", "widened camera aspect %.4f%s", aspect, deferred ? " (from the next frame)" : "");
 }
 
@@ -4171,7 +4667,10 @@ void menuImGuiInit(const void*) {
         cfg.OversampleH = 2;
         s_font = io.Fonts->AddFontFromFileTTF(path.c_str(), kFontPx, &cfg);
         s_fontBig = io.Fonts->AddFontFromFileTTF(path.c_str(), kBigPx, &cfg);
-        if (s_font && s_fontBig) break;
+        if (s_font && s_fontBig) {
+            vr::xr::toastFont(path.c_str());  // (the toast in the headset is drawn with it too)
+            break;
+        }
     }
     if (!s_font) s_font = s_fontBig = io.Fonts->AddFontDefault();
     applyStyle();
@@ -4232,6 +4731,7 @@ void toast(const std::string& text) {
     gpAssertMain("toast");
     s_toast = text;
     s_toastTb = tbNow();
+    vr::xr::toast(text.c_str());  // (and in the headset, with VR: R2_VR_TOAST=0 turns that off)
 }
 
 // The aspect Aurora renders at: the setting's, or the window's (-1) up to settings::maxAspect()
@@ -4241,7 +4741,10 @@ static float s_appliedAspect = 0.f;
 static float s_scaleAspect = 0.f;  // the aspect the render scale was last held for (applyRenderScale)
 
 static float displayAspect() {
-    const float a = settings::aspectValue(settings::get().aspect);
+    // R2_VR_EYE_RES (vr/openxr.h): the render target whose display copy is both eyes side by side
+    // at the headset's size, whatever the setting or the window
+    if (float scale = 0.f, aspect = 0.f; vr::xr::eyeRenderTarget(scale, aspect)) return aspect;
+    const float a = settings::aspectValue(settings::aspectInUse());  // (two monitors: aspectInUse)
     const float most = settings::maxAspect();
     if (a > 0.f) return std::min(a, most);
     int w = 0, h = 0;
@@ -4253,6 +4756,12 @@ static float frameAspect();
 static void applyDisplayAspect() {
     // a frame aspect the scale was not held for (the setting or the window changed): the scale again
     if (std::fabs(frameAspect() - s_scaleAspect) > 0.01f) applyRenderScale();
+    {
+        // VR two-player stage 2 (R2_VR_2P=1, gx_bridge.cpp): player 2's band is the window's size
+        int w = 0, h = 0;
+        if (SDL_Window* win = aurora_get_window()) SDL_GetWindowSizeInPixels(win, &w, &h);
+        vr2pWindowPixels(w, h);
+    }
     const float a = displayAspect();
     if (a == s_appliedAspect) return;  // (AuroraSetDisplayAspect drains the GX worker)
     s_appliedAspect = a;
@@ -4284,7 +4793,7 @@ float windowRenderScale() {
 // within it (48:9: 3, 7680x1440, still twice the window's own pixels). R2_EFB_PIXELS=<n> sets the
 // budget, 0 turns it off.
 static float frameAspect() {
-    const float a = settings::aspectValue(settings::get().aspect);
+    const float a = settings::aspectValue(settings::aspectInUse());  // (two monitors: aspectInUse)
     const float most = settings::maxAspect();
     if (a > 0.f) return std::min(a, most);
     int w = 0, h = 0;
@@ -4310,12 +4819,21 @@ void applyRenderScale() {
     const settings::Settings& s = settings::get();
     const float wanted = s.resolution == settings::Resolution::Window ? windowRenderScale() : settings::resolutionScale(s.resolution);
     s_scaleAspect = frameAspect();
-    const float scale = budgetScale(wanted, s_scaleAspect);
+    // R2_VR_EYE_RES (vr/openxr.h): the eye's height in the lines the display copy takes (of Aurora's
+    // logical frame buffer: this runtime never configures the VI, so 640x480), whatever the
+    // resolution setting (and the R2_EFB_PIXELS budget, which is for the flat window)
+    uint32_t ew = 0, eh = 0;
+    float eyeScale = wanted, eyeAspect = 0.f;
+    const bool eyeRes = vr::xr::eyeRenderTarget(eyeScale, eyeAspect) && vr::xr::eyeResolution(ew, eh);
+    const float scale = eyeRes ? eyeScale : budgetScale(wanted, s_scaleAspect);
     static float applied = -1.f;
     if (scale == applied) return;
     applied = scale;
     VISetFrameBufferScale(scale);
-    if (scale != wanted)
+    if (eyeRes)
+        logf("gfx", "render scale %g (R2_VR_EYE_RES: each eye %ux%u, the render target %.0f lines; the resolution setting waits)", scale,
+             ew, eh, double(scale) * 480.0);
+    else if (scale != wanted)
         logf("gfx", "render scale %g (%s held to %g at aspect %.3f: R2_EFB_PIXELS)", scale,
              settings::resolutionName(s.resolution), wanted, s_scaleAspect);
     else
@@ -4535,10 +5053,10 @@ void applyDisplaySettings() {
     // widescreen: letterboxed cinematics fill the screen (4:3 keeps the original bars).
     // R2_NO_LETTERBOX_FILL=1 keeps the bars in widescreen too (testing the cuts into cinematics)
     static const bool noFill = envFlag("R2_NO_LETTERBOX_FILL");
-    AuroraSetLetterboxFill(!noFill && s.aspect != settings::Aspect::R4_3);
+    AuroraSetLetterboxFill(!noFill && settings::aspectInUse() != settings::Aspect::R4_3);  // (two monitors: aspectInUse)
     // (also the aspect: the 48:9 choice spans the screens, the others fill one)
-    setFullscreen(s.fullscreen);
-    viSetRate(s.fps);
+    setFullscreen(s.fullscreen || vr2pBorderlessHeld());  // (VR two-player: borderless by default)
+    viSetRate(settings::playRate());
 }
 
 // Before the game starts, every pipeline in the cache is built (gx_bridge.cpp precompileShaders);
@@ -4586,6 +5104,11 @@ void drawShaderProgress(u32 done, u32 total, u64 texDone, u64 texTotal, u64 texB
 void menuDraw() {
     // widescreen: the game's cameras take the aspect the frame is rendered at (so they also cull
     // for it); 4:3 restores the original
+    // R2_VR_EYE_RES: the picture's size follows the headset's session (on while it runs), the
+    // eyes' frustum (known with the first eyes) and the game's display copy (its columns and lines,
+    // front end and missions: vr::xr::noteDisplayCopy), not the window's events
+    static const bool eyeResAsked = getenv("R2_VR_EYE_RES") != nullptr;
+    if (eyeResAsked) applyRenderScale();
     applyDisplayAspect();  // match window: a resize may cross the 52:9 limit
     applyWidenedAspects();  // (noteWidenedAspect's deferred ones)
     // The lock-on reticle on foot: four 2D triangles under an identity orthographic projection,
@@ -4627,7 +5150,9 @@ void menuDraw() {
         SDL_Window* win = aurora_get_window();
         const bool focused = !win || (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0;
         const float v = float(std::clamp(s.volume, 0, 100)) / 100.f;
-        audio::setGain(!s.backgroundAudio && !focused ? 0.f : v * v);
+        // (VR two-player: the headset's player hears the game whatever the window's focus - player 2's
+        // window minimized or another program in front must not silence player 1)
+        audio::setGain(!s.backgroundAudio && !focused && !vr2pAtlasOn() ? 0.f : v * v);
     }
     ImGuiContext* ctx = ImGui::GetCurrentContext();
     if (!ctx || !ctx->WithinFrameScope) return;
@@ -4645,6 +5170,31 @@ void menuDraw() {
         if (const char* v = getenv("R2_MENU_PAD"); v && !strcmp(v, "ps")) {
             s_padType = SDL_GAMEPAD_TYPE_PS5;
             s_padPsPressed = true;
+        }
+    }
+    // R2_MENU_AT=<a>,<b> (a test, automated runs): the menu opened at retrace a and closed at b, so a
+    // scripted run can show it mid-game (co-op on two monitors: the F1 menu on both displays while
+    // the game is paused). The pads are idle while it is open, as with F1.
+    static const std::pair<u32, u32> menuAt = [] {
+        unsigned a = 0, b = 0;
+        const char* e = getenv("R2_MENU_AT");
+        if (e && sscanf(e, "%u,%u", &a, &b) >= 1 && a)
+            logf("menu", "R2_MENU_AT (a test): the menu opens at retrace %u, closes at %u", a, b);
+        else
+            a = b = 0;
+        return std::pair<u32, u32>{a, b};
+    }();
+    if (menuAt.first) [[unlikely]] {
+        static int step = 0;
+        const u32 r = viRetraceCount();
+        if (step == 0 && r >= menuAt.first) {
+            step = 1;
+            setOpen(true);
+            logf("menu", "R2_MENU_AT: opened at retrace %u", r);
+        } else if (step == 1 && menuAt.second && r >= menuAt.second) {
+            step = 2;
+            setOpen(false);
+            logf("menu", "R2_MENU_AT: closed at retrace %u", r);
         }
     }
 
@@ -4669,6 +5219,42 @@ void menuDraw() {
         panel(fg, ImVec2(at.x - 8.f * ui, at.y - 5.f * ui), ImVec2(at.x + tw + 10.f * ui, at.y + px + 5.f * ui), 6.f * ui,
               IM_COL32(6, 14, 30, 170), IM_COL32(2, 6, 14, 190), alpha(kGold, 140), 1.f);
         drawText(fg, s_font, px, at, kGold, buf, 2.f * ui);
+    }
+    // The mission timer (settings mission_timer / R2_MISSION_TIMER=1; hle_game.cpp missionTimerFrame
+    // decides when it shows and reads the game's mission clock): small, slightly see-through text with a
+    // faint shadow and no box, at the top-left corner of the game's picture - inside bars (4:3, a window
+    // wider than the aspect), and at the 4:3 HUD's corner when "HUD at screen edges" is off, as the
+    // game's own HUD then is. Its size follows the picture's height. Below the frame rate when that is
+    // shown. Window only: in VR the headset's eyes never get this overlay (the flat window copy does).
+    if (float secs = 0.f; !s_open && missionTimerShown(&secs)) {
+        const ImVec2 d = io.DisplaySize;
+        const float a = s_appliedAspect > 0.f ? s_appliedAspect : d.y > 0.f ? d.x / d.y : 4.f / 3.f;
+        const float picW = std::min(d.x, d.y * a), picH = picW / a;
+        float x0 = (d.x - picW) * 0.5f;
+        const float y0 = (d.y - picH) * 0.5f;
+        if (!s.hudEdges && a > 4.f / 3.f + 0.01f) x0 += (picW - picH * 4.f / 3.f) * 0.5f;  // (the 4:3 HUD's corner)
+        const float k = std::clamp(picH / 1080.f, 0.5f, 3.f);
+        const float px = 19.f * k, margin = 14.f * k;
+        float y = y0 + margin * 0.8f;
+        if (s.showFps) y = std::max(y, 12.f * ui + 20.f * ui + 10.f * k);  // (under the frame rate's panel)
+        char buf[24];
+        const long whole = long(secs);
+        if (whole >= 3600) snprintf(buf, sizeof buf, "%ld:%02ld:%02ld", whole / 3600, (whole / 60) % 60, whole % 60);
+        else snprintf(buf, sizeof buf, "%ld:%02ld", whole / 60, whole % 60);
+        const ImVec2 at(x0 + margin, y);
+        const float sh = std::max(1.f, 1.5f * k);
+        drawText(fg, s_font, px, ImVec2(at.x + sh, at.y + sh), IM_COL32(0, 0, 0, 110), buf, 1.f * k);
+        drawText(fg, s_font, px, at, alpha(kText, 175), buf, 1.f * k);
+        // R2_TIMER_LOG=1: where it is drawn, once for each new place or size (the frame dumps hold the
+        // game's picture only, not this overlay: the log says where the timer sits in the window)
+        static const bool logOn = envFlag("R2_TIMER_LOG");
+        static ImVec4 logged(-1.f, -1.f, -1.f, -1.f);
+        if (logOn && (logged.x != at.x || logged.y != at.y || logged.z != px || logged.w != d.x)) {
+            logged = ImVec4(at.x, at.y, px, d.x);
+            logf("timer", "drawn at %.0f,%.0f, %.0f px tall (%s), window %.0fx%.0f, the picture %.0fx%.0f at %.0f,%.0f (aspect %.3f%s)",
+                 double(at.x), double(at.y), double(px), buf, double(d.x), double(d.y), double(picW), double(picH),
+                 double((d.x - picW) * 0.5f), double(y0), double(a), !s.hudEdges ? ", HUD at screen edges off: the 4:3 HUD's corner" : "");
+        }
     }
     // save state messages: 2.5 s at the top, fading out
     if (!s_toast.empty()) {
@@ -4736,6 +5322,7 @@ void menuDraw() {
             ++it;
         }
     }
+    vr::xr::skipIndicator(cinematicHoldProgress(), cinematicSkip());  // (and in the headset, with VR: R2_VR_SKIPBAR=0 turns that off)
     if (const float hold = cinematicHoldProgress(); hold > 0.f) {  // B held in a cutscene (hle_game.cpp)
         const char* text = "HOLD B TO SKIP";
         const float px = 22.f * ui;
@@ -4771,6 +5358,15 @@ void menuDraw() {
     if (s_open && !drawMenu(s, t)) {
         logf("menu", "controller B: close");
         setOpen(false);
+    }
+    // VR: the menu's panel in the headset too, on a quad in front of the head (vr/openxr.h menuFrame;
+    // R2_VR_MENU=0 or settings.ini vr_menu=0: the window only). The window keeps its menu as drawn
+    // above, once, over the game dimmed by the panel's backdrop.
+    if (vr::xr::wanted()) {
+        const ImVec2 d = io.DisplaySize;
+        const bool open = s_open && d.x >= 1.f && d.y >= 1.f;
+        vr::xr::menuFrame(open, open ? s_panelShownA.x / d.x : 0.f, open ? s_panelShownA.y / d.y : 0.f,
+                          open ? s_panelShownB.x / d.x : 1.f, open ? s_panelShownB.y / d.y : 1.f);
     }
     if (s_open) bindSelfTest();
     padSelfTest();

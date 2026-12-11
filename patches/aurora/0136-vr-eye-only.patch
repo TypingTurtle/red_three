@@ -1,0 +1,99 @@
+From 7365162ea8ac549ea8e46e120cbaa9b172208f03 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 01:32:44 -0600
+Subject: [PATCH] VR: draws into one eye only (GX_AURORA_SET_VR_EYE_ONLY), for
+ overlays that follow the head
+
+---
+ include/dolphin/gx/GXAurora.h | 10 ++++++++++
+ lib/gx/command_processor.cpp  | 19 ++++++++++++++++---
+ lib/gx/gx.hpp                 |  1 +
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 043e45a..e978643 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -237,6 +237,16 @@ extern "C" {
+  */
+ #define GX_AURORA_SET_VR_HUD_3D 0x004A
+ 
++/**
++ * VR layers, play: the draws that follow go into one eye only (its half of the target), each as
++ * that eye's own picture: 2D over the whole eye (head-locked), 3D through the eye's pose and
++ * frustum. For an overlay that must follow the head and samples a copy of the frame (which holds
++ * both eyes side by side): the caller draws it once for each eye, with its texture coordinates
++ * moved onto that eye's half of the copy. Followed by:
++ *   u8 0 off (draws as before), 1 the left eye, 2 the right eye
++ */
++#define GX_AURORA_SET_VR_EYE_ONLY 0x004B
++
+ /**
+  * Asynchronous readback of EFB points.
+  *
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index a27dbc7..7c68ee6 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1311,7 +1311,7 @@ static bool vr_left_eye_copy(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vt
+ 
+ static u8 vr_layer(GXPrimitive prim, GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
+   const auto& s = g_gxState;
+-  if (!s.stereo || s.vrMode != VrModePlay) {
++  if (!s.stereo || s.vrMode != VrModePlay || s.vrEyeOnly != 0) {
+     return VrLayerEye;
+   }
+   if (s.projType != GX_ORTHOGRAPHIC) {
+@@ -1394,8 +1394,12 @@ static void vr_draw_log(bool split) noexcept {
+ 
+ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
+                          u32 numIndices) noexcept {
+-  vr_draw_log(stereo_draw());
+-  if (!stereo_draw()) {
++  // GX_AURORA_SET_VR_EYE_ONLY: into that eye's half alone (in play, a draw into the scene's viewport)
++  const auto& gs = g_gxState;
++  const bool eyeOnly = gs.vrEyeOnly != 0 && gs.stereo && gs.vrMode == VrModePlay && gs.logicalViewport.width >= 400.f &&
++                       gs.logicalViewport.height >= 200.f;
++  vr_draw_log(eyeOnly || stereo_draw());
++  if (!eyeOnly && !stereo_draw()) {
+     push_gx_draw_one(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+     return;
+   }
+@@ -1405,6 +1409,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+   const auto scissor = g_gxState.renderScissor;
+   const float half = viewport.width * 0.5f;
+   for (int eye = 0; eye < 2; ++eye) {
++    if (eyeOnly && eye != gs.vrEyeOnly - 1) {
++      continue;
++    }
+     g_gxState.currentEye = eye;
+     auto v = viewport;
+     v.left = viewport.left + half * static_cast<float>(eye);
+@@ -1806,6 +1813,12 @@ void handle_aurora(ByteReader& reader) noexcept {
+       }
+       s.dirty |= DirtyUniform;
+     }
++  } else if (subCmd == GX_AURORA_SET_VR_EYE_ONLY) {
++    const u8 eye = reader.read<u8>();
++    if (eye != g_gxState.vrEyeOnly && eye <= 2) {
++      g_gxState.vrEyeOnly = eye;
++      g_gxState.dirty |= DirtyUniform;
++    }
+   } else if (subCmd == GX_AURORA_SET_VR_HUD_3D) {
+     const bool on = reader.read<u8>() != 0;
+     if (on != g_gxState.vrHud3D) {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index ad149ae..5e23364 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -440,6 +440,7 @@ struct GXState {
+   float vrPictureAspect = 0.f; // (0: the render target's)
+   float vrPanelYaw = 0.f, vrPanelPitch = 0.f; // the HUD panel's turn (it follows the head; radians)
+   bool vrHud3D = false;
++  u8 vrEyeOnly = 0; // GX_AURORA_SET_VR_EYE_ONLY: 1 the left eye, 2 the right eye (0: off)
+   u8 vrLayer = 0;
+   // on the VR screen: this draw fills the picture from a copy of a frame drawn for two eyes (the
+   // pause screen's background, copied as play stopped): only its left eye is shown, over the whole
+-- 
+2.43.0
+
