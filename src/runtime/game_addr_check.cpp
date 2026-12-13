@@ -69,6 +69,8 @@ static_assert(kUsa.ringDestroyRetFreeObject == 0x8000AB90u);
 
 // hle_game_glre64.cpp as written at e0019af: The wide view's callers, by return address; the heap check.
 static_assert(kUsa.tileLoopRet == 0x7F35E2A0u);
+static_assert(kUsa.particleViewsRet == 0x7F346960u && kUsa.terrainViewsRet == 0x7F35AA6Cu && kUsa.sdaDistanceFade == 0x7B80u);
+static_assert(kUsa.targetingScale == 0x7F864E40u && kUsa.targetingPlace == 0x7F86510Cu);
 static_assert(kUsa.spanSizeRet == 0x7F35CD9Cu);
 static_assert(kUsa.heapMallocState == 0x8005FC64u);
 static_assert(kUsa.cameraUpdateRet == 0x7F3AA480u);
@@ -196,7 +198,7 @@ static_assert(kJp.sdaTerrain == kUsa.sdaTerrain && kJp.sdaTerrainViews == kUsa.s
 #define R2_GAME_ADDR_COUNT(name, glre64, glrp64, gwxj13, why) +1
 constexpr int kEntries = 0 R2_GAME_ADDRS(R2_GAME_ADDR_COUNT);
 #undef R2_GAME_ADDR_COUNT
-static_assert(kEntries == 101, "a new game_addr.h entry needs its check in game_addr_check.cpp");
+static_assert(kEntries == 106, "a new game_addr.h entry needs its check in game_addr_check.cpp");
 
 #if !defined(R2_GAME_ID) || defined(R2_GAME_GLRE64)
 // A USA build reads the USA column.

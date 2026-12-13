@@ -5129,6 +5129,68 @@ void hle_FrameStagger(Ctx& c) { withFrameCount60<orig_FrameStagger>(c, 2); }
 void hle_FrameEvery(Ctx& c) { withFrameCount60<orig_FrameEvery>(c, 2); }
 void hle_FrameSlot(Ctx& c) { withFrameCount60<orig_FrameSlot>(c, 2); }
 
+// --- Two-monitor co-op: the one-player game's distances (coop2m) ---
+// With two views the game saves work for a picture split in two: it draws less far and changes to
+// simpler models sooner. Each player has a display of their own here (runtime.h, coop2mPlayerAlone:
+// 3, both players), drawn in full by the bridge, so each half is given what one-player play has:
+//  - PixelsPerTangent: pixels per unit of tangent from the viewport, 224 rows of a picture drawn
+//    with 450. Objects by their size on the screen - left out, or a flat picture instead of the
+//    model (0x7F3B09BC) - went at half the height they are drawn at.
+//  - DistanceFadeInit: the distance at which objects fade out, * 0.4 with two players.
+//  - ViewCount, for two of its callers only: the particles' far distance (2000 instead of 5000)
+//    and the terrain's distance scale (the level's own factor instead of 1).
+// Split screen on one display, VR and the tests (=p1 / =p2) keep the game's. R2_COOP_2M_DETAIL=0:
+// the game's in this mode too.
+static bool coop2mFullDetail() {
+    static const bool on = [] {
+        const char* e = getenv("R2_COOP_2M_DETAIL");
+        return gfx::coop2mPlayerAlone() == 3 && !(e && *e == '0');
+    }();
+    return on;
+}
+static void scaleFloat(u32 addr, float k) {
+    const u32 bits = rd32(addr);
+    float f;
+    memcpy(&f, &bits, 4);
+    f *= k;
+    u32 out;
+    memcpy(&out, &f, 4);
+    wr32(addr, out);
+}
+void hle_PixelsPerTangent(Ctx& c) {
+    const u32 camera = c.r[3], viewport = c.r[4];
+    orig_PixelsPerTangent(c);
+    if (!coop2mFullDetail()) return;
+    const u32 rows = rd32(viewport + 0x28) & 0xFFFF;  // (+0x28 the width, +0x2A the height)
+    if (rows >= 200 && rows <= 240) scaleFloat(camera + 0x3F0, 2.f);
+}
+void hle_DistanceFadeInit(Ctx& c) {
+    orig_DistanceFadeInit(c);
+    if (!coop2mFullDetail()) return;
+    auto readable = [](u32 a) { return a - 0x80000000u < kMem1Size - 4u || (isVm(a) && vmMapped(a)); };
+    const u32 level = rd32(kAddr.sdaBase - kAddr.sdaGameObject), data = rd32(kAddr.sdaBase - kAddr.sdaDistanceFade);
+    if (!readable(level + 0x108) || rd32(level + 0x108) != 2 || !readable(data + 0x44)) return;
+    if (const u32 fade = rd32(data + 0x44); readable(fade + 0x794)) scaleFloat(fade + 0x794, 1.f / 0.4f);
+}
+void hle_ViewCount(Ctx& c) {
+    const u32 ret = c.lr;
+    orig_ViewCount(c);
+    if ((ret == kAddr.particleViewsRet || ret == kAddr.terrainViewsRet) && coop2mFullDetail()) c.r[3] = 1;
+}
+
+// The targeting computer's frame: with two views the game makes it 1.4 wide but 1.1 high (one view:
+// 0.99 x 0.99), to fit half a picture; on a whole display it was flat, with room above it. Given the
+// one-view shape, 1.4 x 1.4, and raised so its lower edge stays where it was (the cockpit's radar is
+// under it). The opening, the tinted picture and the reticle's scissor are worked out from the frame.
+// Both are written only over the game's own values.
+void hle_TargetingSetup(Ctx& c) {
+    orig_TargetingSetup(c);
+    if (!coop2mFullDetail()) return;
+    const u32 scaleY = kAddr.targetingScale + 0x10, placeUp = kAddr.targetingPlace + 0x10;  // (layout 1)
+    if (rd32(scaleY) == 0x3F8CCCCDu) wr32(scaleY, 0x3FB33333u);    // 1.1 -> 1.4
+    if (rd32(placeUp) == 0xBB5844D0u) wr32(placeUp, 0x3C83E426u);  // -0.0033 -> 0.0161
+}
+
 // --- Aiming options (CONTROLS page, "AIMING") ---
 // The player's controls reach a game object through its input object: 0x7F843BCC + 0x530 * player,
 // +0 the pad port; the five axes (stick X / Y, C-stick X / Y, triggers) as the pad gives them at

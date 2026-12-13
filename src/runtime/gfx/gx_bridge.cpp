@@ -1027,6 +1027,7 @@ struct Picture {
     u32 picW = 0;
 };
 bool vr2pPictureBand(u32& w, u32& h);  // (below: stage 2, a routed frame's band)
+bool paletteFrameCopyDraw();           // (below: a draw of the targeting computer's picture)
 bool coop2mBoth();                     // (below: two monitors, R2_COOP_2M=1)
 std::vector<Picture> s_pictures;
 AuroraReadbackStream s_pictureStreams[4] = {};
@@ -3811,6 +3812,10 @@ Vr2pAct vr2pViewHalf2D(const u8* p, u32 len, u8 owner = 2) {
                         std::abs(asFloat(s_xfProj[1])) <= 0.05f && std::abs(asFloat(s_xfProj[3])) <= 0.05f && (cmode & 1) &&
                         !((cmode >> 11) & 1) && ((cmode >> 5) & 7) == 1;
     if (sprite) return m;
+    // (the targeting computer's picture - the frame's copy through its palettes, on a quad as large as
+    // the visor's opening, about 1.2 x 1.5 - is part of the view, not a 2D piece: halved, its tint and
+    // target outlines covered half the visor's height and sat off their targets, in both places)
+    if (paletteFrameCopyDraw()) return m;
     float x0, x1, y0, y1;
     if (!drawExtent(p, len, x0, x1, y0, y1)) return m;
     if (y1 - y0 >= 1.6f || x1 - x0 >= 1.9f) return m;
@@ -4228,10 +4233,29 @@ bool vr2pVpFrameBegin(u32 (&saved)[2]) {
     return true;
 }
 void vr2pVpFrameEnd(const u32 (&saved)[2]) { s_xfVp[1] = saved[0], s_xfVp[4] = saved[1]; }
+// coop2m: a scissor that is only part of a player's half is stretched with the half. With the targeting
+// computer open the game clips the aim reticle to the visor's opening (Ison Corridor, player 1: rows
+// 47-181 of the half, player 2: 273-407); sent as it was, it lay over the stretched picture's upper
+// half and the reticle (frame row ~225) was clipped away for both players. Returns the half's first row
+// (0 / P2Top), or -1 for anything else: the viewport has to be a half, so small passes are left alone.
+s32 coop2mPartScissor(u32 top, u32 bottom) {
+    if (!coop2mBoth() || !s_vpKnown || !vr2pRouting()) return -1;
+    const float vpW = 2.f * std::abs(asFloat(s_xfVp[0])), vpH = 2.f * std::abs(asFloat(s_xfVp[1]));
+    if (vpW < 400.f || vpH < 200.f || vpH > 240.f) return -1;
+    const s32 first = s32(top) - 342, last = s32(bottom) - 342;
+    if (last < first || last - first + 1 >= 200) return -1;  // (a whole half: the rules below)
+    const s32 half = first >= s32(s_vr2pP2Top) ? s32(s_vr2pP2Top) : 0;
+    return first >= half && last < half + s32(vpH) ? half : -1;
+}
+// A row of a player's half as a row of the whole frame it is drawn as.
+s32 coop2mHalfRow(s32 row) {
+    return s32(std::lround(float(row) * float(s_vr2pP2Top + s_vr2pP2H) / float(s_vr2pP2H)));
+}
 // The scissor's rows (the registers' values: EFB row + 342), as vr2pVpFrameBegin: player 2's half from row 0.
 u32 vr2pScissorTop(u32 top, u32 bottom) {
     if (!vr2pRemap() || !vr2pRouting() || coop2mP1()) return top;  // (coop2m stage 1, =p1: player 2's half stays the game's)
     const s32 h = s32(bottom) - s32(top) + 1, efbTop = s32(top) - 342;
+    if (const s32 half = coop2mPartScissor(top, bottom); half >= 0) return u32(342 + coop2mHalfRow(efbTop - half));
     if (h < 200 || h > 240 || efbTop < h - 8 || efbTop > h + 16) return top;
     return 342;
 }
@@ -4239,6 +4263,8 @@ u32 vr2pScissorTop(u32 top, u32 bottom) {
 u32 vr2pScissorBottom(u32 top, u32 bottom) {
     if (!vr2pP1AsFrame() || !vr2pRouting()) return bottom;  // (coop2m stage 1: =p1 too)
     const s32 h = s32(bottom) - s32(top) + 1, efbTop = s32(top) - 342;
+    if (const s32 half = coop2mPartScissor(top, bottom); half >= 0)
+        return u32(342 + coop2mHalfRow(s32(bottom) - 342 - half + 1) - 1);  // (the last row, inclusive)
     if (h < 200 || h > 240 || std::abs(efbTop) > 2) return bottom;
     return u32(342 + s32(s_vr2pP2Top + s_vr2pP2H) - 1);
 }
@@ -4652,7 +4678,10 @@ bool targetingOutlineBegin() {
     float sx = 0.f, sy = 0.f;
     AuroraGetCopyScale(&sx, &sy);
     if (sx <= 0.f || sy <= 0.f) return false;
-    const float texW = float((img & 0x3FF) + 1) * sx, texH = float(((img >> 10) & 0x3FF) + 1) * sy;
+    // (coop2m: the copy of a player's half holds the whole frame's rows, Aurora patch 0161)
+    const u32 imgH = ((img >> 10) & 0x3FF) + 1;
+    const float rows = coop2mBoth() && vr2pRouting() && imgH >= 200 && imgH <= 240 ? 2.f : 1.f;
+    const float texW = float((img & 0x3FF) + 1) * sx, texH = float(imgH) * rows * sy;
     const float px = float(std::max(1L, std::lround(sy / 2.f)));  // 2 pixels at 1440p and 4K
     // the matrices of the stages reading it, where they only shift it by under two texels
     for (u32 s = 0; s < stages; s++) {

@@ -30,6 +30,11 @@
 7f3aab30 CullingVolume           # (camera r3): the view volume's planes from the tangents +0x6C (horizontal) / +0x70 (vertical); what the scene and terrain are culled with
 # ^ checked against the disc (USA 7f3aa824): 222 instructions, 212 the same words; 8 calls (each to the mapped callee) and 2 constant
 #   addresses differ (0x7F76310C/3110 -> 0x7F76316C/70). r3 = camera, tangents +0x6C/+0x70 as in USA: the hook holds
+# The measures that differ with two views (two-monitor co-op)
+7f3ab3c0 PixelsPerTangent        # (camera r3, viewport r4): half the viewport's width / height (s16 +0x28 / +0x2A) over the tangents -> pixels per unit of tangent at +0x3EC / +0x3F0; what is left out or drawn as a flat picture by its size goes by them
+7f3a77a8 DistanceFadeInit        # (flags r3 ...): the level's distance fade data; its object at [[r13-0x7B80]+0x44], the fade distance at +0x794 (* 0.4 when the level object's players, +0x108, are 2)
+7f3b0768 ViewCount               # () -> r3: how many views the picture is split into (1, or 2 in co-op and versus)
+7f5afdb0 TargetingSetup          # () the targeting computer's setup: the places of its frame in front of the camera (side, up, ahead), one per layout (0 one view, 1 two, 2); the frame's scales are a table of the same shape, filled at the start of the program
 7f20b5f0 MTXPerspective          # (out r3, tan(fovY/2) f1, aspect f2, near f3, far f4): the SDK's, from the tangent
 7f637bd8 GXSetTexCoordGen2       # (dst r3, func r4, src r5, mtx r6, normalize r7, post mtx r8): the SDK's; its matrix-index switch reads a table of 8 by dst
 # HUD (found for the AT-ST's reticle: item 13)
