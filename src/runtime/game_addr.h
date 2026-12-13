@@ -60,6 +60,11 @@
     X(streamFlushLr,     0x7F3A95DCu, 0x7F3A9800u, 0x7F3A98E8u, "the lr of the matrix streams' flush store (LCStoreBlocks from 0x7F3A95D8)") \
     /* The wide view's callers, by return address; the heap check (hle_game_glre64.cpp). */ \
     X(tileLoopRet,       0x7F35E2A0u, 0x7F35E430u, 0x7F35E518u, "TileCellNext's return into the map cell loop (0x7F35DEF0)") \
+    X(particleViewsRet,  0x7F346960u, 0x7F346AF0u, 0x7F346BD8u, "ViewCount's return in the particles' draw (0x7F3468D0): their far distance, 5000 with one view, 2000 with two") \
+    X(terrainViewsRet,   0x7F35AA6Cu, 0x7F35ABFCu, 0x7F35ACE4u, "ViewCount's return in the terrain's distance scale (0x7F35AA5C): 1 with one view, the level's own with two") \
+    X(sdaDistanceFade,   0x7B80u, 0x7B80u, 0x7B80u, "the distance fade data's pointer (its +0x44: the fade object, distance at +0x794), set by DistanceFadeInit") \
+    X(targetingScale,    0x7F864E40u, 0x7F865E40u, 0x7F865E40u, "the targeting computer's frame scales (3 floats x 3 layouts; 1: two views, 1.4 x 1.1 x 1.1)") \
+    X(targetingPlace,    0x7F86510Cu, 0x7F86610Cu, 0x7F86610Cu, "the targeting computer's frame places (side, up, ahead x 3 layouts), set by TargetingSetup") \
     X(spanSizeRet,       0x7F35CD9Cu, 0x7F35CF2Cu, 0x7F35D014u, "ViewMapRows' return in the level load that sizes the span tables") \
     X(cameraUpdateRet,   0x7F3AA480u, 0x7F3AA6A4u, 0x7F3AA78Cu, "ViewportAspect's return in the camera update (call at 0x7F3AA47C)") \
     X(sceneCameraRet,    0x7F5BC940u, 0x7F5BCA58u, 0x7F5BCB70u, "ViewportAspect's return at 0x7F5BC93C (aspect straight to MTXPerspective)") \

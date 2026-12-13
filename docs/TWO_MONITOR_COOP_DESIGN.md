@@ -187,10 +187,14 @@ reticle move, and a mode test that lets the atlas route without eyes or VR layer
 that shows **player 1 alone** (`R2_COOP_2M=p1`, the mirror of `R2_VR_2P=window`) proves all of it
 with no Aurora patch and no second monitor (stage 1).
 
-Known limits carried over from stage 1, now for both players: models change to lower detail a
-little sooner than in one-player play (the game's detail measure still uses the half's pixel
-count); glows blur about twice as tall (the blur's source copy is the whole frame squeezed into the
-game's half-size copy). Both can be looked at after the mode works.
+Distances and detail are the one-player game's (`hle_PixelsPerTangent`, `hle_DistanceFadeInit`,
+`hle_ViewCount`; `R2_COOP_2M_DETAIL=0` gives the split screen's back). The targeting computer's
+picture keeps every row of the frame (Aurora 0161), and scissors inside a half are stretched with it
+(`coop2mPartScissor`: the aim reticle in the visor). Its frame has the one-player shape
+(`hle_TargetingSetup`).
+
+Known limit carried over from stage 1, now for both players: glows blur about twice as tall (the blur's source copy is the whole frame squeezed into the
+game's half-size copy). It can be looked at after the mode works.
 
 ## 3. Out of play
 

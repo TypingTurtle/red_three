@@ -1,0 +1,30 @@
+Two-monitor co-op (Red Three, coop2m): the copy of a player's half keeps every row that was drawn. The bridge draws a
+512x224 half as the whole frame (450 rows) and takes the copy's source from there, but the copy's destination stayed
+the game's 512x224, so the picture the targeting computer shows (and any other full-width copy of a half) lost every
+second row: 1366x448 where one-player play has 1366x900. With player 2's band in use and stereo off, a copy at full
+width with a destination 200-240 rows high and a source of 400 or more makes its texture as high as its source. Its
+logical size (save states, copies into it) stays the game's.
+
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index ec00e4f..daee31b 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -204,7 +204,17 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+       return;
+     }
+   }
+-  auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, uniform);
++  // (Red Three, two-monitor co-op, patch 0161: a player's 512x224 half is drawn, and copied, as the
++  // whole frame's 450 rows; made 224 rows high the copy lost every second row of it - the targeting
++  // computer's picture at half its resolution. The texture takes the source's rows; its logical size,
++  // which save states and copies into it go by, stays the game's. Only with a band, stereo off)
++  u32 copyRows = g_gxState.texCopyDstHeight;
++  if (owner_band_aspect() > 0.f && !g_gxState.stereo && g_gxState.texCopySrc.width >= 400 &&
++      g_gxState.texCopyDstWidth >= 400 && copyRows >= 200 && copyRows <= 240 &&
++      static_cast<u32>(g_gxState.texCopySrc.height) >= 400) {
++    copyRows = static_cast<u32>(g_gxState.texCopySrc.height);
++  }
++  auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, copyRows, uniform);
+   if (const u32 n = g_gxState.texCopyNative) {
+     // never larger than the render resolution's copy (a small window: the same picture)
+     dstWidth = std::min(dstWidth, g_gxState.texCopyDstWidth * n);
